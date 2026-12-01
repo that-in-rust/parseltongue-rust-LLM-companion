@@ -16,70 +16,114 @@ pub enum QueryCommandRequest {
     EntitySearch(EntitySearchRequest),
 }
 
+#[derive(Default)]
+struct SearchQueryArgumentValues {
+    dataset_file_path: Option<PathBuf>,
+    query_text: Option<String>,
+    limit_value: Option<usize>,
+}
+
+enum SearchQueryArgumentValue {
+    DatasetFilePath(PathBuf),
+    QueryText(String),
+    Limit(usize),
+}
+
 pub fn parse_query_command_arguments(
     arguments: &[OsString],
 ) -> Result<QueryCommandRequest, GraphQueryCommandError> {
-    let command = arguments
+    let command_text = arguments
         .first()
         .and_then(|argument| argument.to_str())
         .ok_or_else(|| build_malformed_request_error("a command is required"))?;
-    if command != "search" && command != "code-entities-search-fuzzy" {
+    if !matches!(command_text, "search" | "code-entities-search-fuzzy") {
         return Err(build_malformed_request_error("unknown command"));
     }
 
-    let mut seen_flags = HashSet::new();
-    let mut dataset_file_path = None;
-    let mut query_text = None;
-    let mut limit_value = None;
-    let mut argument_index = 1;
+    let argument_values = parse_query_argument_values(&arguments[1..])?;
+    assemble_entity_search_request(argument_values)
+}
 
-    while argument_index < arguments.len() {
-        let flag = arguments[argument_index]
-            .to_str()
-            .ok_or_else(|| build_malformed_request_error("arguments must be UTF-8"))?;
-        if !matches!(flag, "--dataset-file-path" | "--query" | "--limit") {
+fn parse_query_argument_values(
+    arguments: &[OsString],
+) -> Result<SearchQueryArgumentValues, GraphQueryCommandError> {
+    let mut seen_flags = HashSet::new();
+    let mut argument_values = SearchQueryArgumentValues::default();
+    let mut argument_iterator = arguments.iter();
+
+    while let Some(flag_argument) = argument_iterator.next() {
+        let flag_text = read_query_argument_text(flag_argument)?;
+        if !matches!(flag_text, "--dataset-file-path" | "--query" | "--limit") {
             return Err(build_malformed_request_error("unknown flag or operand"));
         }
-        if !seen_flags.insert(flag) {
+        if !seen_flags.insert(flag_text) {
             return Err(build_malformed_request_error("repeated flag"));
         }
 
-        argument_index += 1;
-        let value = arguments
-            .get(argument_index)
+        let value_argument = argument_iterator
+            .next()
             .ok_or_else(|| build_malformed_request_error("a flag is missing its value"))?;
-        let value_text = value
-            .to_str()
-            .ok_or_else(|| build_malformed_request_error("arguments must be UTF-8"))?;
-        if value_text.starts_with("--") {
-            return Err(build_malformed_request_error("a flag is missing its value"));
-        }
-
-        match flag {
-            "--dataset-file-path" => {
-                dataset_file_path = Some(PathBuf::from(value.as_os_str()));
+        let value = parse_query_argument_value(flag_text, value_argument)?;
+        match value {
+            SearchQueryArgumentValue::DatasetFilePath(path) => {
+                argument_values.dataset_file_path = Some(path);
             }
-            "--query" => query_text = Some(value_text.to_owned()),
-            "--limit" => {
-                let parsed_limit = value_text
-                    .parse::<usize>()
-                    .map_err(|_| build_malformed_request_error("--limit must be an integer"))?;
-                if !(1..=50).contains(&parsed_limit) {
-                    return Err(build_malformed_request_error(
-                        "--limit must be between 1 and 50",
-                    ));
-                }
-                limit_value = Some(parsed_limit);
+            SearchQueryArgumentValue::QueryText(query_text) => {
+                argument_values.query_text = Some(query_text);
             }
-            _ => return Err(build_malformed_request_error("unknown flag")),
+            SearchQueryArgumentValue::Limit(limit_value) => {
+                argument_values.limit_value = Some(limit_value);
+            }
         }
-        argument_index += 1;
     }
 
-    let dataset_file_path = dataset_file_path
+    Ok(argument_values)
+}
+
+fn read_query_argument_text(argument: &OsString) -> Result<&str, GraphQueryCommandError> {
+    argument
+        .to_str()
+        .ok_or_else(|| build_malformed_request_error("arguments must be UTF-8"))
+}
+
+fn parse_query_argument_value(
+    flag_text: &str,
+    value_argument: &OsString,
+) -> Result<SearchQueryArgumentValue, GraphQueryCommandError> {
+    let value_text = read_query_argument_text(value_argument)?;
+    if value_text.starts_with("--") {
+        return Err(build_malformed_request_error("a flag is missing its value"));
+    }
+
+    match flag_text {
+        "--dataset-file-path" => Ok(SearchQueryArgumentValue::DatasetFilePath(PathBuf::from(
+            value_argument.as_os_str(),
+        ))),
+        "--query" => Ok(SearchQueryArgumentValue::QueryText(value_text.to_owned())),
+        "--limit" => {
+            let parsed_limit = value_text
+                .parse::<usize>()
+                .map_err(|_| build_malformed_request_error("--limit must be an integer"))?;
+            if !(1..=50).contains(&parsed_limit) {
+                return Err(build_malformed_request_error(
+                    "--limit must be between 1 and 50",
+                ));
+            }
+            Ok(SearchQueryArgumentValue::Limit(parsed_limit))
+        }
+        _ => Err(build_malformed_request_error("unknown flag")),
+    }
+}
+
+fn assemble_entity_search_request(
+    argument_values: SearchQueryArgumentValues,
+) -> Result<QueryCommandRequest, GraphQueryCommandError> {
+    let dataset_file_path = argument_values
+        .dataset_file_path
         .ok_or_else(|| build_malformed_request_error("--dataset-file-path is required"))?;
-    let query_text =
-        query_text.ok_or_else(|| build_malformed_request_error("--query is required"))?;
+    let query_text = argument_values
+        .query_text
+        .ok_or_else(|| build_malformed_request_error("--query is required"))?;
     if build_query_token_list(&query_text).is_empty() {
         return Err(build_malformed_request_error(
             "--query must contain at least one token",
@@ -89,7 +133,7 @@ pub fn parse_query_command_arguments(
     Ok(QueryCommandRequest::EntitySearch(EntitySearchRequest {
         dataset_file_path,
         query_text,
-        limit_value: limit_value.unwrap_or(10),
+        limit_value: argument_values.limit_value.unwrap_or(10),
     }))
 }
 

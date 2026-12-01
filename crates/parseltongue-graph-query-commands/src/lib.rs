@@ -11,6 +11,7 @@ use crate::query_request_argument_parser::{QueryCommandRequest, parse_query_comm
 use parseltongue_table_store_traits::GraphQueryRowSourcePort;
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[path = "duckdb-dataset-row-reader.rs"]
@@ -29,44 +30,48 @@ pub fn run_query_command_line(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
-    let request = match parse_query_command_arguments(arguments) {
-        Ok(QueryCommandRequest::EntitySearch(request)) => request,
-        Err(error) => return write_query_error_line(error, stderr),
-    };
-    let row_tables = match DuckdbDatasetRowReader::new(request.dataset_file_path.clone())
+    match build_query_response_bytes(arguments) {
+        Ok((dataset_file_path, response_bytes)) => {
+            write_query_response_bytes(dataset_file_path, &response_bytes, stdout, stderr)
+        }
+        Err(error) => write_query_error_line(error, stderr),
+    }
+}
+
+fn build_query_response_bytes(
+    arguments: &[OsString],
+) -> Result<(PathBuf, Vec<u8>), GraphQueryCommandError> {
+    let QueryCommandRequest::EntitySearch(request) = parse_query_command_arguments(arguments)?;
+    let dataset_file_path = request.dataset_file_path.clone();
+    let row_tables = DuckdbDatasetRowReader::new(dataset_file_path.clone())
         .read_graph_query_rows()
-    {
-        Ok(row_tables) => row_tables,
-        Err(source) => {
-            return write_query_error_line(
-                GraphQueryCommandError::DatasetReadFailure {
-                    file_path: request.dataset_file_path,
-                    source,
-                },
-                stderr,
-            );
-        }
-    };
+        .map_err(|source| GraphQueryCommandError::DatasetReadFailure {
+            file_path: dataset_file_path.clone(),
+            source,
+        })?;
     let response_document = rank_entity_search_matches(&row_tables, &request);
-    let mut response_bytes = match serde_json::to_vec(&response_document) {
-        Ok(response_bytes) => response_bytes,
-        Err(error) => {
-            return write_query_error_line(
-                GraphQueryCommandError::InternalFailure {
-                    file_path: request.dataset_file_path,
-                    detail: error.to_string(),
-                },
-                stderr,
-            );
+    let mut response_bytes = serde_json::to_vec(&response_document).map_err(|error| {
+        GraphQueryCommandError::InternalFailure {
+            file_path: dataset_file_path.clone(),
+            detail: error.to_string(),
         }
-    };
+    })?;
     response_bytes.push(b'\n');
-    match stdout.write_all(&response_bytes) {
+    Ok((dataset_file_path, response_bytes))
+}
+
+fn write_query_response_bytes(
+    dataset_file_path: PathBuf,
+    response_bytes: &[u8],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    match stdout.write_all(response_bytes) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => write_query_error_line(
             GraphQueryCommandError::InternalFailure {
-                file_path: request.dataset_file_path,
+                file_path: dataset_file_path,
                 detail: error.to_string(),
             },
             stderr,
