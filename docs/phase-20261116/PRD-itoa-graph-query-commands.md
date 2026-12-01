@@ -6,7 +6,7 @@
 graph: a fuzzy search, the callees of an entity and its callers up to N hops. An agent
 starts from an approximate name, gets candidates with exact keys, follows recorded calls
 down and up, and is told where the graph stops and why. The phase is done when the
-production commands return the frozen expected results of the journeys in section 1.**
+production commands pass the 22 checks of section 5.**
 
 Out of scope: every other command of the [CLI backlog](CLI-query-backlog.md), HTTP and MCP,
 every other repository, and any change to the mapper, the loader or the graph.
@@ -91,11 +91,14 @@ What each journey requires of the answer:
   item kind, call site (file and byte range), call source text, dispatch kind, and the
   target's own count of outgoing calls.
 - Order: site file, site byte start, target key.
+- `boundaries` lists the entity itself when it is a trait method (owner kind `Trait`) with
+  reason `trait_method_impls_not_recorded`: its impl members are not linked to it (BC-13).
 
 ### 2.4 `reverse-callers-query-graph --entity KEY [--hops N]`
 
 - Follows stored `calls` edges backwards. `--hops` defaults to 1, from 1 to 10. Each
-  caller is reported once, at its lowest hop, with the key it calls (`via`) and the site.
+  caller is reported once, at its lowest hop, with the key it calls (`via`) and every
+  call site of that edge.
 - Order: hop, key, site file, site byte start.
 - `boundaries` lists every reached node with no further caller, with one typed reason:
 
@@ -128,7 +131,57 @@ name, so the agent can retry with an exact key. On itoa every qualified path is 
   the three commands, and compares stdout, stderr and exit status exactly.
 - The DuckDB file digest is equal before and after the commands. Two runs give equal bytes.
 - Wall time and whole-process-tree peak memory are measured for every run.
-- A query SOP with its own step labels decides PASS; the producer's S1 to S4 do not.
+- A query SOP with its own step labels runs the checks of section 5 and decides PASS; the
+  producer's S1 to S4 do not.
+
+## 5 — Verification criteria
+
+Each check can fail and names its evidence. All run on a DuckDB file written by a fresh
+production run of pinned itoa (map, export, load), not on a stored copy. "Frozen" means the
+expected document written from SQL before the command exists (section 4). The phase passes
+only when every check passes on one frozen executable.
+
+### Journeys (exact stdout, stderr and exit status against frozen documents)
+
+| Id | Request | Must hold |
+| --- | --- | --- |
+| V-01 | search `fromat` | Exit 0. 2 results, in order `itoa::src/lib.rs::Buffer::format` then `u128::from`, both class 4. |
+| V-02 | callees `itoa::src/lib.rs::Buffer::format` | Exit 0. 5 rows in order `*mut T::cast`, `[T]::as_mut_ptr` (both at byte 3256), `private::Sealed::write` (3322), `str::len` (3368), `core::hint::unreachable_unchecked` (3421). |
+| V-03 | callees `itoa::src/lib.rs::private::Sealed::write` | Exit 0. 0 rows. One boundary, the entity, reason `trait_method_impls_not_recorded`. |
+| V-04 | callers `itoa::src/u128_ext.rs::mulhi`, hops 3 | Exit 0. `div_rem_1e16` hop 1, `<u128 as Unsigned>::fmt` hop 2, `<u128 as private::Sealed>::write` hop 3; one boundary on the last, `impl_member_dispatch_not_recorded`. |
+| V-05 | the same with hops 2, then hops 10 | Hops 2: 2 rows and `hop_limit_reached` with count 1. Hops 10: the hops-3 results, unchanged. |
+| V-06 | callers `itoa::src/lib.rs::Buffer::format` | Exit 0. 0 rows. One boundary, the entity, reason `public_entry_point`. |
+| V-07 | search `write` | Exit 0. 10 rows, `truncated` true, `total_match_count` 14, `name_groups`: 12 impl members, 1 trait method, 1 external. |
+| V-08 | search `digit count` | Exit 0. 0 rows. `searched_fields` has 3 names; `entry_points` has the 19 reachable keys in key order. |
+| V-09 | search `Buffer` | The struct `itoa::src/lib.rs::Buffer` is the first row, ahead of the 12 associated types named `Buffer`. |
+
+### Errors
+
+| Id | Request | Must hold |
+| --- | --- | --- |
+| V-10 | `--entity format` (not a key) | Exit 3. stdout holds the search result for `format`, whose first row is `Buffer::format`. |
+| V-11 | `--hops 0`, `--hops 11`, a missing `--query` or `--entity`, an unknown flag | Exit 2. stdout empty, one line on stderr. |
+| V-12 | `--dataset-file-path` to a missing file, a non-DuckDB file, and a DuckDB file without the loader's tables | Exit 4. stdout empty, one line on stderr. The missing file is not created. |
+
+### Properties over the whole graph
+
+| Id | Must hold |
+| --- | --- |
+| V-13 | Every one of the 173 keys works as `--entity` for both walks (exit 0), and an exact search for its leaf name lists it. |
+| V-14 | Callees rows summed over all 173 entities equal the 197 `calls` rows; hop-1 caller rows sum to the 103 distinct caller and callee pairs, and their sites to 197. |
+| V-15 | Every key in every result, `via`, boundary and entry point is a node key of the file. |
+| V-16 | Every document validates against the frozen JSON schema of `schema_version` 1. |
+
+### Read-only, determinism, provenance, cost
+
+| Id | Must hold |
+| --- | --- |
+| V-17 | The DuckDB file's SHA-256 is equal before and after all checks, and every check passes with the file mode set to read-only. |
+| V-18 | Each request run twice gives equal bytes. The same requests on a file from a second production run in another directory give equal bytes. |
+| V-19 | The dataset's generation digest equals the frozen `fdbe5e29...0eda`. |
+| V-20 | The production crate holds no expected value: no frozen document, key or count is read or written outside the test target. |
+| V-21 | Each command finishes on itoa in at most 2 s wall time (predicted 1 s; not measured), with wall time and peak memory recorded. |
+| V-22 | `cargo fmt`, clippy with `-D warnings` and the tests of the new crate pass, and the workspace gates of AGENTS.md pass with the known skip. |
 
 ## Reference
 
