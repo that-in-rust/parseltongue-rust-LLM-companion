@@ -11,10 +11,11 @@ find relevant code, inspect evidence and follow relationships without loading th
 dataset into its context. Production never reads the frozen expected dataset as its input;
 that dataset is the acceptance oracle for the producer.
 
-**State:** the phase now has a canonical coverage/method summary and historical route map; the API backlog and full inventory are planning drafts under review. No new query command, query schema, executable part or CLI acceptance run is delivered by these documents. The initial target remains pinned itoa 1.0.18, not general multi-repository coverage.
+**State:** the [PRD](PRD-itoa-graph-query-commands.md) picks three commands (2026-12-01); nothing is built yet. The phase also has a canonical coverage/method summary and historical route map; the API backlog and full inventory are planning drafts under review. No new query command, query schema, executable part or CLI acceptance run is delivered by these documents. The initial target remains pinned itoa 1.0.18, not general multi-repository coverage.
 
 ## CLI research documents
 
+- [PRD: three graph query commands](PRD-itoa-graph-query-commands.md)
 - [Canonical Markdown review coverage/method summary](markdown-review-coverage.md)
 - [Historical root README route map](legacy-route-map.md)
 - [Draft CLI query backlog](CLI-query-backlog.md)

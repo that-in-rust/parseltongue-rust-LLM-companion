@@ -144,10 +144,16 @@ BC-11   One command from source to the DuckDB file. Today    the first user who 
         (AGENTS.md, Commands).
 BC-12   `lowered-signature-type-table` is registered under   with BC-03 or any work on lowered
         stage 6 and nothing writes it (PRD, section 2).      signatures; else delete the table
+BC-13   No edge from an impl member to the trait method      the CLI phase asks for it: its caller
+        it implements. `Buffer::format` calls                walk stops at an impl member (PRD of
+        `private::Sealed::write`; its 12 impl members        phase-20261116, Q-D7). Needs a mapper
+        have no edge to it, so a caller walk from            change and a new freeze
+        `mulhi` stops at `<u128 as private::Sealed>::write`.
 ```
 
 - BC-01 to BC-05 were the PRD's "Open" list. BC-06 and BC-07 were limits stated in SPEC
   part 13. BC-08 to BC-10 were limits stated in the run report. BC-11 and BC-12 are new.
+  BC-13 came from the CLI phase PRD on 2026-12-01.
 - The largest gap for an MVP is BF-01 in list B: only itoa, 488 lines, has been run.
 
 ## Code from earlier work that this phase does not use
