@@ -2221,6 +2221,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "parseltongue-graph-query-commands"
+version = "0.1.0"
+dependencies = [
+ "duckdb",
+ "parseltongue-core-row-types",
+ "parseltongue-table-store-traits",
+ "serde",
+ "serde_json",
+ "strsim",
+ "thiserror",
+]
+
+[[package]]
 name = "parseltongue-port-macro-expander"
 version = "0.1.0"
 dependencies = [

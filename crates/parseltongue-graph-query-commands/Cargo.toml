@@ -1,0 +1,17 @@
+[package]
+name = "parseltongue-graph-query-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+duckdb = { version = "=1.20000.1", features = ["bundled"] }
+parseltongue-core-row-types = { path = "../parseltongue-core-row-types" }
+parseltongue-table-store-traits = { path = "../parseltongue-table-store-traits" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+strsim = "=0.11.1"
+thiserror = "2"
+
+[lints]
+workspace = true

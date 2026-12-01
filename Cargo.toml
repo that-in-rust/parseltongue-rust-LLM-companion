@@ -11,6 +11,7 @@ members = [
     "crates/parseltongue-port-macro-expander",
     "crates/parseltongue-macro-span-records",
     "crates/parseltongue-graph-dataset-loader",
+    "crates/parseltongue-graph-query-commands",
 ]
 resolver = "3"
 

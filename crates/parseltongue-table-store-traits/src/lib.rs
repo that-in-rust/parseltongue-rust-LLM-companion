@@ -6,6 +6,10 @@
 
 //! Synchronous stage seams; concrete storage belongs to L3.
 
+#[path = "graph-query-row-source-port.rs"]
+mod graph_query_row_source_port;
+pub use graph_query_row_source_port::*;
+
 #[path = "hld-materialization-analysis-port.rs"]
 mod hld_materialization_analysis_port;
 pub use hld_materialization_analysis_port::*;
