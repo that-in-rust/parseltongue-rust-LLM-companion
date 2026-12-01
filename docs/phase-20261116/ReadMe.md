@@ -17,6 +17,7 @@ that dataset is the acceptance oracle for the producer.
 
 - [PRD: three graph query commands](PRD-itoa-graph-query-commands.md)
 - [ARCH: three graph query commands](ARCH-itoa-graph-query-commands.md)
+- [SPEC: three graph query commands](SPEC-itoa-graph-query-commands/README.md)
 - [Canonical Markdown review coverage/method summary](markdown-review-coverage.md)
 - [Historical root README route map](legacy-route-map.md)
 - [Draft CLI query backlog](CLI-query-backlog.md)

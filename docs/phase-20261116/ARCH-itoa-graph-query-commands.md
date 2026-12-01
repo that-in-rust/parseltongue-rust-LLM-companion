@@ -32,7 +32,7 @@ Files follow the loader's layout (`#[path = "kebab-name.rs"]`, four-word names).
 | L1 pure | `graph-gap-reason-rules.rs` | the five gaps of PRD 2.4 per node, from node fields, key text and inbound counts per kind. |
 | L1 pure | `site-location-record-builder.rs` | location objects: `source` or `macro_expansion`, with `origin` from `expansion_source_origin`. |
 | L1 pure | `query-response-document-builder.rs` | serde structs in fixed field order; `dataset` block; exit-3 document. |
-| L2 types | `graph-query-row-tables.rs` | `GraphQueryNodeRow`, `GraphQueryEdgeRow`, `GraphQueryRowTables` (nodes by key, edges by source and by target). |
+| L1 records | `parseltongue-core-row-types/src/graph-query-row-records.rs` | `GraphQueryNodeRecord`, `GraphQueryEdgeRecord`, `GraphQueryDatasetInfo`, `GraphQueryRowTables`; plain data, so the port in `parseltongue-table-store-traits` can name them. |
 | L2 errors | `graph-query-command-error.rs` | `GraphQueryCommandError` enum; one exit status per variant. |
 | L3 adapter | `duckdb-dataset-row-reader.rs` | opens with `access_mode=read_only`; checks the 3 tables and their columns; one SQL per table that joins identity keys to qualified paths; no write, no temp file. |
 | binary | `main.rs` | argv → request → rows → document → stdout/stderr → exit status. Nothing else. |
@@ -46,7 +46,7 @@ Files follow the loader's layout (`#[path = "kebab-name.rs"]`, four-word names).
 - **Dependencies:** `duckdb` with the loader's pinned version and features, `serde`,
   `serde_json`, `thiserror`, `strsim` (already in `Cargo.lock`). `strsim` is kept only if
   its `jaro_winkler` gives the three frozen reference values of PRD 2.2; otherwise the
-  crate implements the formula itself. Not verified yet.
+  crate implements the formula itself. Checked 2026-12-01: it gives them.
 
 ## 2 — Data rules
 
@@ -73,4 +73,4 @@ Files follow the loader's layout (`#[path = "kebab-name.rs"]`, four-word names).
 
 - Whether the label rule of `test_itoa_declarations_graph_equality` maps all 173 labels
   to qualified paths, so oracle 1 can reuse it (unverified).
-- Whether `strsim` matches the reference values (unverified).
+- `strsim` 0.11.1 matches the three reference values (checked 2026-12-01, SPEC part 1).
