@@ -151,10 +151,12 @@ Candidate:
   REQ-RUST-105, take the limit.
 - **Binary** `main.rs`: parse, read, rank, print one JSON document and a newline, map
   errors to exits. No logic.
-- `codebase-memory` before writing: `search_graph` for an existing fuzzy matcher, flag
-  reader or read-only DuckDB open found none to reuse except the loader's flag-value
-  helper pattern and its `duckdb` pin; `read_graph_dataset_file` in the loader writes
-  nothing and is a model for the reader, not a dependency (it returns loader types).
+- `codebase-memory` queries run on 2026-12-01 (index re-built that day): `search_graph`
+  `jaro_winkler`, `fuzzy search similarity`, `levenshtein` find only documents, no code to
+  reuse; `open read only duckdb` finds the analysis adapter's openers; `read_loader_flag_value`
+  finds the loader's flag helper (`main.rs` 12-18). The model for the reader is the loader's
+  `open_dataset_store_connection` with `AccessMode::ReadOnly`
+  (`graph-dataset-file-writer.rs`); it is not a dependency, because it returns loader types.
 
 ## 4 — Verification matrix
 
