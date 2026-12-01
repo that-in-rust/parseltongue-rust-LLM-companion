@@ -2,7 +2,8 @@
 
 Back to the [index](README.md).
 
-Status on 2026-12-01: **written, not built.**
+Status on 2026-12-02: **built (`80d1f592e`).** All 12 real-source search checks and 4
+unit tests pass on pinned itoa. One known defect is listed in section 7.
 
 **An agent sends a name it half remembers and gets back ranked candidates with exact keys,
 read from the DuckDB file without changing it. This part builds the crate, the reader
@@ -197,9 +198,29 @@ never computed by the code under test.
 
 ## 6 — Quality gate results
 
-Not run.
+Commits: STUB `35662e6d9`, RED `7751e3714`, GREEN `d28f8a40a`, REFACTOR `80d1f592e`.
+Measured with `/usr/bin/time -v` on the session VM (8 CPUs), 2026-12-02.
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| clippy `-D warnings`, query crate and workspace | pass |
+| query crate tests | 16 pass (4 unit, 12 real source), 33.9 s, 433 MB |
+| itoa source acceptance tests | 64 pass, 0 fail, 22 min 25 s, 403 MB |
+| workspace tests, `--skip test_lang_items_in_sysroot` | 695 pass, 0 fail, 4 ignored; **not PASS** while the test is skipped (AGENTS.md) |
+| workspace build | pass |
+| search requests V-01, V-09 to V-14, release, median of 5 | 0.07 to 0.08 s each, at most 48 MB |
+
+- The fixture run gave the frozen generation digest `fdbe5e29…`, 173 nodes and 686 edge rows.
+- The first GREEN run failed V-12. The cause was the code, not the spec: it compared the
+  whole `match_class` first instead of "class 0 first". The fix is pinned by a unit case.
+- The RED run's complete per-test output was not kept, so the RED failure count is not
+  recorded. The GREEN commit has 1,192 changed lines, above the rule of about 1,000.
 
 ## 7 — Open questions
+
+- **Defect, fix in part 2:** a node payload that is not JSON gives `definition: null`
+  instead of exit 1 (`query-response-document-builder.rs`). It needs a typed row-shape error.
 
 - Whether a whole-query class 1 (a leaf with spaces) should also count every token as
   matched. This part says yes: each token gets class 1.

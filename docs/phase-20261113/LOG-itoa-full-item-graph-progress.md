@@ -1853,3 +1853,21 @@ and then decided: "Whatever you think needs to be added, just put it in the back
 - **codebase-memory queries:** none; no code was read beyond grep for test names.
 - **Next:** nothing is in progress. The next phase is the user's choice; the suggestion in
   the backlog is BF-01, a second crate.
+
+## 2026-12-02 — CLI phase, SPEC part 1: dataset reader and `code-entities-search-fuzzy`
+
+- **Phase:** CLI consumer (docs/phase-20261116); the producer and its acceptance are unchanged.
+- **Built:** crate `parseltongue-graph-query-commands`, REQ-RUST-101 to 107. Commits
+  `35662e6d9` (stub), `7751e3714` (RED), `d28f8a40a` (GREEN), `80d1f592e` (refactor).
+- **Tests:** `cargo test --release -p parseltongue-graph-query-commands --all-targets
+  --all-features`: 16 pass, 0 fail (4 unit, 12 real source on pinned itoa). itoa source
+  acceptance: 64 pass. Workspace: 695 pass, 0 fail, 4 ignored, not PASS while
+  `test_lang_items_in_sysroot` is skipped.
+- **Measured:** search requests 0.07 to 0.08 s median of 5, at most 48 MB; gate times in SPEC part 1, section 6.
+- **codebase-memory:** `index_status`, `index_repository` after GREEN and refactor;
+  `search_graph` `jaro_winkler`, `fuzzy search similarity`, `levenshtein`,
+  `open read only duckdb`, `read_loader_flag_value`; `query_graph` complexity on the
+  crate (`run_query_command_line` 13 to 3, `parse_query_command_arguments` 12 to 1);
+  `trace_path` inbound on the 8 changed functions.
+- **Next:** SPEC part 2, `forward-callees-query-graph`, plus the payload defect of part 1.
+
