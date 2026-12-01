@@ -3,10 +3,10 @@
 ## The answer
 
 **This phase builds three read-only CLI commands over the DuckDB file of the accepted itoa
-graph: a fuzzy search, the dependencies of an entity and its dependents up to N hops. An
-agent starts from an approximate name, gets candidates with exact keys, follows stored
-edges down and up, and is told at every node where the graph is incomplete and why. The
-phase is done when the production commands pass the 30 checks of section 5.**
+graph: a fuzzy search, the callees of an entity and its callers up to N hops. An agent
+starts from an approximate name, gets candidates with exact keys, follows stored calls
+down and up, and is told at every node where the graph is incomplete and why. The
+phase is done when the production commands pass the 29 checks of section 5.**
 
 Out of scope: every other command of the [CLI backlog](CLI-query-backlog.md), HTTP and MCP,
 every other repository, and any change to the mapper, the loader or the graph.
@@ -20,8 +20,8 @@ input    the DuckDB file written by the loader from the accepted run's export
          173 nodes, 686 edge rows: Calls 197, UsesType 203, Reads 98, Contains 92,
          Generates 45, Implements 32, Expands 15, Imports 4
 commands code-entities-search-fuzzy     approximate text  -> candidates with exact keys
-         forward-callees-query-graph    exact key         -> its edges out, with sites
-         reverse-callers-query-graph    exact key, hops   -> who depends on it, by hop
+         forward-callees-query-graph    exact key         -> what it calls, with call sites
+         reverse-callers-query-graph    exact key, hops   -> who calls it, by hop
 ```
 
 All itoa values in this file were measured on 2026-12-01 with read-only SQL and a Python
@@ -42,7 +42,7 @@ the agent trusts a wrong answer or goes back to grep.
 | J2 find, then go up | search `mulhi`, then callers with 3 hops | `div_rem_1e16`, `<u128 as Unsigned>::fmt`, `<u128 as private::Sealed>::write`. Hops 2 and 3 are trait impl members, so their caller lists are marked incomplete: source line 170 calls `Unsigned::fmt` from every signed `write`, stored against the trait method. |
 | J3 too many | search `write` | 14 candidates: 12 impl members, 1 trait method, 1 in `core`. Grouped; `i8 write` puts the `i8` member first. |
 | J4 nothing | search `digit count` | 0 candidates; the answer lists the 19 items reachable from outside the crate. |
-| J5 not a call | callers of `DECIMAL_PAIRS` | 0 calls, but 38 `Reads` rows from 6 functions. The answer says so; `--relation-kind Reads` walks them. |
+| J5 not a call | callers of `DECIMAL_PAIRS` | 0 calls, but 38 `Reads` rows from 6 functions. The answer says so, with the count per edge kind. |
 
 ## 2 — The three commands
 
@@ -67,7 +67,7 @@ the agent trusts a wrong answer or goes back to grep.
 | --- | --- |
 | 0 | Success, including an empty result. |
 | 1 | Internal failure (query error, unexpected row shape). |
-| 2 | Malformed request: unknown or repeated flag, missing operand, a query with no token, `--limit` outside 1 to 50, `--hops` outside 1 to 10, an unknown relation kind. |
+| 2 | Malformed request: unknown or repeated flag, missing operand, a query with no token, `--limit` outside 1 to 50, `--hops` outside 1 to 10. |
 | 3 | `--entity` matches no node (`entity_not_found`) or several (`entity_ambiguous`). |
 | 4 | The dataset is missing, not DuckDB, or lacks the loader's tables or columns. A missing file is not created. |
 
@@ -106,13 +106,12 @@ the agent trusts a wrong answer or goes back to grep.
   and traits, then the rest, then by key; at most 20, with `entry_point_total`.
 - The ranking is a selection aid, never a fact about the code.
 
-### 2.3 `forward-callees-query-graph --entity KEY [--relation-kind KIND]...`
+### 2.3 `forward-callees-query-graph --entity KEY`
 
-- `--relation-kind` may repeat; the default is `Calls`. One row per stored edge of those
-  kinds from the entity: `relation`, `resolution_kind`, target `key` (null with
+- One row per stored `Calls` edge from the entity: `resolution_kind`, target `key` (null with
   `unresolved_reason` when the edge has no target), target input category and item kind,
-  the site location (2.5), and for `Calls` the call source text and dispatch kind.
-- `target_out_count` counts the target's own edges of the same kinds. It is null with
+  the site location (2.5), the call source text and the dispatch kind.
+- `target_out_count` counts the target's own `Calls` edges. It is null with
   `target_out_unknown: external_not_in_graph` for a target that is not a local item.
 - A row to a target outside the crate carries `external_crate`, `proof_kind`, the stored
   lookup `assumptions` and `definition_path_claimed` (false on all 154 such rows of itoa):
@@ -121,11 +120,11 @@ the agent trusts a wrong answer or goes back to grep.
 - Order: site file, site byte start, target key.
 - `boundaries` lists the entity with its gaps (2.4).
 
-### 2.4 `reverse-callers-query-graph --entity KEY [--hops N] [--relation-kind KIND]...`
+### 2.4 `reverse-callers-query-graph --entity KEY [--hops N]`
 
-- Follows stored edges of the given kinds (default `Calls`) backwards; `--hops` defaults
+- Follows stored `Calls` edges backwards; `--hops` defaults
   to 1. Each node is reported once, at its lowest hop, with `via`: the nodes of the
-  previous hop it points to, in key order, each with the relation and every site.
+  previous hop it calls, in key order, each with every call site.
 - Order: hop, key.
 - `boundaries` lists every node of the walk, the entity included, that has a gap. Gaps are
   a set per node, in name order, and do not depend on the node's stored edge count:
@@ -135,11 +134,11 @@ the agent trusts a wrong answer or goes back to grep.
 | `public_entry_point` | The node is reachable from outside the crate; callers outside it are not in the graph. |
 | `trait_impl_member_dispatch_not_recorded` | An associated function whose key has the form `<T as Trait>::name` (read from the key text): calls through the trait method are stored against the trait method, not this node (BC-13). Carries the trait method's key when it is a node, and a `suggested_search`. |
 | `trait_method_impls_not_recorded` | An associated function with owner kind `Trait`: its impl members are not linked to it (BC-13). Carries the count of stored `Implements` edges into the trait and a `suggested_search`. |
-| `not_reached_by_selected_kinds` | No stored edge of the selected kinds comes in, but edges of other kinds do (except `Contains`); carries the count per kind. |
-| `no_recorded_dependents` | No stored edge of any kind except `Contains` comes in, and no gap above applies. |
+| `not_reached_by_calls` | No stored `Calls` edge comes in, but edges of other kinds do (except `Contains`); carries the count per kind, so 0 callers never reads as unused. |
+| `no_recorded_callers` | No stored edge of any kind except `Contains` comes in, and no gap above applies. |
 
 - `hop_limit`: `reached`, and `frontier`, the nodes of the last hop with the number of
-  their dependents not already reported, and the total.
+  their callers not already reported, and the total.
 - A `suggested_search` is labelled as a name search, never a graph fact.
 
 ### 2.5 Locations and operand errors
@@ -183,7 +182,7 @@ the agent trusts a wrong answer or goes back to grep.
 ## 5 — Verification criteria
 
 Each check can fail and names its request, its expected value and its evidence. The phase
-passes only when all 30 pass on one frozen executable. Requests are written without
+passes only when all 29 pass on one frozen executable. Requests are written without
 `--dataset-file-path`.
 
 ### Journeys
@@ -194,52 +193,51 @@ passes only when all 30 pass on one frozen executable. Requests are written with
 | V-02 | `callees --entity 'itoa::src/lib.rs::Buffer::format'` | 5 rows, `source` sites in `src/lib.rs`: `*mut T::cast` and `[T]::as_mut_ptr` (byte 3256), `itoa::src/lib.rs::private::Sealed::write` (3322, `target_gaps` `trait_method_impls_not_recorded`), `str::len` (3368), `core::hint::unreachable_unchecked` (3421). The 4 `core` rows have `target_out_count` null and `definition_path_claimed` false. |
 | V-03 | `callees --entity 'itoa::src/lib.rs::private::Sealed::write'` | 0 rows. One boundary, the entity: `trait_method_impls_not_recorded`, 12 `Implements` edges, `suggested_search` `Sealed write`. |
 | V-04 | `callers --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3` | Hop 1 `div_rem_1e16`, hop 2 `<u128 as Unsigned>::fmt` (2 sites), hop 3 `<u128 as private::Sealed>::write` (a `macro_expansion` site with its `origin` in `src/lib.rs`). Boundaries on hop 2 and hop 3, both `trait_impl_member_dispatch_not_recorded`. `hop_limit.reached` false. |
-| V-05 | the same with `--hops 2`, then `--hops 10` | Hops 2: 2 rows, frontier `<u128 as Unsigned>::fmt` with 1 dependent not reported. Hops 10: `results` and `boundaries` equal those of hops 3. |
+| V-05 | the same with `--hops 2`, then `--hops 10` | Hops 2: 2 rows, frontier `<u128 as Unsigned>::fmt` with 1 caller not reported. Hops 10: `results` and `boundaries` equal those of hops 3. |
 | V-06 | `callers --entity 'itoa::src/lib.rs::Buffer::format'` | 0 rows. One boundary, the entity, `public_entry_point` only (an inherent impl member has no trait gap). |
 | V-07 | `callers --entity '[T]::get_unchecked' --hops 2` | 7 rows at hop 1, 10 at hop 2. `<u128 as private::Sealed>::write` has `via` `<u128 as Unsigned>::fmt` and `slice_buffer_to_str`. Frontier total 2. |
-| V-08 | `callers --entity 'itoa::src/lib.rs::DECIMAL_PAIRS'`, then with `--relation-kind Calls --relation-kind Reads --hops 2` | First: 0 rows, gap `not_reached_by_selected_kinds` with `Reads` 38. Second: 6 rows at hop 1 (5 `Unsigned::fmt` members and `enc_16lsd`, via `Reads`), 5 at hop 2. |
-| V-09 | `callers --entity 'itoa::src/lib.rs::Buffer' --relation-kind UsesType` | 3 rows: `<Buffer as Clone>::clone`, `<Buffer as Default>::default`, `Buffer::new`. |
+| V-08 | `callers --entity 'itoa::src/lib.rs::DECIMAL_PAIRS'` | 0 rows. One boundary, the entity: `not_reached_by_calls` with `Reads` 38. |
 
 ### Search
 
 | Id | Request | Must hold |
 | --- | --- | --- |
-| V-10 | `search --query write` | 10 rows: `private::Sealed::write`, then the impl members for `i8`, `u8`, `i16`, `i32`, `i64`, `u16`, `u32`, `u64`, `i128`. `total_match_count` 14; 3 `name_groups` with 12, 1 and 1 (the `ExternalDefinition` `MaybeUninit<T>::write`). |
-| V-11 | `search --query 'i8 write' --limit 3` | `<i8 as private::Sealed>::write`, `private::Sealed::write`, `<u8 as private::Sealed>::write`; total 24. |
-| V-12 | `search --query 'Sealed write' --limit 14` | The 13 `write` nodes of `private::Sealed`, trait method first, then `itoa::src/lib.rs::private::Sealed`; total 29. |
-| V-13 | `search --query private::Sealed --limit 5`, `--query Buffer --limit 3`, `--query mulhi` | `private::Sealed` first (class 1), the next four class 2. `Buffer`: the struct, `private::Sealed::Buffer`, `<i8 as private::Sealed>::Buffer`, total 39. `mulhi`: 1 row, class 1. |
-| V-14 | `search --query 'digit count'` | 0 rows, `unmatched_tokens` `digit` and `count`, 19 `entry_points` starting `<Buffer as Clone>::clone`, `entry_point_total` 19. |
-| V-15 | `search --query 'itoa::src/lib.rs::Buffer::format'` | First row the key itself, class 0. |
+| V-09 | `search --query write` | 10 rows: `private::Sealed::write`, then the impl members for `i8`, `u8`, `i16`, `i32`, `i64`, `u16`, `u32`, `u64`, `i128`. `total_match_count` 14; 3 `name_groups` with 12, 1 and 1 (the `ExternalDefinition` `MaybeUninit<T>::write`). |
+| V-10 | `search --query 'i8 write' --limit 3` | `<i8 as private::Sealed>::write`, `private::Sealed::write`, `<u8 as private::Sealed>::write`; total 24. |
+| V-11 | `search --query 'Sealed write' --limit 14` | The 13 `write` nodes of `private::Sealed`, trait method first, then `itoa::src/lib.rs::private::Sealed`; total 29. |
+| V-12 | `search --query private::Sealed --limit 5`, `--query Buffer --limit 3`, `--query mulhi` | `private::Sealed` first (class 1), the next four class 2. `Buffer`: the struct, `private::Sealed::Buffer`, `<i8 as private::Sealed>::Buffer`, total 39. `mulhi`: 1 row, class 1. |
+| V-13 | `search --query 'digit count'` | 0 rows, `unmatched_tokens` `digit` and `count`, 19 `entry_points` starting `<Buffer as Clone>::clone`, `entry_point_total` 19. |
+| V-14 | `search --query 'itoa::src/lib.rs::Buffer::format'` | First row the key itself, class 0. |
 
 ### Errors
 
 | Id | Request | Must hold |
 | --- | --- | --- |
-| V-16 | `callees --entity format` and `callers --entity Buffer::format` | Exit 3, `entity_not_found`, `candidates` first row `itoa::src/lib.rs::Buffer::format`. |
-| V-17 | Per command: unknown flag, repeated `--query`, missing operand, `--query ''`, `--query '::'`, `--limit 0`, `--limit 51`, `--limit x`, `--hops 0`, `--hops 11`, `--relation-kind Foo`, no `--dataset-file-path` | Exit 2, stdout empty, one stderr line starting `malformed_request`. |
-| V-18 | `--dataset-file-path` to a missing file, a text file, a DuckDB file without the tables, and one with a column removed | Exit 4, stdout empty, one stderr line; the missing file still does not exist. |
+| V-15 | `callees --entity format` and `callers --entity Buffer::format` | Exit 3, `entity_not_found`, `candidates` first row `itoa::src/lib.rs::Buffer::format`. |
+| V-16 | Per command: unknown flag, repeated `--query`, missing operand, `--query ''`, `--query '::'`, `--limit 0`, `--limit 51`, `--limit x`, `--hops 0`, `--hops 11`, no `--dataset-file-path` | Exit 2, stdout empty, one stderr line starting `malformed_request`. |
+| V-17 | `--dataset-file-path` to a missing file, a text file, a DuckDB file without the tables, and one with a column removed | Exit 4, stdout empty, one stderr line; the missing file still does not exist. |
 
 ### Properties over the whole graph
 
 | Id | Must hold |
 | --- | --- |
-| V-19 | Each of the 173 keys, passed through a shell in single quotes: exits 0 as `--entity` for both walks; as a query returns itself first with class 0; and its leaf name with `--limit 50` lists it (predicted 173 of 173). |
-| V-20 | For every entity and for `Calls`, `Reads`, `UsesType`: callee rows and their source ranges equal oracle 1; hop-1 callers equal oracle 1; `--hops 10` equals the closure computed from oracle 1. |
-| V-21 | Callee rows over all entities sum to 197 for `Calls`; hop-1 caller rows to the 103 distinct pairs and their sites to 197. Callers at hop h are a subset of those at hop h+1. |
-| V-22 | Every `source` call site satisfies `source[byte_start..byte_end] == call_source_text`; every `origin` range lies inside its file. |
-| V-23 | Every key in every result, `via`, boundary, candidate and entry point is a node key of the file, or is null with an unresolved reason. |
-| V-24 | A test-only synthetic DuckDB file with a call cycle, two nodes with one key, and an edge without a target: the walk ends, the duplicate exits 3 `entity_ambiguous`, the edge is a row with `unresolved_reason`. |
-| V-25 | Every document validates against the frozen JSON schema of `schema_version` 1. |
+| V-18 | Each of the 173 keys, passed through a shell in single quotes: exits 0 as `--entity` for both walks; as a query returns itself first with class 0; and its leaf name with `--limit 50` lists it (predicted 173 of 173). |
+| V-19 | For every entity: callee rows and their source ranges equal oracle 1; hop-1 callers equal oracle 1; `--hops 10` equals the closure computed from oracle 1. |
+| V-20 | Callee rows over all entities sum to 197 for `Calls`; hop-1 caller rows to the 103 distinct pairs and their sites to 197. Callers at hop h are a subset of those at hop h+1. |
+| V-21 | Every `source` call site satisfies `source[byte_start..byte_end] == call_source_text`; every `origin` range lies inside its file. |
+| V-22 | Every key in every result, `via`, boundary, candidate and entry point is a node key of the file, or is null with an unresolved reason. |
+| V-23 | A test-only synthetic DuckDB file with a call cycle, two nodes with one key, and an edge without a target: the walk ends, the duplicate exits 3 `entity_ambiguous`, the edge is a row with `unresolved_reason`. |
+| V-24 | Every document validates against the frozen JSON schema of `schema_version` 1. |
 
 ### Read-only, determinism, provenance, cost
 
 | Id | Must hold |
 | --- | --- |
-| V-26 | Run as non-root with the file at mode 0444 in a directory at 0555: all checks pass, and after each command the file's SHA-256, size and mtime and the directory listing are unchanged. |
-| V-27 | Each request twice gives equal bytes; so does a test-only copy with every row inserted in reverse order, and a file from a second production run in another directory. |
-| V-28 | Every document's `dataset` equals `full_graph_dataset_info`, which equals the freeze. A test-only copy with every `itoa::` prefix renamed gives the renamed answers, and a named grep finds no frozen digest, key or count in the production crate's `src/`. |
-| V-29 | Wall time and peak memory are recorded for every request. The budget is 5 times the measured release median of the slowest request; 2 s is the kill limit. |
-| V-30 | `cargo fmt`, clippy with `-D warnings`, the new crate's tests and the itoa source tests pass with nonzero selected counts. The workspace gate is run and reported as AGENTS.md requires: not PASS while `test_lang_items_in_sysroot` is skipped. |
+| V-25 | Run as non-root with the file at mode 0444 in a directory at 0555: all checks pass, and after each command the file's SHA-256, size and mtime and the directory listing are unchanged. |
+| V-26 | Each request twice gives equal bytes; so does a test-only copy with every row inserted in reverse order, and a file from a second production run in another directory. |
+| V-27 | Every document's `dataset` equals `full_graph_dataset_info`, which equals the freeze. A test-only copy with every `itoa::` prefix renamed gives the renamed answers, and a named grep finds no frozen digest, key or count in the production crate's `src/`. |
+| V-28 | Wall time and peak memory are recorded for every request. The budget is 5 times the measured release median of the slowest request; 2 s is the kill limit. |
+| V-29 | `cargo fmt`, clippy with `-D warnings`, the new crate's tests and the itoa source tests pass with nonzero selected counts. The workspace gate is run and reported as AGENTS.md requires: not PASS while `test_lang_items_in_sysroot` is skipped. |
 
 ## Reference
 
@@ -252,9 +250,9 @@ passes only when all 30 pass on one frozen executable. Requests are written with
 | Q-D3 | Fuzzy search is the first command. | User, 2026-11-21: without it the first question gets zero answers. |
 | Q-D4 | CLI commands with the old route names, no HTTP. | Phase ReadMe: no HTTP or MCP in this phase. |
 | Q-D5 | The entity key is the qualified path. The stored identity key is JSON of up to 823 characters. | Measured, 173 of 173 unique on itoa. |
-| Q-D6 | Blast radius is `reverse-callers-query-graph --hops N`. | Merged on 2026-12-01 to keep three commands. |
+| Q-D6 | Blast radius is `reverse-callers-query-graph --hops N`, over `Calls` only. | Merged on 2026-12-01 to keep three commands. |
 | Q-D7 | The missing edge from an impl member to its trait method is not added; it is a reported gap and producer backlog BC-13. | Phase ReadMe: no producer change. Assumed on 2026-12-01; the user may reverse it. |
-| Q-D8 | Both walks take `--relation-kind`, default `Calls`. Without it, `DECIMAL_PAIRS` (38 reads) and `Integer` (12 implements, 4 type uses) look unused. | Both reviews, 2026-12-01; no producer change. The user may reverse it. |
+| Q-D8 | Both walks follow `Calls` only. Other inbound edges are reported as counts per kind (`not_reached_by_calls`), so `DECIMAL_PAIRS` (38 reads) and `Integer` (12 implements, 4 type uses) never look unused. Walking them is backlog BQ-01. | User, 2026-12-01: the revised PRD with this cut. |
 | Q-D9 | Gaps are reported on every node they apply to, not only where a walk stops. | Both reviews, 2026-12-01: `<u128 as Unsigned>::fmt` has 1 stored caller and misses 5. |
 
 ### Out of scope
@@ -263,8 +261,16 @@ passes only when all 30 pass on one frozen executable. Requests are written with
   can be queried directly.
 - `code-entity-detail-view`: its content is in each search candidate, and a key query
   returns its node first.
-- Source text beyond the stored call text; a forward walk over several hops; paging
+- Walks over `Reads`, `UsesType` or `Implements` (BQ-01). Source text beyond the stored
+  call text; a forward walk over several hops; paging
   cursors beyond 50 matches; search filters; a text format; other repositories.
+
+### Backlog of this phase
+
+| Id | Item | Trigger |
+| --- | --- | --- |
+| BQ-01 | `--relation-kind` on both walks, so an agent can walk `Reads`, `UsesType` and `Implements` (who reads `DECIMAL_PAIRS`, who uses `Buffer`). Specified in the reviewed draft at `97cc44721`. | The first agent journey that needs a non-call walk. |
+| BC-13 | The impl member to trait method edge (producer backlog). | A producer phase. |
 
 ### Reviews
 
