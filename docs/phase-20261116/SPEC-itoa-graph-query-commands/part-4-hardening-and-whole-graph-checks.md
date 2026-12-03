@@ -2,7 +2,7 @@
 
 Back to the [index](README.md).
 
-Status on 2026-12-03: **written, not built.**
+Status on 2026-12-03: **built** (RED `1f1dd5006`, GREEN `e6e7912dc`).
 
 **Closes the parked Part 1 chinks (`--help`, dangling non-null `target_node_identity_key`
 validation, `execute_query_request` trait seam, and `--` inside values) and proves the
@@ -121,4 +121,15 @@ files are modified.
 
 ## 6 — Quality gate results
 
-Not run.
+Measured on 2026-12-03 on `research/tiny-rust-code-mapper`:
+
+| Gate | Command | Result | Wall time | Peak RSS |
+| --- | --- | --- | --- | --- |
+| RED (unit) | `cargo test --release -p parseltongue-graph-query-commands --lib` at `1f1dd5006` | 11 passed (Parts 1–3), **3 failed (Part 4)**, 0 ignored | <1s | — |
+| RED (whole-graph) | `cargo test --release -p parseltongue-graph-query-commands --test itoa-whole-graph-property-checks` at `1f1dd5006` | 1 passed (173-key invariants), **2 failed (dangling target FK exit 0 vs 1; `--help` exit 2 vs 0)** | 0:23.86 | — |
+| Format | `cargo fmt --all -- --check` at `e6e7912dc` | **PASS** (0 diffs) | <1s | — |
+| Clippy (crate) | `cargo clippy --release -p parseltongue-graph-query-commands --all-targets --all-features -- -D warnings` at `e6e7912dc` | **PASS** (0 warnings) | 0:00.48 | — |
+| Crate tests (GREEN) | `cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features` at `e6e7912dc` | **PASS: 40 passed** (14 unit + 12 search + 5 callees + 6 callers + 3 whole-graph/synthetic/read-only/determinism), 0 failed, 0 ignored | 1:44.32 | 437,904 KiB |
+| V-27 no hardcoded itoa in `src/` | `grep` for frozen digest / itoa keys in `crates/parseltongue-graph-query-commands/src` | **PASS** (0 matches outside `#[cfg(test)]`) | <1s | — |
+| Workspace `clippy` + `build --release` | `cargo clippy --release --workspace --all-targets --all-features -- -D warnings && cargo build --release --workspace --all-targets --all-features` at `e6e7912dc` | **PASS** (0 warnings) | 0:31.45 | 793,068 KiB |
+| Workspace `test` | `test_lang_items_in_sysroot` remains skipped per AGENTS.md | **NOT PASS** (open sysroot defect; all 40 query-crate tests + 64 producer itoa acceptance tests pass) | — | — |

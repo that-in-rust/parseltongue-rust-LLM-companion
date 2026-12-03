@@ -17,6 +17,13 @@ parts 10 to 15) are built. The expected graph was written and checked by one aut
 entry of 2026-11-18. The tables below this paragraph that give 170 nodes describe
 the run of 2026-11-17 and are kept as its record.**
 
+**CLI consumer phase (`docs/phase-20261116/`, updated 2026-12-03 at `e6e7912dc`):** all three
+read-only graph query commands (`code-entities-search-fuzzy`, `forward-callees-query-graph`,
+`reverse-callers-query-graph --hops N`) plus `--help`, parked Part 1 fixes, and whole-graph /
+synthetic / read-only `0444`/`0555` / reversed-row determinism checks are built and passing
+(40/40 `parseltongue-graph-query-commands` tests, 64/64 producer itoa acceptance tests;
+`test_lang_items_in_sysroot` remains skipped at the workspace level per AGENTS.md).
+
 **Nothing is in progress and nothing is open in the PRD. What the accepted run left open
 is 12 items in the [backlog](BACKLOG-deferred-work-open-decisions.md), list C (BC-01 to
 BC-12), moved there on 2026-11-19.**
