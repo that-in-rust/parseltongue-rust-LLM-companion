@@ -35,69 +35,19 @@ pub(crate) fn collect_node_boundary_record(
     node_row: &GraphQueryNodeRecord,
 ) -> Option<GraphNodeBoundaryRecord> {
     let key = node_row.node_qualified_path_text.as_deref()?;
-    let mut gaps = Vec::new();
-
-    if node_row.node_reachable_outside_crate_flag == Some(true) {
-        gaps.push(GraphGapDetailRecord {
-            kind: "public_entry_point".to_owned(),
-            ..GraphGapDetailRecord::default()
-        });
-    }
-
-    if node_row.node_item_kind_value.as_deref() == Some("AssociatedFunction")
-        && let Some((prefix, trait_path, method_name)) = parse_trait_impl_member_key(key)
-    {
-        let candidate_trait_method_key = format!("{prefix}{trait_path}::{method_name}");
-        let trait_method_key = row_tables
-            .nodes
-            .iter()
-            .filter_map(|node| node.node_qualified_path_text.as_deref())
-            .find(|node_key| *node_key == candidate_trait_method_key)
-            .map(str::to_owned);
-        let trait_leaf = leaf_name_from_key(trait_path);
-        gaps.push(GraphGapDetailRecord {
-            kind: "trait_impl_member_dispatch_not_recorded".to_owned(),
-            trait_method_key,
-            suggested_search: Some(format!("{trait_leaf} {method_name}")),
-            suggested_search_note: Some(SUGGESTED_SEARCH_NOTE_TEXT.to_owned()),
-            derived_from_key: Some(true),
-            ..GraphGapDetailRecord::default()
-        });
-    }
-
-    if is_trait_associated_function(node_row) {
-        let trait_key = parent_key_before_last_separator(key);
-        let implements_count = trait_key
-            .map(|parent_key| {
-                row_tables
-                    .edges
-                    .iter()
-                    .filter(|edge| {
-                        edge.edge_relation_kind == "Implements"
-                            && edge.target_key.as_deref() == Some(parent_key)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        let trait_leaf = trait_key.map(leaf_name_from_key).unwrap_or_default();
-        let method_leaf = leaf_name_from_key(key);
-        gaps.push(GraphGapDetailRecord {
-            kind: "trait_method_impls_not_recorded".to_owned(),
-            implements_count: Some(implements_count),
-            suggested_search: Some(format!("{trait_leaf} {method_leaf}").trim().to_owned()),
-            suggested_search_note: Some(SUGGESTED_SEARCH_NOTE_TEXT.to_owned()),
-            ..GraphGapDetailRecord::default()
-        });
-    }
-
     let (inbound_calls_count, other_inbound_counts) = collect_inbound_edge_summary(row_tables, key);
-    if inbound_calls_count == 0 && !other_inbound_counts.is_empty() {
-        gaps.push(GraphGapDetailRecord {
-            kind: "not_reached_by_calls".to_owned(),
-            other_inbound_counts: Some(other_inbound_counts),
-            ..GraphGapDetailRecord::default()
-        });
-    } else if inbound_calls_count == 0 && other_inbound_counts.is_empty() && gaps.is_empty() {
+
+    let mut gaps = [
+        build_public_entry_point_gap(node_row),
+        build_trait_impl_member_gap(row_tables, node_row, key),
+        build_trait_method_impls_gap(row_tables, node_row, key),
+        build_not_reached_by_calls_gap(inbound_calls_count, &other_inbound_counts),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+
+    if inbound_calls_count == 0 && other_inbound_counts.is_empty() && gaps.is_empty() {
         gaps.push(GraphGapDetailRecord {
             kind: "no_recorded_callers".to_owned(),
             ..GraphGapDetailRecord::default()
@@ -111,6 +61,83 @@ pub(crate) fn collect_node_boundary_record(
     Some(GraphNodeBoundaryRecord {
         key: key.to_owned(),
         gaps,
+    })
+}
+
+fn build_public_entry_point_gap(node_row: &GraphQueryNodeRecord) -> Option<GraphGapDetailRecord> {
+    (node_row.node_reachable_outside_crate_flag == Some(true)).then(|| GraphGapDetailRecord {
+        kind: "public_entry_point".to_owned(),
+        ..GraphGapDetailRecord::default()
+    })
+}
+
+fn build_trait_impl_member_gap(
+    row_tables: &GraphQueryRowTables,
+    node_row: &GraphQueryNodeRecord,
+    key: &str,
+) -> Option<GraphGapDetailRecord> {
+    if node_row.node_item_kind_value.as_deref() != Some("AssociatedFunction") {
+        return None;
+    }
+    let (prefix, trait_path, method_name) = parse_trait_impl_member_key(key)?;
+    let candidate_trait_method_key = format!("{prefix}{trait_path}::{method_name}");
+    let trait_method_key = row_tables
+        .nodes
+        .iter()
+        .filter_map(|node| node.node_qualified_path_text.as_deref())
+        .find(|node_key| *node_key == candidate_trait_method_key)
+        .map(str::to_owned);
+    let trait_leaf = leaf_name_from_key(trait_path);
+    Some(GraphGapDetailRecord {
+        kind: "trait_impl_member_dispatch_not_recorded".to_owned(),
+        trait_method_key,
+        suggested_search: Some(format!("{trait_leaf} {method_name}")),
+        suggested_search_note: Some(SUGGESTED_SEARCH_NOTE_TEXT.to_owned()),
+        derived_from_key: Some(true),
+        ..GraphGapDetailRecord::default()
+    })
+}
+
+fn build_trait_method_impls_gap(
+    row_tables: &GraphQueryRowTables,
+    node_row: &GraphQueryNodeRecord,
+    key: &str,
+) -> Option<GraphGapDetailRecord> {
+    if !is_trait_associated_function(node_row) {
+        return None;
+    }
+    let trait_key = parent_key_before_last_separator(key);
+    let implements_count = trait_key
+        .map(|parent_key| {
+            row_tables
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.edge_relation_kind == "Implements"
+                        && edge.target_key.as_deref() == Some(parent_key)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let trait_leaf = trait_key.map(leaf_name_from_key).unwrap_or_default();
+    let method_leaf = leaf_name_from_key(key);
+    Some(GraphGapDetailRecord {
+        kind: "trait_method_impls_not_recorded".to_owned(),
+        implements_count: Some(implements_count),
+        suggested_search: Some(format!("{trait_leaf} {method_leaf}").trim().to_owned()),
+        suggested_search_note: Some(SUGGESTED_SEARCH_NOTE_TEXT.to_owned()),
+        ..GraphGapDetailRecord::default()
+    })
+}
+
+fn build_not_reached_by_calls_gap(
+    inbound_calls_count: usize,
+    other_inbound_counts: &BTreeMap<String, usize>,
+) -> Option<GraphGapDetailRecord> {
+    (inbound_calls_count == 0 && !other_inbound_counts.is_empty()).then(|| GraphGapDetailRecord {
+        kind: "not_reached_by_calls".to_owned(),
+        other_inbound_counts: Some(other_inbound_counts.clone()),
+        ..GraphGapDetailRecord::default()
     })
 }
 
