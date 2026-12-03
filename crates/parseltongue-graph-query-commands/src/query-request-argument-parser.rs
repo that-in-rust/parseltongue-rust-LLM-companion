@@ -272,4 +272,86 @@ mod tests {
             }))
         );
     }
+
+    /// REQ-RUST-201.0: malformed callees argv is rejected and both verbs parse cleanly.
+    #[test]
+    fn test_callees_request_rejects_malformed_argv() {
+        let mut malformed_arguments = vec![
+            build_request_arguments(&["callees"]),
+            build_request_arguments(&["callees", "--dataset-file-path", "graph.duckdb"]),
+            build_request_arguments(&["callees", "--entity", "itoa::src/lib.rs::Buffer::format"]),
+            build_request_arguments(&[
+                "callees",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "",
+            ]),
+            build_request_arguments(&[
+                "callees",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--entity",
+                "b",
+            ]),
+            build_request_arguments(&[
+                "callees",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--unknown",
+                "x",
+            ]),
+            build_request_arguments(&[
+                "forward-callees-query-graph",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+            ]),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            malformed_arguments.push(vec![
+                OsString::from("callees"),
+                OsString::from("--dataset-file-path"),
+                OsString::from("graph.duckdb"),
+                OsString::from("--entity"),
+                OsString::from_vec(vec![0xff]),
+            ]);
+        }
+
+        malformed_arguments.iter().for_each(|arguments| {
+            assert!(matches!(
+                parse_query_command_arguments(arguments),
+                Err(GraphQueryCommandError::MalformedRequest { .. })
+            ));
+        });
+
+        let valid_short = build_request_arguments(&[
+            "callees",
+            "--entity",
+            "itoa::src/lib.rs::Buffer::format",
+            "--dataset-file-path",
+            "graph.duckdb",
+        ]);
+        let valid_long = build_request_arguments(&[
+            "forward-callees-query-graph",
+            "--dataset-file-path",
+            "graph.duckdb",
+            "--entity",
+            "itoa::src/lib.rs::Buffer::format",
+        ]);
+        let expected = Ok(QueryCommandRequest::ForwardCallees(
+            super::ForwardCalleesRequest {
+                dataset_file_path: PathBuf::from("graph.duckdb"),
+                entity_key: "itoa::src/lib.rs::Buffer::format".to_owned(),
+            },
+        ));
+        assert_eq!(parse_query_command_arguments(&valid_short), expected);
+        assert_eq!(parse_query_command_arguments(&valid_long), expected);
+    }
 }
