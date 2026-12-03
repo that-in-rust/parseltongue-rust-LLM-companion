@@ -2,6 +2,8 @@ use parseltongue_core_row_types::GraphQueryEdgeRecord;
 use serde::Serialize;
 use serde_json::Value;
 
+const MACRO_SOURCE_PATH_PREFIX: &str = ".parseltongue/macro-source/";
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct MacroTokenOriginSpan {
     pub file: String,
@@ -25,12 +27,64 @@ pub struct QuerySiteLocationRecord {
     pub origin: Option<MacroTokenOriginPair>,
 }
 
-#[allow(unused_variables)]
 pub(crate) fn build_edge_site_location(
     edge_row: &GraphQueryEdgeRecord,
     dispatch_metadata: Option<&Value>,
 ) -> Option<QuerySiteLocationRecord> {
-    todo!("implement REQ-RUST-204.0 site location and macro origin builder")
+    let file = edge_row.site_source_file_path.as_ref()?.clone();
+    let byte_start = edge_row.site_byte_start_value?;
+    let byte_end = edge_row.site_byte_end_value?;
+    let is_macro_expansion = file.starts_with(MACRO_SOURCE_PATH_PREFIX);
+    let text_kind = if is_macro_expansion {
+        "macro_expansion"
+    } else {
+        "source"
+    };
+    let origin = if is_macro_expansion {
+        dispatch_metadata.and_then(parse_macro_token_origin_pair)
+    } else {
+        None
+    };
+
+    Some(QuerySiteLocationRecord {
+        file,
+        byte_start,
+        byte_end,
+        text_kind: text_kind.to_owned(),
+        origin,
+    })
+}
+
+fn parse_macro_token_origin_pair(dispatch_metadata: &Value) -> Option<MacroTokenOriginPair> {
+    let origin_value = dispatch_metadata.get("expansion_source_origin")?;
+    let first_token = parse_macro_token_origin_span(origin_value.get("site_first_token_origin")?)?;
+    let last_token = parse_macro_token_origin_span(origin_value.get("site_last_token_origin")?)?;
+    Some(MacroTokenOriginPair {
+        first_token,
+        last_token,
+    })
+}
+
+fn parse_macro_token_origin_span(token_origin_value: &Value) -> Option<MacroTokenOriginSpan> {
+    let file = token_origin_value
+        .get("token_source_relative_path")?
+        .as_str()?
+        .to_owned();
+    let byte_range = token_origin_value
+        .get("token_source_byte_range")?
+        .as_array()?;
+    let byte_start = byte_range.first()?.as_i64()?;
+    let byte_end = byte_range.get(1)?.as_i64()?;
+    let kind = token_origin_value
+        .get("token_source_origin_kind")?
+        .as_str()?
+        .to_owned();
+    Some(MacroTokenOriginSpan {
+        file,
+        byte_start,
+        byte_end,
+        kind,
+    })
 }
 
 #[cfg(test)]

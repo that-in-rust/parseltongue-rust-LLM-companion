@@ -12,7 +12,7 @@ use crate::query_request_argument_parser::{QueryCommandRequest, parse_query_comm
 use parseltongue_table_store_traits::GraphQueryRowSourcePort;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[path = "call-graph-walk-traversal.rs"]
@@ -92,12 +92,12 @@ fn build_query_response_bytes(
 }
 
 fn serialize_json_document_line(
-    dataset_file_path: &PathBuf,
+    dataset_file_path: &Path,
     document: &impl serde::Serialize,
 ) -> Result<Vec<u8>, GraphQueryCommandError> {
     let mut response_bytes =
         serde_json::to_vec(document).map_err(|error| GraphQueryCommandError::InternalFailure {
-            file_path: dataset_file_path.clone(),
+            file_path: dataset_file_path.to_path_buf(),
             detail: error.to_string(),
         })?;
     response_bytes.push(b'\n');

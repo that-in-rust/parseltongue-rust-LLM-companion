@@ -1,6 +1,19 @@
-use crate::query_request_argument_parser::ForwardCalleesRequest;
-use crate::query_response_document_builder::{EntityLookupErrorDocument, ForwardCalleesDocument};
-use parseltongue_core_row_types::GraphQueryRowTables;
+use crate::entity_search_ranking_rules::{build_query_token_list, rank_entity_search_matches};
+use crate::graph_gap_reason_rules::{collect_node_boundary_record, collect_target_gap_kinds};
+use crate::query_request_argument_parser::{EntitySearchRequest, ForwardCalleesRequest};
+use crate::query_response_document_builder::{
+    EntityLookupErrorDetail, EntityLookupErrorDocument, ForwardCalleeRow, ForwardCalleesDocument,
+    build_dataset_summary_record,
+};
+use crate::site_location_record_builder::build_edge_site_location;
+use parseltongue_core_row_types::{
+    GraphQueryEdgeRecord, GraphQueryNodeRecord, GraphQueryRowTables,
+};
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+const FORWARD_CALLEES_COMMAND_NAME: &str = "forward-callees-query-graph";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ForwardCalleesOutcome {
@@ -8,12 +21,270 @@ pub enum ForwardCalleesOutcome {
     LookupError(EntityLookupErrorDocument),
 }
 
-#[allow(unused_variables)]
 pub fn build_forward_callees_outcome(
     row_tables: &GraphQueryRowTables,
     request: &ForwardCalleesRequest,
 ) -> ForwardCalleesOutcome {
-    todo!("implement REQ-RUST-202.0 through REQ-RUST-207.0 forward callees traversal")
+    let matching_nodes = row_tables
+        .nodes
+        .iter()
+        .filter(|node_row| {
+            node_row.node_qualified_path_text.as_deref() == Some(request.entity_key.as_str())
+        })
+        .collect::<Vec<_>>();
+
+    match matching_nodes.as_slice() {
+        [] => ForwardCalleesOutcome::LookupError(build_entity_lookup_error_document(
+            row_tables,
+            request,
+            "entity_not_found",
+        )),
+        [entity_node] => ForwardCalleesOutcome::Found(build_forward_callees_document(
+            row_tables,
+            request,
+            entity_node,
+        )),
+        _ => ForwardCalleesOutcome::LookupError(build_entity_lookup_error_document(
+            row_tables,
+            request,
+            "entity_ambiguous",
+        )),
+    }
+}
+
+fn build_entity_lookup_error_document(
+    row_tables: &GraphQueryRowTables,
+    request: &ForwardCalleesRequest,
+    error_kind: &str,
+) -> EntityLookupErrorDocument {
+    let candidates = if build_query_token_list(&request.entity_key).is_empty() {
+        Vec::new()
+    } else {
+        let search_request = EntitySearchRequest {
+            dataset_file_path: request.dataset_file_path.clone(),
+            query_text: request.entity_key.clone(),
+            limit_value: 10,
+        };
+        rank_entity_search_matches(row_tables, &search_request).results
+    };
+    EntityLookupErrorDocument {
+        schema_version: 1,
+        command: FORWARD_CALLEES_COMMAND_NAME.to_owned(),
+        dataset: build_dataset_summary_record(row_tables),
+        error: EntityLookupErrorDetail {
+            kind: error_kind.to_owned(),
+            operand: request.entity_key.clone(),
+        },
+        candidates,
+    }
+}
+
+fn build_forward_callees_document(
+    row_tables: &GraphQueryRowTables,
+    request: &ForwardCalleesRequest,
+    entity_node: &GraphQueryNodeRecord,
+) -> ForwardCalleesDocument {
+    let node_by_key = row_tables
+        .nodes
+        .iter()
+        .filter_map(|node_row| {
+            let key = node_row.node_qualified_path_text.as_deref()?;
+            Some((key, node_row))
+        })
+        .collect::<HashMap<_, _>>();
+    let outgoing_calls_by_key = row_tables
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_relation_kind == "Calls")
+        .fold(HashMap::<&str, usize>::new(), |mut counts, edge| {
+            *counts.entry(edge.source_key.as_str()).or_insert(0) += 1;
+            counts
+        });
+
+    let mut results = row_tables
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_relation_kind == "Calls" && edge.source_key == request.entity_key)
+        .map(|edge| build_forward_callee_row(edge, &node_by_key, &outgoing_calls_by_key))
+        .collect::<Vec<_>>();
+    results.sort_by(compare_forward_callee_rows);
+
+    let result_count = results.len();
+    let boundaries = collect_node_boundary_record(row_tables, entity_node)
+        .into_iter()
+        .collect();
+
+    ForwardCalleesDocument {
+        schema_version: 1,
+        command: FORWARD_CALLEES_COMMAND_NAME.to_owned(),
+        dataset: build_dataset_summary_record(row_tables),
+        entity: request.entity_key.clone(),
+        results,
+        result_count,
+        boundaries,
+    }
+}
+
+fn build_forward_callee_row(
+    edge_row: &GraphQueryEdgeRecord,
+    node_by_key: &HashMap<&str, &GraphQueryNodeRecord>,
+    outgoing_calls_by_key: &HashMap<&str, usize>,
+) -> ForwardCalleeRow {
+    let dispatch_metadata = edge_row
+        .edge_dispatch_metadata_text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let target_node = edge_row
+        .target_key
+        .as_deref()
+        .and_then(|key| node_by_key.get(key).copied());
+    let target_input_category = target_node.and_then(|node| node.node_input_category.clone());
+    let target_item_kind = target_node.and_then(|node| node.node_item_kind_value.clone());
+    let is_local_item = target_input_category.as_deref() == Some("LocalItem");
+    let is_external_target = matches!(
+        target_input_category.as_deref(),
+        Some("ExternalDefinition" | "Builtin")
+    );
+
+    let (target_out_count, target_out_unknown) = match (&edge_row.target_key, is_local_item) {
+        (Some(target_key), true) => (
+            Some(
+                outgoing_calls_by_key
+                    .get(target_key.as_str())
+                    .copied()
+                    .unwrap_or(0),
+            ),
+            None,
+        ),
+        (Some(_), false) => (None, Some("external_not_in_graph".to_owned())),
+        (None, _) => (None, None),
+    };
+
+    let (external_crate, proof_kind, assumptions, definition_path_claimed) = if is_external_target {
+        extract_external_target_metadata(target_node, dispatch_metadata.as_ref())
+    } else {
+        (None, None, None, None)
+    };
+
+    ForwardCalleeRow {
+        resolution_kind: edge_row.edge_resolution_kind_value.clone(),
+        target_key: edge_row.target_key.clone(),
+        unresolved_reason: edge_row.edge_unresolved_reason_value.clone(),
+        target_input_category,
+        target_item_kind,
+        site: build_edge_site_location(edge_row, dispatch_metadata.as_ref()),
+        call_source_text: dispatch_metadata
+            .as_ref()
+            .and_then(|value| value.get("call_source_text"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        dispatch_kind: dispatch_metadata
+            .as_ref()
+            .and_then(|value| value.get("dispatch_kind"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        target_out_count,
+        target_out_unknown,
+        external_crate,
+        proof_kind,
+        assumptions,
+        definition_path_claimed,
+        target_gaps: target_node
+            .map(collect_target_gap_kinds)
+            .unwrap_or_default(),
+    }
+}
+
+fn extract_external_target_metadata(
+    target_node: Option<&GraphQueryNodeRecord>,
+    dispatch_metadata: Option<&Value>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<Vec<String>>,
+    Option<bool>,
+) {
+    let external_crate = target_node
+        .and_then(|node| serde_json::from_str::<Value>(&node.node_payload_json_text).ok())
+        .and_then(|payload| {
+            payload
+                .get("node_target_identity")
+                .and_then(|identity| identity.get("external_crate_name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let proof_record =
+        dispatch_metadata.and_then(|value| value.get("external_target_proof_record"));
+    let proof_kind = proof_record
+        .and_then(|record| record.get("external_site_proof_kind"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let definition_path_claimed = proof_record
+        .and_then(|record| record.get("external_definition_path_claimed_flag"))
+        .and_then(Value::as_bool);
+    let assumptions = dispatch_metadata
+        .and_then(|value| value.get("core_member_lookup_evidence"))
+        .and_then(|evidence| evidence.get("lookup_assumption_values"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    (
+        external_crate,
+        proof_kind,
+        Some(assumptions),
+        definition_path_claimed,
+    )
+}
+
+fn compare_forward_callee_rows(left: &ForwardCalleeRow, right: &ForwardCalleeRow) -> Ordering {
+    compare_option_some_first(
+        left.site.as_ref().map(|site| site.file.as_str()),
+        right.site.as_ref().map(|site| site.file.as_str()),
+    )
+    .then_with(|| {
+        compare_option_some_first(
+            left.site.as_ref().map(|site| site.byte_start),
+            right.site.as_ref().map(|site| site.byte_start),
+        )
+    })
+    .then_with(|| {
+        compare_option_some_first(left.target_key.as_deref(), right.target_key.as_deref())
+    })
+    .then_with(|| {
+        compare_option_some_first(
+            left.site.as_ref().map(|site| site.byte_end),
+            right.site.as_ref().map(|site| site.byte_end),
+        )
+    })
+    .then_with(|| left.resolution_kind.cmp(&right.resolution_kind))
+    .then_with(|| {
+        compare_option_some_first(
+            left.unresolved_reason.as_deref(),
+            right.unresolved_reason.as_deref(),
+        )
+    })
+    .then_with(|| {
+        compare_option_some_first(
+            left.call_source_text.as_deref(),
+            right.call_source_text.as_deref(),
+        )
+    })
+}
+
+fn compare_option_some_first<T: Ord>(left: Option<T>, right: Option<T>) -> Ordering {
+    match (left, right) {
+        (Some(left_value), Some(right_value)) => left_value.cmp(&right_value),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 #[cfg(test)]

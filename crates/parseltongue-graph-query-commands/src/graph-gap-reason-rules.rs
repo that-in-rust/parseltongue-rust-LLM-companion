@@ -1,6 +1,9 @@
+use crate::entity_search_ranking_rules::leaf_name_from_key;
 use parseltongue_core_row_types::{GraphQueryNodeRecord, GraphQueryRowTables};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+const SUGGESTED_SEARCH_NOTE_TEXT: &str = "name search, not a graph fact";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct GraphGapDetailRecord {
@@ -19,17 +22,157 @@ pub struct GraphNodeBoundaryRecord {
     pub gaps: Vec<GraphGapDetailRecord>,
 }
 
-#[allow(unused_variables)]
 pub(crate) fn collect_target_gap_kinds(target_node: &GraphQueryNodeRecord) -> Vec<String> {
-    todo!("implement REQ-RUST-206.0 target gap rules")
+    if is_trait_associated_function(target_node) {
+        vec!["trait_method_impls_not_recorded".to_owned()]
+    } else {
+        Vec::new()
+    }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn collect_node_boundary_record(
     row_tables: &GraphQueryRowTables,
     node_row: &GraphQueryNodeRecord,
 ) -> Option<GraphNodeBoundaryRecord> {
-    todo!("implement REQ-RUST-206.0 node boundary gap rules")
+    let key = node_row.node_qualified_path_text.as_deref()?;
+    let mut gaps = Vec::new();
+
+    if node_row.node_reachable_outside_crate_flag == Some(true) {
+        gaps.push(GraphGapDetailRecord {
+            kind: "public_entry_point".to_owned(),
+            ..GraphGapDetailRecord::default()
+        });
+    }
+
+    if node_row.node_item_kind_value.as_deref() == Some("AssociatedFunction")
+        && let Some((prefix, trait_path, method_name)) = parse_trait_impl_member_key(key)
+    {
+        let candidate_trait_method_key = format!("{prefix}{trait_path}::{method_name}");
+        let trait_method_key = row_tables
+            .nodes
+            .iter()
+            .filter_map(|node| node.node_qualified_path_text.as_deref())
+            .find(|node_key| *node_key == candidate_trait_method_key)
+            .map(str::to_owned);
+        let trait_leaf = leaf_name_from_key(trait_path);
+        gaps.push(GraphGapDetailRecord {
+            kind: "trait_impl_member_dispatch_not_recorded".to_owned(),
+            trait_method_key,
+            suggested_search: Some(format!("{trait_leaf} {method_name}")),
+            suggested_search_note: Some(SUGGESTED_SEARCH_NOTE_TEXT.to_owned()),
+            derived_from_key: Some(true),
+            ..GraphGapDetailRecord::default()
+        });
+    }
+
+    if is_trait_associated_function(node_row) {
+        let trait_key = parent_key_before_last_separator(key);
+        let implements_count = trait_key
+            .map(|parent_key| {
+                row_tables
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.edge_relation_kind == "Implements"
+                            && edge.target_key.as_deref() == Some(parent_key)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let trait_leaf = trait_key.map(leaf_name_from_key).unwrap_or_default();
+        let method_leaf = leaf_name_from_key(key);
+        gaps.push(GraphGapDetailRecord {
+            kind: "trait_method_impls_not_recorded".to_owned(),
+            implements_count: Some(implements_count),
+            suggested_search: Some(format!("{trait_leaf} {method_leaf}").trim().to_owned()),
+            suggested_search_note: Some(SUGGESTED_SEARCH_NOTE_TEXT.to_owned()),
+            ..GraphGapDetailRecord::default()
+        });
+    }
+
+    let (inbound_calls_count, other_inbound_counts) = collect_inbound_edge_summary(row_tables, key);
+    if inbound_calls_count == 0 && !other_inbound_counts.is_empty() {
+        gaps.push(GraphGapDetailRecord {
+            kind: "not_reached_by_calls".to_owned(),
+            other_inbound_counts: Some(other_inbound_counts),
+            ..GraphGapDetailRecord::default()
+        });
+    } else if inbound_calls_count == 0 && other_inbound_counts.is_empty() && gaps.is_empty() {
+        gaps.push(GraphGapDetailRecord {
+            kind: "no_recorded_callers".to_owned(),
+            ..GraphGapDetailRecord::default()
+        });
+    }
+
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_by(|left, right| left.kind.cmp(&right.kind));
+    Some(GraphNodeBoundaryRecord {
+        key: key.to_owned(),
+        gaps,
+    })
+}
+
+fn is_trait_associated_function(node_row: &GraphQueryNodeRecord) -> bool {
+    node_row.node_item_kind_value.as_deref() == Some("AssociatedFunction")
+        && node_row.node_owner_kind_value.as_deref() == Some("Trait")
+}
+
+fn collect_inbound_edge_summary(
+    row_tables: &GraphQueryRowTables,
+    key: &str,
+) -> (usize, BTreeMap<String, usize>) {
+    row_tables
+        .edges
+        .iter()
+        .filter(|edge| edge.target_key.as_deref() == Some(key))
+        .fold(
+            (0_usize, BTreeMap::new()),
+            |(calls_count, mut other_counts), edge| match edge.edge_relation_kind.as_str() {
+                "Calls" => (calls_count + 1, other_counts),
+                "Contains" => (calls_count, other_counts),
+                other_kind => {
+                    *other_counts.entry(other_kind.to_owned()).or_insert(0) += 1;
+                    (calls_count, other_counts)
+                }
+            },
+        )
+}
+
+fn parent_key_before_last_separator(key_text: &str) -> Option<&str> {
+    let key_bytes = key_text.as_bytes();
+    let mut bracket_depth = 0_usize;
+    let mut last_separator_start = None;
+    let mut byte_index = 0;
+
+    while byte_index < key_bytes.len() {
+        match key_bytes[byte_index] {
+            b'<' | b'(' | b'[' | b'{' => bracket_depth += 1,
+            b'>' if byte_index > 0 && key_bytes[byte_index - 1] == b'-' => {}
+            b'>' | b')' | b']' | b'}' => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if key_bytes.get(byte_index + 1) == Some(&b':') && bracket_depth == 0 => {
+                last_separator_start = Some(byte_index);
+                byte_index += 1;
+            }
+            _ => {}
+        }
+        byte_index += 1;
+    }
+    last_separator_start.map(|index| &key_text[..index])
+}
+
+fn parse_trait_impl_member_key(key_text: &str) -> Option<(&str, &str, &str)> {
+    let parent_text = parent_key_before_last_separator(key_text)?;
+    let method_name = &key_text[parent_text.len() + 2..];
+    let angle_end = parent_text
+        .ends_with('>')
+        .then_some(parent_text.len() - 1)?;
+    let angle_start = parent_text[..angle_end].rfind('<')?;
+    let inside = &parent_text[angle_start + 1..angle_end];
+    let (_, trait_path) = inside.split_once(" as ")?;
+    let prefix = &parent_text[..angle_start];
+    Some((prefix, trait_path.trim(), method_name))
 }
 
 #[cfg(test)]

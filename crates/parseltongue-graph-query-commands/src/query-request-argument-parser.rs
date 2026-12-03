@@ -49,7 +49,7 @@ pub fn parse_query_command_arguments(
             assemble_entity_search_request(argument_values)
         }
         "callees" | "forward-callees-query-graph" => {
-            todo!("implement REQ-RUST-201.0 forward callees argument parsing")
+            parse_forward_callees_arguments(&arguments[1..])
         }
         _ => Err(build_malformed_request_error("unknown command")),
     }
@@ -145,6 +145,54 @@ fn assemble_entity_search_request(
         dataset_file_path,
         query_text,
         limit_value: argument_values.limit_value.unwrap_or(10),
+    }))
+}
+
+fn parse_forward_callees_arguments(
+    arguments: &[OsString],
+) -> Result<QueryCommandRequest, GraphQueryCommandError> {
+    let mut seen_flags = HashSet::new();
+    let mut dataset_file_path = None;
+    let mut entity_key = None;
+    let mut argument_iterator = arguments.iter();
+
+    while let Some(flag_argument) = argument_iterator.next() {
+        let flag_text = read_query_argument_text(flag_argument)?;
+        if !matches!(flag_text, "--dataset-file-path" | "--entity") {
+            return Err(build_malformed_request_error("unknown flag or operand"));
+        }
+        if !seen_flags.insert(flag_text) {
+            return Err(build_malformed_request_error("repeated flag"));
+        }
+        let value_argument = argument_iterator
+            .next()
+            .ok_or_else(|| build_malformed_request_error("a flag is missing its value"))?;
+        let value_text = read_query_argument_text(value_argument)?;
+        if value_text.starts_with("--") {
+            return Err(build_malformed_request_error("a flag is missing its value"));
+        }
+        match flag_text {
+            "--dataset-file-path" => {
+                dataset_file_path = Some(PathBuf::from(value_argument.as_os_str()));
+            }
+            "--entity" => {
+                entity_key = Some(value_text.to_owned());
+            }
+            _ => return Err(build_malformed_request_error("unknown flag")),
+        }
+    }
+
+    let dataset_file_path = dataset_file_path
+        .ok_or_else(|| build_malformed_request_error("--dataset-file-path is required"))?;
+    let entity_key =
+        entity_key.ok_or_else(|| build_malformed_request_error("--entity is required"))?;
+    if entity_key.is_empty() {
+        return Err(build_malformed_request_error("--entity must not be empty"));
+    }
+
+    Ok(QueryCommandRequest::ForwardCallees(ForwardCalleesRequest {
+        dataset_file_path,
+        entity_key,
     }))
 }
 
