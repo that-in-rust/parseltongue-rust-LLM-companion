@@ -169,8 +169,12 @@ fn parse_forward_callees_arguments(
 
     while let Some(flag_argument) = argument_iterator.next() {
         let flag_text = read_query_argument_text(flag_argument)?;
-        let value_argument =
-            read_flag_value_argument(flag_text, &mut seen_flags, &mut argument_iterator)?;
+        let value_argument = read_allowed_flag_value_argument(
+            flag_text,
+            &["--dataset-file-path", "--entity"],
+            &mut seen_flags,
+            &mut argument_iterator,
+        )?;
         assign_forward_callees_flag(
             flag_text,
             value_argument,
@@ -180,27 +184,6 @@ fn parse_forward_callees_arguments(
     }
 
     assemble_forward_callees_request(dataset_file_path, entity_key)
-}
-
-fn read_flag_value_argument<'a>(
-    flag_text: &'a str,
-    seen_flags: &mut HashSet<&'a str>,
-    argument_iterator: &mut std::slice::Iter<'a, OsString>,
-) -> Result<&'a OsString, GraphQueryCommandError> {
-    if !matches!(flag_text, "--dataset-file-path" | "--entity") {
-        return Err(build_malformed_request_error("unknown flag or operand"));
-    }
-    if !seen_flags.insert(flag_text) {
-        return Err(build_malformed_request_error("repeated flag"));
-    }
-    let value_argument = argument_iterator
-        .next()
-        .ok_or_else(|| build_malformed_request_error("a flag is missing its value"))?;
-    let value_text = read_query_argument_text(value_argument)?;
-    if value_text.starts_with("--") {
-        return Err(build_malformed_request_error("a flag is missing its value"));
-    }
-    Ok(value_argument)
 }
 
 fn assign_forward_callees_flag(

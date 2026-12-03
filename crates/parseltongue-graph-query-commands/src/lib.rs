@@ -76,57 +76,47 @@ fn build_query_response_bytes(
                 serialize_json_document_line(&dataset_file_path, &response_document)?;
             Ok((dataset_file_path, response_bytes))
         }
-        QueryCommandRequest::ForwardCallees(callees_request) => serialize_forward_callees_outcome(
-            dataset_file_path,
-            build_forward_callees_outcome(&row_tables, &callees_request),
-        ),
-        QueryCommandRequest::ReverseCallers(callers_request) => serialize_reverse_callers_outcome(
-            dataset_file_path,
-            build_reverse_callers_outcome(&row_tables, &callers_request),
-        ),
-    }
-}
-
-fn serialize_reverse_callers_outcome(
-    dataset_file_path: PathBuf,
-    outcome: ReverseCallersOutcome,
-) -> Result<(PathBuf, Vec<u8>), GraphQueryCommandError> {
-    match outcome {
-        ReverseCallersOutcome::Found(response_document) => {
-            let response_bytes =
-                serialize_json_document_line(&dataset_file_path, &response_document)?;
-            Ok((dataset_file_path, response_bytes))
+        QueryCommandRequest::ForwardCallees(callees_request) => {
+            match build_forward_callees_outcome(&row_tables, &callees_request) {
+                ForwardCalleesOutcome::Found(document) => {
+                    serialize_found_document(dataset_file_path, &document)
+                }
+                ForwardCalleesOutcome::LookupError(error_document) => {
+                    serialize_lookup_error_document(&dataset_file_path, error_document)
+                }
+            }
         }
-        ReverseCallersOutcome::LookupError(error_document) => {
-            let response_bytes = serialize_json_document_line(&dataset_file_path, &error_document)?;
-            Err(GraphQueryCommandError::EntityLookupFailure {
-                error_kind: error_document.error.kind,
-                operand: error_document.error.operand,
-                response_bytes,
-            })
+        QueryCommandRequest::ReverseCallers(callers_request) => {
+            match build_reverse_callers_outcome(&row_tables, &callers_request) {
+                ReverseCallersOutcome::Found(document) => {
+                    serialize_found_document(dataset_file_path, &document)
+                }
+                ReverseCallersOutcome::LookupError(error_document) => {
+                    serialize_lookup_error_document(&dataset_file_path, error_document)
+                }
+            }
         }
     }
 }
 
-fn serialize_forward_callees_outcome(
+fn serialize_found_document(
     dataset_file_path: PathBuf,
-    outcome: ForwardCalleesOutcome,
+    document: &impl serde::Serialize,
 ) -> Result<(PathBuf, Vec<u8>), GraphQueryCommandError> {
-    match outcome {
-        ForwardCalleesOutcome::Found(response_document) => {
-            let response_bytes =
-                serialize_json_document_line(&dataset_file_path, &response_document)?;
-            Ok((dataset_file_path, response_bytes))
-        }
-        ForwardCalleesOutcome::LookupError(error_document) => {
-            let response_bytes = serialize_json_document_line(&dataset_file_path, &error_document)?;
-            Err(GraphQueryCommandError::EntityLookupFailure {
-                error_kind: error_document.error.kind,
-                operand: error_document.error.operand,
-                response_bytes,
-            })
-        }
-    }
+    let response_bytes = serialize_json_document_line(&dataset_file_path, document)?;
+    Ok((dataset_file_path, response_bytes))
+}
+
+fn serialize_lookup_error_document(
+    dataset_file_path: &Path,
+    error_document: crate::query_response_document_builder::EntityLookupErrorDocument,
+) -> Result<(PathBuf, Vec<u8>), GraphQueryCommandError> {
+    let response_bytes = serialize_json_document_line(dataset_file_path, &error_document)?;
+    Err(GraphQueryCommandError::EntityLookupFailure {
+        error_kind: error_document.error.kind,
+        operand: error_document.error.operand,
+        response_bytes,
+    })
 }
 
 fn serialize_json_document_line(

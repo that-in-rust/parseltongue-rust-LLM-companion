@@ -342,9 +342,11 @@ pub fn build_forward_callees_outcome(
         .collect::<Vec<_>>();
 
     match matching_nodes.as_slice() {
-        [] => ForwardCalleesOutcome::LookupError(build_entity_lookup_error_document(
+        [] => ForwardCalleesOutcome::LookupError(build_lookup_error_document_for_command(
             row_tables,
-            request,
+            &request.dataset_file_path,
+            &request.entity_key,
+            FORWARD_CALLEES_COMMAND_NAME,
             "entity_not_found",
         )),
         [entity_node] => ForwardCalleesOutcome::Found(build_forward_callees_document(
@@ -352,38 +354,13 @@ pub fn build_forward_callees_outcome(
             request,
             entity_node,
         )),
-        _ => ForwardCalleesOutcome::LookupError(build_entity_lookup_error_document(
+        _ => ForwardCalleesOutcome::LookupError(build_lookup_error_document_for_command(
             row_tables,
-            request,
+            &request.dataset_file_path,
+            &request.entity_key,
+            FORWARD_CALLEES_COMMAND_NAME,
             "entity_ambiguous",
         )),
-    }
-}
-
-fn build_entity_lookup_error_document(
-    row_tables: &GraphQueryRowTables,
-    request: &ForwardCalleesRequest,
-    error_kind: &str,
-) -> EntityLookupErrorDocument {
-    let candidates = if build_query_token_list(&request.entity_key).is_empty() {
-        Vec::new()
-    } else {
-        let search_request = EntitySearchRequest {
-            dataset_file_path: request.dataset_file_path.clone(),
-            query_text: request.entity_key.clone(),
-            limit_value: 10,
-        };
-        rank_entity_search_matches(row_tables, &search_request).results
-    };
-    EntityLookupErrorDocument {
-        schema_version: 1,
-        command: FORWARD_CALLEES_COMMAND_NAME.to_owned(),
-        dataset: build_dataset_summary_record(row_tables),
-        error: EntityLookupErrorDetail {
-            kind: error_kind.to_owned(),
-            operand: request.entity_key.clone(),
-        },
-        candidates,
     }
 }
 
@@ -392,14 +369,7 @@ fn build_forward_callees_document(
     request: &ForwardCalleesRequest,
     entity_node: &GraphQueryNodeRecord,
 ) -> ForwardCalleesDocument {
-    let node_by_key = row_tables
-        .nodes
-        .iter()
-        .filter_map(|node_row| {
-            let key = node_row.node_qualified_path_text.as_deref()?;
-            Some((key, node_row))
-        })
-        .collect::<HashMap<_, _>>();
+    let node_by_key = index_nodes_by_qualified_path(row_tables);
     let outgoing_calls_by_key = row_tables
         .edges
         .iter()
