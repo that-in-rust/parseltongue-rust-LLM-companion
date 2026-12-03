@@ -1,99 +1,382 @@
-# Parseltongue
-
-Parseltongue maps a Rust crate into a full item-level dependency graph. Coding agents can
-then search it and walk its call graph from the command line, and get JSON answers.
-
-**Current state:** the graph for pinned **itoa 1.0.18** is built from real source and
-accepted. It has 173 nodes and 686 edge rows, and equals the frozen expected graph row for
-row. Three read-only query commands answer questions over that graph. Other crates are
-not in scope yet.
-
-## What it does
-
-```mermaid
-flowchart LR
-    A[Rust source<br/>pinned itoa] -->|parseltongue<br/>map-workspace-full-run| B[(Turso store<br/>published stage rows)]
-    B -->|parseltongue<br/>export-published-stage-rows| C[nodes.json<br/>edges.json]
-    C -->|parseltongue-graph-dataset-loader| D[(full-graph-dataset.duckdb)]
-    D -->|parseltongue-graph-query-commands| E[JSON for coding agents]
+```
+╔═════════════════════════════════════════════════════════════════════════════╗
+║                                                                             ║
+║                     🧪 v2 RESEARCH BUILD — RUST ONLY 🧪                     ║
+║                                                                             ║
+╠═════════════════════════════════════════════════════════════════════════════╣
+║                                                                             ║
+║   ✅ What Works (accepted on pinned itoa 1.0.18):                           ║
+║      • Full item graph from real source: 173 nodes, 686 edge rows          ║
+║      • Equal, row for row, to a frozen expected graph                      ║
+║      • Macro expansion, call resolution into `core`, typed gaps            ║
+║      • One read-only DuckDB file of the finished graph                     ║
+║      • 3 CLI queries: fuzzy search, callees, callers --hops N              ║
+║                                                                             ║
+║   ⚠️  Known Limitations:                                                     ║
+║      • Proven on one crate (itoa); other crates are not in scope yet       ║
+║      • Walks follow `Calls` edges only (reads / type uses are counted)     ║
+║      • Impl-member → trait-method links are not stored; reported as gaps   ║
+║      • Workspace test `test_lang_items_in_sysroot` is skipped (open)       ║
+║                                                                             ║
+║   📦 Previous release (v1.7.2: tree-sitter, CozoDB, HTTP API):              ║
+║      tag legacy-main-before-promotion-20261203                             ║
+║                                                                             ║
+╚═════════════════════════════════════════════════════════════════════════════╝
 ```
 
-| Binary | Crate | Job |
-| --- | --- | --- |
-| `parseltongue` | `parseltongue-cli-dispatcher-binary` | Parses, expands macros, resolves calls and stores the graph |
-| `parseltongue-graph-dataset-loader` | `parseltongue-graph-dataset-loader` | Copies the exported graph into one DuckDB file |
-| `parseltongue-graph-query-commands` | `parseltongue-graph-query-commands` | Searches the DuckDB file and walks its `Calls` edges |
+# Parseltongue
 
-The graph stores every item outside function bodies (private items, fields and enum
-variants included), one file-area node per file, and every `use`. The relation kinds are
-`contains`, `calls`, `imports`, `uses_type`, `reads`, `implements`, `reexports`, `derives`,
-`generates` and `expands`. Each source site is one edge row, with its file, byte range
-and resolution state.
+```bash
+# Map a Rust crate into a full item graph, then copy it into one DuckDB file
+parseltongue map-workspace-full-run --workspace-root-path-value ./itoa ...   # see Quick Start
+parseltongue-graph-dataset-loader --dataset-output-file-path graph.duckdb ...
 
-## Build
+# Query from your LLM agent
+parseltongue-graph-query-commands callers --dataset-file-path graph.duckdb \
+  --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3
+```
 
-The workspace depends on a local rust-analyzer checkout, used only for its parser crates,
-at `../rust-tools/rust-analyzer`:
+---
+
+## LLM Agent System Prompt
+
+Copy this block into your agent's system prompt. It lists every command with its exact
+flags.
+
+```text
+PARSELTONGUE GRAPH QUERY CLI — binary: parseltongue-graph-query-commands
+Every command takes --dataset-file-path <graph.duckdb> and prints ONE JSON document on stdout.
+Entity keys look like: <crate>::<file>::<item path>  (e.g. itoa::src/lib.rs::Buffer::format)
+External targets have no file: str::len, core::hint::unreachable_unchecked
+Single-quote keys that contain <, > or spaces: 'itoa::src/lib.rs::<u128 as Unsigned>::fmt'
+
+STEP 1 — FIND THE EXACT KEY
+  search  --query TEXT [--limit 1..50, default 10]   → ranked candidates with exact keys,
+                                                       edge counts, signature, location
+STEP 2 — WALK THE CALL GRAPH
+  callees --entity KEY                               → what KEY calls, one row per call site
+  callers --entity KEY [--hops 1..10, default 1]     → who calls KEY, up to N hops back
+STEP 3 — READ THE GAPS BEFORE TRUSTING A ZERO
+  every walk returns "boundaries": nodes where the stored graph is known to be incomplete,
+  each with a typed reason (see "Gaps" below)
+
+EXIT CODES: 0 ok · 1 internal · 2 malformed request · 3 entity not found/ambiguous
+            (stdout then carries candidates) · 4 dataset missing or invalid
+WORKFLOW: search → pick key → callees / callers → check boundaries → open the cited byte ranges
+```
+
+---
+
+## The Problem
+
+```mermaid
+graph LR
+    subgraph "Without Parseltongue"
+        A[LLM Agent] -->|grep / read files| B[raw text matches]
+        B --> C[guessed relationships]
+        C --> D[confident wrong answers]
+    end
+```
+
+**Agents read code as text.** grep finds `write` in 14 places but cannot say which `write`
+a call goes to, whether a macro generated it, or whether "0 callers" means unused or not
+recorded.
+
+---
+
+## The Solution
+
+```mermaid
+graph LR
+    subgraph "With Parseltongue"
+        A[LLM Agent] -->|CLI query| B[exact keys + call sites]
+        B --> C[stated gaps]
+        C --> D[answers it can check]
+    end
+```
+
+**Code is a graph, not text.** Parseltongue:
+1. **Parses** the crate with rust-analyzer's parser crates, used as a library, and expands its macros
+2. **Resolves** every call to a named target, or stores one typed reason why it could not
+3. **Stores** one edge row per source site, with file and byte range, then copies the graph to DuckDB
+4. **Answers** agent queries from that file, read-only, as JSON
+
+---
+
+## Impact Analysis
+
+> *"If I change `mulhi`, who is affected?"*
+
+**One query:**
+```bash
+parseltongue-graph-query-commands callers --dataset-file-path graph.duckdb \
+  --entity 'itoa::src/u128_ext.rs::mulhi' --hops 2
+```
+```json
+{"hops":2,"result_count":2,
+ "results":[
+   {"hop":1,"key":"itoa::src/lib.rs::div_rem_1e16","via":[{"key":"itoa::src/u128_ext.rs::mulhi","sites":1}]},
+   {"hop":2,"key":"itoa::src/lib.rs::<u128 as Unsigned>::fmt","via":[{"key":"itoa::src/lib.rs::div_rem_1e16","sites":2}]}],
+ "hop_limit":{"reached":true,"frontier":[{"key":"itoa::src/lib.rs::<u128 as Unsigned>::fmt","unreported_caller_count":1}],"total":1},
+ "boundaries":[{"key":"itoa::src/lib.rs::<u128 as Unsigned>::fmt","gaps":["trait_impl_member_dispatch_not_recorded"]}]}
+```
+(Trimmed with `jq`. Real output from the accepted itoa dataset.)
+
+The agent learns three things: 2 callers within 2 hops, 1 more caller beyond the limit, and
+that calls through the `Unsigned` trait are not linked to this impl member.
+
+---
+
+## Jobs To Be Done
+
+Sizes were measured on the itoa dataset. Tokens are estimated as bytes ÷ 4.
+
+| User Job | Command | Output size |
+|----------|---------|-------------|
+| "Find the function I misspelled" | `search --query fromat` | 1.6 KB (~400 tokens) |
+| "Which of the many `write`s?" | `search --query write` | 8.1 KB (~2K tokens) |
+| "Nothing matches, where do I start?" | `search --query 'digit count'` | 3.1 KB (~800 tokens) |
+| "What does this call?" | `callees --entity 'itoa::src/lib.rs::Buffer::format'` | 3.6 KB (~900 tokens) |
+| "Who calls this, 3 hops back?" | `callers --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3` | 3.2 KB (~800 tokens) |
+| "Is this constant unused?" | `callers --entity 'itoa::src/lib.rs::DECIMAL_PAIRS'` | 0.8 KB (~200 tokens) |
+| "I only know the short name" | `callees --entity format` (exit 3) | 1.0 KB (~250 tokens) |
+
+A query takes about 0.05 s and 46 MB peak memory: the median of 5 release runs on itoa.
+
+---
+
+## Command Reference
+
+```bash
+parseltongue-graph-query-commands <COMMAND> --dataset-file-path <PATH> [OPTIONS]
+parseltongue-graph-query-commands --help
+```
+
+| Command (alias) | Flags | Returns |
+|-----------------|-------|---------|
+| `code-entities-search-fuzzy` (`search`) | `--query TEXT`, `--limit 1..50` (default 10) | ranked candidates, name groups when truncated, entry points when nothing matches |
+| `forward-callees-query-graph` (`callees`) | `--entity KEY` | one row per stored outgoing `Calls` edge, with its site and target metadata |
+| `reverse-callers-query-graph` (`callers`) | `--entity KEY`, `--hops 1..10` (default 1) | callers by hop with `via` sites, `hop_limit` frontier, `boundaries` |
+
+Flags may come in any order. A repeated, unknown or valueless flag exits 2. A value may start
+with `--` as long as it is not a flag name, so `--query '--foo'` works.
+
+---
+
+## Quick Start
+
+### Step 1: Build
+
+The workspace uses a local rust-analyzer checkout at `../rust-tools/rust-analyzer`, for its
+parser crates only.
 
 ```bash
 cargo build --release --workspace
 ```
 
-## Run on itoa
+### Step 2: Map the crate
 
 ```bash
-# 1. build the graph
 target/release/parseltongue map-workspace-full-run \
-  --workspace-root-path-value <itoa-checkout> \
+  --workspace-root-path-value ./itoa \
   --workspace-store-file-path store.db \
   --worker-thread-count-value 2 \
   --mapping-final-stage-kind full-item-dependency-graph \
   --sysroot-source-scope-kind declarations
+```
 
-# 2. export nodes and edges
+### Step 3: Export and load into DuckDB
+
+```bash
 target/release/parseltongue export-published-stage-rows --workspace-store-file-path store.db \
   --stage-owned-table-name item-effective-visibility-records > nodes.json
 target/release/parseltongue export-published-stage-rows --workspace-store-file-path store.db \
   --stage-owned-table-name edge-evidence-record-table > edges.json
-
-# 3. load into DuckDB
 target/release/parseltongue-graph-dataset-loader --node-export-file-path nodes.json \
   --edge-export-file-path edges.json --dataset-output-file-path graph.duckdb
 ```
 
-## Query the graph
+### Step 4: Query
 
 ```bash
 Q=target/release/parseltongue-graph-query-commands
-
-$Q search  --dataset-file-path graph.duckdb --query fromat            # fuzzy entity search
+$Q search  --dataset-file-path graph.duckdb --query fromat
 $Q callees --dataset-file-path graph.duckdb --entity 'itoa::src/lib.rs::Buffer::format'
 $Q callers --dataset-file-path graph.duckdb --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3
-$Q --help
 ```
 
-- **Output:** stdout carries one JSON document (schema version 1). Errors go to stderr as one line each.
-- **Exit codes:**
-  - `0`: success;
-  - `1`: internal or row-shape failure;
-  - `2`: malformed request;
-  - `3`: entity not found or ambiguous, with candidates on stdout;
-  - `4`: dataset file missing or invalid.
-- **Gaps are reported:** where the stored graph is known to be incomplete for a node, the
-  answer says so with a typed reason, for example `trait_impl_member_dispatch_not_recorded`.
-  An entity with no callers also reports the other edge kinds that point at it.
-- **Read-only:** the DuckDB file is opened read-only and stays byte-identical.
-- **Measured speed:** about 0.05 s and 46 MB per query on itoa, as the median of 5 release runs.
+---
 
-## Repository layout
+## Querying with jq
+
+```bash
+Q="target/release/parseltongue-graph-query-commands"
+DB="--dataset-file-path graph.duckdb"
+
+# Best key for a fuzzy query
+$Q search $DB --query fromat | jq -r '.results[0].key'
+
+# Callee targets as a flat list
+$Q callees $DB --entity 'itoa::src/lib.rs::Buffer::format' | jq -r '.results[].target_key'
+
+# Callers grouped by hop
+$Q callers $DB --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3 | \
+  jq '.results | group_by(.hop) | map({hop: .[0].hop, keys: map(.key)})'
+
+# Every gap reported by a walk
+$Q callers $DB --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3 | \
+  jq '[.boundaries[] | {key, gaps: [.gaps[].kind]}]'
+```
+
+**Field names:**
+- **search:** `results[].key`, `match_class`, `token_matches`, `edges_in`, `edges_out`, `definition`.
+- **callees:** `results[].target_key`, `resolution_kind`, `site`.
+- **callers:** `results[].hop`, `key`, `via[].sites`.
+
+---
+
+## Entity Key Format
+
+```
+<crate>::<file>::<item path>
+```
+
+| Kind | Example |
+|------|---------|
+| Free function | `itoa::src/u128_ext.rs::mulhi` |
+| Associated function | `itoa::src/lib.rs::Buffer::format` |
+| Trait impl member | `itoa::src/lib.rs::<u128 as Unsigned>::fmt` |
+| Constant | `itoa::src/lib.rs::DECIMAL_PAIRS` |
+| External target (`core`) | `str::len`, `core::hint::unreachable_unchecked`, `[T]::get_unchecked` |
+
+Search accepts any part of a key. The walks need the exact key, and on a miss they exit 3
+with candidates.
+
+---
+
+## Response Format
+
+Every success document starts the same way:
+
+```json
+{
+  "schema_version": 1,
+  "command": "forward-callees-query-graph",
+  "dataset": {
+    "run_generation_digest_value": "fdbe5e29…",
+    "node_row_count_value": 173,
+    "edge_row_count_value": 686,
+    "node_file_digest_sha256": "22745eee…",
+    "edge_file_digest_sha256": "55c63d07…"
+  },
+  "entity": "itoa::src/lib.rs::Buffer::format",
+  "results": [ ... ],
+  "result_count": 5,
+  "boundaries": [ ... ]
+}
+```
+
+- **`dataset`:** proves which graph answered.
+- **`site`:** each call site has `file`, `byte_start`, `byte_end` and `text_kind`.
+  `text_kind` is `source`, or `macro_expansion`; for a macro expansion, `origin` points back
+  into the real source file.
+- **Errors:** one line on stderr. Exit 3 also prints a JSON recovery document with `error`
+  and `candidates`.
+- **Determinism:** the same dataset always gives byte-identical output, whatever the order
+  its rows were stored in.
+
+---
+
+## Gaps (why a zero is never silent)
+
+| Gap kind | Meaning |
+|----------|---------|
+| `public_entry_point` | Reachable from outside the crate; callers may live in other crates |
+| `trait_impl_member_dispatch_not_recorded` | Calls through the trait method are stored on the trait method, not on this impl member |
+| `trait_method_impls_not_recorded` | Trait method whose implementations are not linked to it |
+| `not_reached_by_calls` | No `Calls` edge points here, but other kinds do, with counts (e.g. `{"Reads": 38}`) |
+| `no_recorded_callers` | No inbound `Calls` edge is stored |
+
+---
+
+## Edge Types
+
+| Edge Type | Meaning | Rows on itoa |
+|-----------|---------|--------------|
+| `Calls` | Function or method call, one row per call site | 197 |
+| `UsesType` | Type reference | 203 |
+| `Reads` | Constant or static read | 98 |
+| `Contains` | Structural containment (module → file area → item) | 92 |
+| `Generates` | Macro call → generated item | 45 |
+| `Implements` | Impl → trait | 32 |
+| `Expands` | Macro call → macro definition | 15 |
+| `Imports` | `use` → real target item | 4 |
+| `Reexports`, `Derives` | Re-exports and derives | 0 |
+
+The walks follow `Calls` only. The other kinds are counted in `edges_in` / `edges_out`, and
+in `not_reached_by_calls`.
+
+---
+
+## Best Practices: Ready-Made Workflows
+
+### New Codebase Orientation
+
+```bash
+# 1. Something that matches nothing returns the crate's entry points
+$Q search $DB --query 'digit count' | jq -r '.entry_points[].key'
+
+# 2. Pick one and see what it calls
+$Q callees $DB --entity 'itoa::src/lib.rs::Buffer::format'
+```
+
+### Bug Hunting (trace backward from a symptom)
+
+```bash
+# 1. Find the function
+$Q search $DB --query mulhi
+# 2. Who calls it, and how far up?
+$Q callers $DB --entity 'itoa::src/u128_ext.rs::mulhi' --hops 3
+# 3. Read the cited byte ranges in the source
+```
+
+### Safe Refactoring (quantify risk before changing)
+
+```bash
+# 1. Direct callers: the minimum set of places to update
+$Q callers $DB --entity KEY
+# 2. Transitive callers, and whether more exist beyond the limit
+$Q callers $DB --entity KEY --hops 5 | jq '.hop_limit'
+# 3. Do not trust a zero until boundaries is empty
+$Q callers $DB --entity KEY | jq '.boundaries'
+```
+
+### When to Use Which Command
+
+| Question | Command |
+|----------|---------|
+| Where is X? | `search --query X` |
+| What is X (signature, kind, visibility, location)? | `search --query X`, first result |
+| What does X call? | `callees --entity KEY` |
+| Who calls X? | `callers --entity KEY` |
+| What is affected if I change X? | `callers --entity KEY --hops N` |
+| Is X really unused? | `callers --entity KEY`, then read `boundaries` |
+
+---
+
+## Repository Map
 
 ```text
 crates/                  12 workspace crates, all named parseltongue-*
+  parseltongue-cli-dispatcher-binary   → `parseltongue` (mapper)
+  parseltongue-graph-dataset-loader    → `parseltongue-graph-dataset-loader`
+  parseltongue-graph-query-commands    → `parseltongue-graph-query-commands`
 docs/phase-20261113/     graph producer: PRD, ARCH, SOP, SPEC, LOG, frozen expected itoa graph
 docs/phase-20261116/     query CLI: PRD, ARCH, SPEC parts 1-4, backlog, reviews
-docs/phase-20261111/     pin manifests that the code and tests still read
-tools/                   build script read by the code, plus older qualification scripts
-.agents/skills/          Rust skills used by coding agents in this repository
+docs/phase-20261111/     pin manifests the code still reads, plus the earlier HLD phase
+docs/research*/          research notes from earlier eras
+tools/                   build script used by the code, plus earlier qualification scripts
+.agents/skills/          Rust skills for coding agents working in this repository
 AGENTS.md                rules for agents (CLAUDE.md links to it)
 ```
 
@@ -105,18 +388,24 @@ cargo test --release -p parseltongue-cli-dispatcher-binary \
   --test itoa-source-acceptance-tests -- --test-threads=1
 ```
 
-The full workspace gate is in [AGENTS.md](AGENTS.md). `test_lang_items_in_sysroot` is
-skipped because of an open defect, so the workspace gate does not count as a pass until it
-is fixed.
+The query crate has 40 tests. They cover all 173 itoa keys, a synthetic cycle /
+duplicate-key / dangling-edge dataset, a read-only `0444` file in a `0555` directory, a copy
+with its rows stored in reverse order, and a copy with the crate renamed. The full workspace
+gate is in [AGENTS.md](AGENTS.md).
 
-## Where to read next
+## Where to Read Next
 
-- Progress and status: [LOG — Where we are](docs/phase-20261113/LOG-itoa-full-item-graph-progress.md)
-- What the query commands promise: [PRD](docs/phase-20261116/PRD-itoa-graph-query-commands.md)
+- Status: [LOG — Where we are](docs/phase-20261113/LOG-itoa-full-item-graph-progress.md)
+- Query contract: [PRD](docs/phase-20261116/PRD-itoa-graph-query-commands.md) · [SPEC](docs/phase-20261116/SPEC-itoa-graph-query-commands/README.md)
 - How the graph is built: [ARCH](docs/phase-20261113/ARCH-itoa-full-item-graph-pipeline.md)
-- Earlier release (v1.7.2, CozoDB, tree-sitter): tag
-  [`legacy-main-before-promotion-20261203`](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/tree/legacy-main-before-promotion-20261203)
+- Previous release (v1.7.2): [`legacy-main-before-promotion-20261203`](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/tree/legacy-main-before-promotion-20261203)
+
+---
 
 ## License
 
-MIT OR Apache-2.0
+MIT OR Apache-2.0 (see `Cargo.toml`)
+
+---
+
+*Parse once, query with proof.*
