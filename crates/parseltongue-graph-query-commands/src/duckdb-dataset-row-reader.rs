@@ -270,6 +270,7 @@ fn read_dataset_edge_rows(
             "SELECT edge_row.edge_relation_kind,
                     edge_row.source_node_identity_key,
                     source_node.node_qualified_path_text,
+                    edge_row.target_node_identity_key,
                     target_node.node_qualified_path_text,
                     edge_row.edge_resolution_kind_value,
                     edge_row.edge_unresolved_reason_value,
@@ -291,12 +292,13 @@ fn read_dataset_edge_rows(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
-                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
@@ -308,6 +310,7 @@ fn read_dataset_edge_rows(
                 edge_relation_kind,
                 source_identity_key,
                 source_key,
+                target_identity_key,
                 target_key,
                 edge_resolution_kind_value,
                 edge_unresolved_reason_value,
@@ -322,6 +325,15 @@ fn read_dataset_edge_rows(
                             "edge source identity {source_identity_key:?} has no qualified path"
                         ),
                     })?;
+                if let Some(missing_target_id) = target_identity_key
+                    && target_key.is_none()
+                {
+                    return Err(GraphQueryRowReadError::DatasetRowShapeInvalid {
+                        detail: format!(
+                            "edge target identity {missing_target_id:?} has no matching node row"
+                        ),
+                    });
+                }
                 Ok(GraphQueryEdgeRecord {
                     edge_relation_kind,
                     source_key,

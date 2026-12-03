@@ -48,11 +48,68 @@ pub fn run_query_command_line(
     }
 }
 
+const COMMAND_USAGE_HELP_TEXT: &str = "\
+Usage: parseltongue-graph-query-commands <COMMAND> [OPTIONS]
+
+Commands:
+  code-entities-search-fuzzy (search)   --dataset-file-path <PATH> --query <TEXT> [--limit 1..50]
+  forward-callees-query-graph (callees) --dataset-file-path <PATH> --entity <KEY>
+  reverse-callers-query-graph (callers) --dataset-file-path <PATH> --entity <KEY> [--hops 1..10]
+
+Tip: single-quote entity keys containing <, >, or spaces, e.g.:
+  --entity 'itoa::src/lib.rs::<i8 as private::Sealed>::write'
+
+Exit codes:
+  0  Success (JSON document on stdout, empty stderr)
+  1  Internal or row-shape failure
+  2  Malformed request
+  3  Entity not found or ambiguous (JSON recovery document on stdout)
+  4  Dataset file missing or invalid schema
+";
+
 pub fn execute_query_request(
-    _request: &QueryCommandRequest,
-    _row_source: &impl GraphQueryRowSourcePort,
+    request: &QueryCommandRequest,
+    row_source: &impl GraphQueryRowSourcePort,
 ) -> Result<Vec<u8>, GraphQueryCommandError> {
-    todo!("implement REQ-RUST-402.0 execute_query_request trait seam")
+    let dataset_file_path = match request {
+        QueryCommandRequest::Help => return Ok(COMMAND_USAGE_HELP_TEXT.as_bytes().to_vec()),
+        QueryCommandRequest::EntitySearch(search_request) => &search_request.dataset_file_path,
+        QueryCommandRequest::ForwardCallees(callees_request) => &callees_request.dataset_file_path,
+        QueryCommandRequest::ReverseCallers(callers_request) => &callers_request.dataset_file_path,
+    };
+    let row_tables = row_source.read_graph_query_rows().map_err(|source| {
+        GraphQueryCommandError::DatasetReadFailure {
+            file_path: dataset_file_path.clone(),
+            source,
+        }
+    })?;
+    match request {
+        QueryCommandRequest::Help => Ok(COMMAND_USAGE_HELP_TEXT.as_bytes().to_vec()),
+        QueryCommandRequest::EntitySearch(search_request) => {
+            let response_document = rank_entity_search_matches(&row_tables, search_request);
+            serialize_json_document_line(dataset_file_path, &response_document)
+        }
+        QueryCommandRequest::ForwardCallees(callees_request) => {
+            match build_forward_callees_outcome(&row_tables, callees_request) {
+                ForwardCalleesOutcome::Found(document) => {
+                    serialize_json_document_line(dataset_file_path, &document)
+                }
+                ForwardCalleesOutcome::LookupError(error_document) => {
+                    serialize_lookup_error_document(dataset_file_path, error_document)
+                }
+            }
+        }
+        QueryCommandRequest::ReverseCallers(callers_request) => {
+            match build_reverse_callers_outcome(&row_tables, callers_request) {
+                ReverseCallersOutcome::Found(document) => {
+                    serialize_json_document_line(dataset_file_path, &document)
+                }
+                ReverseCallersOutcome::LookupError(error_document) => {
+                    serialize_lookup_error_document(dataset_file_path, error_document)
+                }
+            }
+        }
+    }
 }
 
 fn build_query_response_bytes(
@@ -61,7 +118,7 @@ fn build_query_response_bytes(
     let request = parse_query_command_arguments(arguments)?;
     let dataset_file_path = match &request {
         QueryCommandRequest::Help => {
-            todo!("implement REQ-RUST-401.0 --help usage output")
+            return Ok((PathBuf::new(), COMMAND_USAGE_HELP_TEXT.as_bytes().to_vec()));
         }
         QueryCommandRequest::EntitySearch(search_request) => {
             search_request.dataset_file_path.clone()
@@ -73,55 +130,15 @@ fn build_query_response_bytes(
             callers_request.dataset_file_path.clone()
         }
     };
-    let row_tables = DuckdbDatasetRowReader::new(dataset_file_path.clone())
-        .read_graph_query_rows()
-        .map_err(|source| GraphQueryCommandError::DatasetReadFailure {
-            file_path: dataset_file_path.clone(),
-            source,
-        })?;
-    match request {
-        QueryCommandRequest::Help => unreachable!("Help exits before opening DuckDB"),
-        QueryCommandRequest::EntitySearch(search_request) => {
-            let response_document = rank_entity_search_matches(&row_tables, &search_request);
-            let response_bytes =
-                serialize_json_document_line(&dataset_file_path, &response_document)?;
-            Ok((dataset_file_path, response_bytes))
-        }
-        QueryCommandRequest::ForwardCallees(callees_request) => {
-            match build_forward_callees_outcome(&row_tables, &callees_request) {
-                ForwardCalleesOutcome::Found(document) => {
-                    serialize_found_document(dataset_file_path, &document)
-                }
-                ForwardCalleesOutcome::LookupError(error_document) => {
-                    serialize_lookup_error_document(&dataset_file_path, error_document)
-                }
-            }
-        }
-        QueryCommandRequest::ReverseCallers(callers_request) => {
-            match build_reverse_callers_outcome(&row_tables, &callers_request) {
-                ReverseCallersOutcome::Found(document) => {
-                    serialize_found_document(dataset_file_path, &document)
-                }
-                ReverseCallersOutcome::LookupError(error_document) => {
-                    serialize_lookup_error_document(&dataset_file_path, error_document)
-                }
-            }
-        }
-    }
-}
-
-fn serialize_found_document(
-    dataset_file_path: PathBuf,
-    document: &impl serde::Serialize,
-) -> Result<(PathBuf, Vec<u8>), GraphQueryCommandError> {
-    let response_bytes = serialize_json_document_line(&dataset_file_path, document)?;
+    let reader = DuckdbDatasetRowReader::new(dataset_file_path.clone());
+    let response_bytes = execute_query_request(&request, &reader)?;
     Ok((dataset_file_path, response_bytes))
 }
 
 fn serialize_lookup_error_document(
     dataset_file_path: &Path,
     error_document: crate::query_response_document_builder::EntityLookupErrorDocument,
-) -> Result<(PathBuf, Vec<u8>), GraphQueryCommandError> {
+) -> Result<Vec<u8>, GraphQueryCommandError> {
     let response_bytes = serialize_json_document_line(dataset_file_path, &error_document)?;
     Err(GraphQueryCommandError::EntityLookupFailure {
         error_kind: error_document.error.kind,

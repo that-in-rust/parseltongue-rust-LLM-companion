@@ -52,6 +52,24 @@ pub fn parse_query_command_arguments(
         .first()
         .and_then(|argument| argument.to_str())
         .ok_or_else(|| build_malformed_request_error("a command is required"))?;
+    if matches!(command_text, "--help" | "-h" | "help")
+        || (arguments.len() == 2
+            && matches!(
+                command_text,
+                "search"
+                    | "code-entities-search-fuzzy"
+                    | "callees"
+                    | "forward-callees-query-graph"
+                    | "callers"
+                    | "reverse-callers-query-graph"
+            )
+            && arguments
+                .get(1)
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|text| matches!(text, "--help" | "-h")))
+    {
+        return Ok(QueryCommandRequest::Help);
+    }
     match command_text {
         "search" | "code-entities-search-fuzzy" => {
             let argument_values = parse_query_argument_values(&arguments[1..])?;
@@ -114,7 +132,7 @@ fn parse_query_argument_value(
     value_argument: &OsString,
 ) -> Result<SearchQueryArgumentValue, GraphQueryCommandError> {
     let value_text = read_query_argument_text(value_argument)?;
-    if value_text.starts_with("--") {
+    if matches!(value_text, "--dataset-file-path" | "--query" | "--limit") {
         return Err(build_malformed_request_error("a flag is missing its value"));
     }
 
@@ -270,7 +288,7 @@ fn read_allowed_flag_value_argument<'a>(
         .next()
         .ok_or_else(|| build_malformed_request_error("a flag is missing its value"))?;
     let value_text = read_query_argument_text(value_argument)?;
-    if value_text.starts_with("--") {
+    if allowed_flags.contains(&value_text) {
         return Err(build_malformed_request_error("a flag is missing its value"));
     }
     Ok(value_argument)
