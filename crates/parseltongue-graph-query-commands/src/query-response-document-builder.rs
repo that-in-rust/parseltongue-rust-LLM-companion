@@ -129,6 +129,56 @@ pub struct EntityLookupErrorDocument {
     pub candidates: Vec<EntitySearchCandidate>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ReverseCallSiteRecord {
+    pub resolution_kind: String,
+    pub site: Option<QuerySiteLocationRecord>,
+    pub call_source_text: Option<String>,
+    pub dispatch_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ReverseCallerViaRecord {
+    pub key: String,
+    pub sites: Vec<ReverseCallSiteRecord>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ReverseCallerRow {
+    pub hop: usize,
+    pub key: String,
+    pub input_category: Option<String>,
+    pub item_kind: Option<String>,
+    pub file: Option<String>,
+    pub via: Vec<ReverseCallerViaRecord>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ReverseFrontierNodeRecord {
+    pub key: String,
+    pub unreported_caller_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ReverseCallersHopLimit {
+    pub reached: bool,
+    pub frontier: Vec<ReverseFrontierNodeRecord>,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ReverseCallersDocument {
+    pub schema_version: u8,
+    pub command: String,
+    pub dataset: SearchDatasetSummaryRecord,
+    pub entity: String,
+    pub hops: usize,
+    pub results: Vec<ReverseCallerRow>,
+    pub result_count: usize,
+    pub boundaries: Vec<GraphNodeBoundaryRecord>,
+    pub hop_limit: ReverseCallersHopLimit,
+}
+
 pub(crate) fn build_dataset_summary_record(
     row_tables: &GraphQueryRowTables,
 ) -> SearchDatasetSummaryRecord {

@@ -18,9 +18,17 @@ pub struct ForwardCalleesRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReverseCallersRequest {
+    pub dataset_file_path: PathBuf,
+    pub entity_key: String,
+    pub hops_value: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryCommandRequest {
     EntitySearch(EntitySearchRequest),
     ForwardCallees(ForwardCalleesRequest),
+    ReverseCallers(ReverseCallersRequest),
 }
 
 #[derive(Default)]
@@ -50,6 +58,9 @@ pub fn parse_query_command_arguments(
         }
         "callees" | "forward-callees-query-graph" => {
             parse_forward_callees_arguments(&arguments[1..])
+        }
+        "callers" | "reverse-callers-query-graph" => {
+            todo!("implement REQ-RUST-301.0 reverse callers argument parsing")
         }
         _ => Err(build_malformed_request_error("unknown command")),
     }

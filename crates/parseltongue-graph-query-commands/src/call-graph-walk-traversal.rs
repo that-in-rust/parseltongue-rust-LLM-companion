@@ -1,9 +1,11 @@
 use crate::entity_search_ranking_rules::{build_query_token_list, rank_entity_search_matches};
 use crate::graph_gap_reason_rules::{collect_node_boundary_record, collect_target_gap_kinds};
-use crate::query_request_argument_parser::{EntitySearchRequest, ForwardCalleesRequest};
+use crate::query_request_argument_parser::{
+    EntitySearchRequest, ForwardCalleesRequest, ReverseCallersRequest,
+};
 use crate::query_response_document_builder::{
     EntityLookupErrorDetail, EntityLookupErrorDocument, ForwardCalleeRow, ForwardCalleesDocument,
-    build_dataset_summary_record,
+    ReverseCallersDocument, build_dataset_summary_record,
 };
 use crate::site_location_record_builder::build_edge_site_location;
 use parseltongue_core_row_types::{
@@ -19,6 +21,19 @@ const FORWARD_CALLEES_COMMAND_NAME: &str = "forward-callees-query-graph";
 pub enum ForwardCalleesOutcome {
     Found(ForwardCalleesDocument),
     LookupError(EntityLookupErrorDocument),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReverseCallersOutcome {
+    Found(ReverseCallersDocument),
+    LookupError(EntityLookupErrorDocument),
+}
+
+pub fn build_reverse_callers_outcome(
+    _row_tables: &GraphQueryRowTables,
+    _request: &ReverseCallersRequest,
+) -> ReverseCallersOutcome {
+    todo!("implement REQ-RUST-302.0 through REQ-RUST-306.0 reverse callers traversal")
 }
 
 pub fn build_forward_callees_outcome(
