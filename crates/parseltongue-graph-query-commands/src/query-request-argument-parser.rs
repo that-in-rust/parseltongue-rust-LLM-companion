@@ -447,4 +447,124 @@ mod tests {
         assert_eq!(parse_query_command_arguments(&valid_short), expected);
         assert_eq!(parse_query_command_arguments(&valid_long), expected);
     }
+
+    /// REQ-RUST-301.0: callers parser enforces required flags, hops 1..=10, and UTF-8.
+    #[test]
+    fn test_callers_request_rejects_malformed_argv() {
+        let mut malformed_arguments = vec![
+            build_request_arguments(&["callers"]),
+            build_request_arguments(&["callers", "--dataset-file-path", "graph.duckdb"]),
+            build_request_arguments(&["callers", "--entity", "itoa::src/u128_ext.rs::mulhi"]),
+            build_request_arguments(&[
+                "callers",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "",
+            ]),
+            build_request_arguments(&[
+                "callers",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--hops",
+                "0",
+            ]),
+            build_request_arguments(&[
+                "callers",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--hops",
+                "11",
+            ]),
+            build_request_arguments(&[
+                "callers",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--hops",
+                "x",
+            ]),
+            build_request_arguments(&[
+                "callers",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--hops",
+                "2",
+                "--hops",
+                "3",
+            ]),
+            build_request_arguments(&[
+                "reverse-callers-query-graph",
+                "--dataset-file-path",
+                "graph.duckdb",
+                "--entity",
+                "a",
+                "--unknown",
+                "1",
+            ]),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            malformed_arguments.push(vec![
+                OsString::from("callers"),
+                OsString::from("--dataset-file-path"),
+                OsString::from("graph.duckdb"),
+                OsString::from("--entity"),
+                OsString::from_vec(vec![0xff]),
+            ]);
+        }
+
+        malformed_arguments.iter().for_each(|arguments| {
+            assert!(matches!(
+                parse_query_command_arguments(arguments),
+                Err(GraphQueryCommandError::MalformedRequest { .. })
+            ));
+        });
+
+        let valid_default = build_request_arguments(&[
+            "callers",
+            "--entity",
+            "itoa::src/u128_ext.rs::mulhi",
+            "--dataset-file-path",
+            "graph.duckdb",
+        ]);
+        assert_eq!(
+            parse_query_command_arguments(&valid_default),
+            Ok(QueryCommandRequest::ReverseCallers(
+                super::ReverseCallersRequest {
+                    dataset_file_path: PathBuf::from("graph.duckdb"),
+                    entity_key: "itoa::src/u128_ext.rs::mulhi".to_owned(),
+                    hops_value: 1,
+                }
+            ))
+        );
+
+        let valid_hops = build_request_arguments(&[
+            "reverse-callers-query-graph",
+            "--hops",
+            "3",
+            "--dataset-file-path",
+            "graph.duckdb",
+            "--entity",
+            "itoa::src/u128_ext.rs::mulhi",
+        ]);
+        assert_eq!(
+            parse_query_command_arguments(&valid_hops),
+            Ok(QueryCommandRequest::ReverseCallers(
+                super::ReverseCallersRequest {
+                    dataset_file_path: PathBuf::from("graph.duckdb"),
+                    entity_key: "itoa::src/u128_ext.rs::mulhi".to_owned(),
+                    hops_value: 3,
+                }
+            ))
+        );
+    }
 }

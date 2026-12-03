@@ -401,4 +401,54 @@ mod tests {
             other => panic!("expected Found, got {other:?}"),
         }
     }
+
+    /// REQ-RUST-303.0 (V-23): call cycles and self-loops terminate and report each caller once at lowest hop.
+    #[test]
+    fn test_callers_cycle_terminates_lowest_hop() {
+        use super::{ReverseCallersOutcome, build_reverse_callers_outcome};
+        use crate::query_request_argument_parser::ReverseCallersRequest;
+
+        let make_call = |src: &str, tgt: &str, start: i64| GraphQueryEdgeRecord {
+            edge_relation_kind: "Calls".to_owned(),
+            source_key: src.to_owned(),
+            target_key: Some(tgt.to_owned()),
+            edge_resolution_kind_value: "Extracted".to_owned(),
+            edge_unresolved_reason_value: None,
+            site_source_file_path: Some("src/lib.rs".to_owned()),
+            site_byte_start_value: Some(start),
+            site_byte_end_value: Some(start + 5),
+            edge_dispatch_metadata_text: None,
+        };
+        // Cycle: a -> b -> c -> a, plus self-loop a -> a
+        let tables = make_tables(
+            vec![
+                make_node("id-a", "c::a"),
+                make_node("id-b", "c::b"),
+                make_node("id-c", "c::c"),
+            ],
+            vec![
+                make_call("c::a", "c::a", 1),
+                make_call("c::b", "c::a", 10),
+                make_call("c::c", "c::b", 20),
+                make_call("c::a", "c::c", 30),
+            ],
+        );
+        let request = ReverseCallersRequest {
+            dataset_file_path: PathBuf::from("unused.duckdb"),
+            entity_key: "c::a".to_owned(),
+            hops_value: 5,
+        };
+        match build_reverse_callers_outcome(&tables, &request) {
+            ReverseCallersOutcome::Found(doc) => {
+                assert_eq!(doc.result_count, 2);
+                assert_eq!(doc.results[0].hop, 1);
+                assert_eq!(doc.results[0].key, "c::b");
+                assert_eq!(doc.results[1].hop, 2);
+                assert_eq!(doc.results[1].key, "c::c");
+                assert!(!doc.hop_limit.reached);
+                assert_eq!(doc.hop_limit.total, 0);
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
 }
