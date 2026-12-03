@@ -12,8 +12,15 @@ pub struct EntitySearchRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForwardCalleesRequest {
+    pub dataset_file_path: PathBuf,
+    pub entity_key: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryCommandRequest {
     EntitySearch(EntitySearchRequest),
+    ForwardCallees(ForwardCalleesRequest),
 }
 
 #[derive(Default)]
@@ -36,12 +43,16 @@ pub fn parse_query_command_arguments(
         .first()
         .and_then(|argument| argument.to_str())
         .ok_or_else(|| build_malformed_request_error("a command is required"))?;
-    if !matches!(command_text, "search" | "code-entities-search-fuzzy") {
-        return Err(build_malformed_request_error("unknown command"));
+    match command_text {
+        "search" | "code-entities-search-fuzzy" => {
+            let argument_values = parse_query_argument_values(&arguments[1..])?;
+            assemble_entity_search_request(argument_values)
+        }
+        "callees" | "forward-callees-query-graph" => {
+            todo!("implement REQ-RUST-201.0 forward callees argument parsing")
+        }
+        _ => Err(build_malformed_request_error("unknown command")),
     }
-
-    let argument_values = parse_query_argument_values(&arguments[1..])?;
-    assemble_entity_search_request(argument_values)
 }
 
 fn parse_query_argument_values(

@@ -1,4 +1,6 @@
+use crate::graph_gap_reason_rules::GraphNodeBoundaryRecord;
 use crate::query_request_argument_parser::EntitySearchRequest;
+use crate::site_location_record_builder::QuerySiteLocationRecord;
 use parseltongue_core_row_types::{GraphQueryNodeRecord, GraphQueryRowTables};
 use serde::Serialize;
 use serde_json::Value;
@@ -80,6 +82,63 @@ pub struct SearchDatasetSummaryRecord {
     pub edge_row_count_value: i64,
     pub node_file_digest_sha256: String,
     pub edge_file_digest_sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ForwardCalleeRow {
+    pub resolution_kind: String,
+    pub target_key: Option<String>,
+    pub unresolved_reason: Option<String>,
+    pub target_input_category: Option<String>,
+    pub target_item_kind: Option<String>,
+    pub site: Option<QuerySiteLocationRecord>,
+    pub call_source_text: Option<String>,
+    pub dispatch_kind: Option<String>,
+    pub target_out_count: Option<usize>,
+    pub target_out_unknown: Option<String>,
+    pub external_crate: Option<String>,
+    pub proof_kind: Option<String>,
+    pub assumptions: Option<Vec<String>>,
+    pub definition_path_claimed: Option<bool>,
+    pub target_gaps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ForwardCalleesDocument {
+    pub schema_version: u8,
+    pub command: String,
+    pub dataset: SearchDatasetSummaryRecord,
+    pub entity: String,
+    pub results: Vec<ForwardCalleeRow>,
+    pub result_count: usize,
+    pub boundaries: Vec<GraphNodeBoundaryRecord>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct EntityLookupErrorDetail {
+    pub kind: String,
+    pub operand: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct EntityLookupErrorDocument {
+    pub schema_version: u8,
+    pub command: String,
+    pub dataset: SearchDatasetSummaryRecord,
+    pub error: EntityLookupErrorDetail,
+    pub candidates: Vec<EntitySearchCandidate>,
+}
+
+pub(crate) fn build_dataset_summary_record(
+    row_tables: &GraphQueryRowTables,
+) -> SearchDatasetSummaryRecord {
+    SearchDatasetSummaryRecord {
+        run_generation_digest_value: row_tables.info.run_generation_digest_value.clone(),
+        node_row_count_value: row_tables.info.node_row_count_value,
+        edge_row_count_value: row_tables.info.edge_row_count_value,
+        node_file_digest_sha256: row_tables.info.node_file_digest_sha256.clone(),
+        edge_file_digest_sha256: row_tables.info.edge_file_digest_sha256.clone(),
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
