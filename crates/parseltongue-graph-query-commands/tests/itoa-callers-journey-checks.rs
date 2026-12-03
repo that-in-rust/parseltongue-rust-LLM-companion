@@ -312,9 +312,18 @@ fn test_callers_mulhi_three_hops_and_limits() {
         boundaries[1]["key"],
         "itoa::src/lib.rs::<u128 as private::Sealed>::write"
     );
+    let hop3_gap_kinds: Vec<&str> = boundaries[1]["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| gap["kind"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        boundaries[1]["gaps"][0]["kind"],
-        "trait_impl_member_dispatch_not_recorded"
+        hop3_gap_kinds,
+        vec![
+            "not_reached_by_calls",
+            "trait_impl_member_dispatch_not_recorded",
+        ]
     );
     assert_eq!(doc_h3["hop_limit"]["reached"], false);
     assert_eq!(doc_h3["hop_limit"]["total"], 0);

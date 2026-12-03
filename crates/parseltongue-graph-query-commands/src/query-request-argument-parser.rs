@@ -60,7 +60,7 @@ pub fn parse_query_command_arguments(
             parse_forward_callees_arguments(&arguments[1..])
         }
         "callers" | "reverse-callers-query-graph" => {
-            todo!("implement REQ-RUST-301.0 reverse callers argument parsing")
+            parse_reverse_callers_arguments(&arguments[1..])
         }
         _ => Err(build_malformed_request_error("unknown command")),
     }
@@ -238,6 +238,111 @@ fn assemble_forward_callees_request(
     Ok(QueryCommandRequest::ForwardCallees(ForwardCalleesRequest {
         dataset_file_path,
         entity_key,
+    }))
+}
+
+fn parse_reverse_callers_arguments(
+    arguments: &[OsString],
+) -> Result<QueryCommandRequest, GraphQueryCommandError> {
+    let mut seen_flags = HashSet::new();
+    let mut dataset_file_path = None;
+    let mut entity_key = None;
+    let mut hops_value = None;
+    let mut argument_iterator = arguments.iter();
+
+    while let Some(flag_argument) = argument_iterator.next() {
+        let flag_text = read_query_argument_text(flag_argument)?;
+        let value_argument = read_allowed_flag_value_argument(
+            flag_text,
+            &["--dataset-file-path", "--entity", "--hops"],
+            &mut seen_flags,
+            &mut argument_iterator,
+        )?;
+        assign_reverse_callers_flag(
+            flag_text,
+            value_argument,
+            &mut dataset_file_path,
+            &mut entity_key,
+            &mut hops_value,
+        )?;
+    }
+
+    assemble_reverse_callers_request(dataset_file_path, entity_key, hops_value)
+}
+
+fn read_allowed_flag_value_argument<'a>(
+    flag_text: &'a str,
+    allowed_flags: &[&str],
+    seen_flags: &mut HashSet<&'a str>,
+    argument_iterator: &mut std::slice::Iter<'a, OsString>,
+) -> Result<&'a OsString, GraphQueryCommandError> {
+    if !allowed_flags.contains(&flag_text) {
+        return Err(build_malformed_request_error("unknown flag or operand"));
+    }
+    if !seen_flags.insert(flag_text) {
+        return Err(build_malformed_request_error("repeated flag"));
+    }
+    let value_argument = argument_iterator
+        .next()
+        .ok_or_else(|| build_malformed_request_error("a flag is missing its value"))?;
+    let value_text = read_query_argument_text(value_argument)?;
+    if value_text.starts_with("--") {
+        return Err(build_malformed_request_error("a flag is missing its value"));
+    }
+    Ok(value_argument)
+}
+
+fn assign_reverse_callers_flag(
+    flag_text: &str,
+    value_argument: &OsString,
+    dataset_file_path: &mut Option<PathBuf>,
+    entity_key: &mut Option<String>,
+    hops_value: &mut Option<usize>,
+) -> Result<(), GraphQueryCommandError> {
+    match flag_text {
+        "--dataset-file-path" => {
+            *dataset_file_path = Some(PathBuf::from(value_argument.as_os_str()));
+            Ok(())
+        }
+        "--entity" => {
+            let value_text = read_query_argument_text(value_argument)?;
+            *entity_key = Some(value_text.to_owned());
+            Ok(())
+        }
+        "--hops" => {
+            let value_text = read_query_argument_text(value_argument)?;
+            let parsed_hops = value_text.parse::<usize>().map_err(|_| {
+                build_malformed_request_error("--hops must be an integer from 1 to 10")
+            })?;
+            if !(1..=10).contains(&parsed_hops) {
+                return Err(build_malformed_request_error(
+                    "--hops must be an integer from 1 to 10",
+                ));
+            }
+            *hops_value = Some(parsed_hops);
+            Ok(())
+        }
+        _ => Err(build_malformed_request_error("unknown flag")),
+    }
+}
+
+fn assemble_reverse_callers_request(
+    dataset_file_path: Option<PathBuf>,
+    entity_key: Option<String>,
+    hops_value: Option<usize>,
+) -> Result<QueryCommandRequest, GraphQueryCommandError> {
+    let dataset_file_path = dataset_file_path
+        .ok_or_else(|| build_malformed_request_error("--dataset-file-path is required"))?;
+    let entity_key =
+        entity_key.ok_or_else(|| build_malformed_request_error("--entity is required"))?;
+    if entity_key.is_empty() {
+        return Err(build_malformed_request_error("--entity must not be empty"));
+    }
+
+    Ok(QueryCommandRequest::ReverseCallers(ReverseCallersRequest {
+        dataset_file_path,
+        entity_key,
+        hops_value: hops_value.unwrap_or(1),
     }))
 }
 
