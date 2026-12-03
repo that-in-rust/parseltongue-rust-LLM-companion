@@ -109,8 +109,9 @@ Scope:
 
 - **One VM.** All work, builds and tests run on the current session VM. No child sessions, no
   extra worktrees or clones.
-- **One branch.** `research/tiny-rust-code-mapper`. `git pull --rebase` before pushing (the user
-  also commits from a Mac).
+- **One branch.** `main` (promoted from `research/tiny-rust-code-mapper` on 2026-12-03; the
+  previous `main` is tag `legacy-main-before-promotion-20261203`). `git pull --rebase` before
+  pushing (the user also commits from a Mac).
 - **Focused commits.** One focused change per commit, at most about 1,000 changed lines, with a
   message that says what changed and why. Push after each. Do not hold work back for a full
   rewrite. Only a delete-only commit may be larger.
@@ -228,7 +229,7 @@ SPEC     SPEC-itoa-full-item-graph/                     README.md is the index; 
 - Every document is written answer first (pyramid): the conclusion and current state on top,
   then the few points that support it, then reference detail. Short, specific, no repetition.
 - One document at a time, in commits of at most about 1,000 changed lines, each pushed to
-  `research/tiny-rust-code-mapper` before the next starts.
+  `main` before the next starts.
 - A change to architecture or to a pin updates ARCH, SOP and this file in the same commit.
 - Outside these two phase directories, `docs/` is history. Exception: code and tools still read these files in
   `docs/phase-20261111/`, so do not move or delete them without updating the readers:
