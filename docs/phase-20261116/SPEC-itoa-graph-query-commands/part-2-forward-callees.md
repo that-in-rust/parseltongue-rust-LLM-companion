@@ -2,7 +2,7 @@
 
 Back to the [index](README.md).
 
-Status on 2026-12-03: **written, not built.**
+Status on 2026-12-03: **built** (STUB `d7c9eee76`, RED `792a205db`, GREEN `95b8a84b2`, REFACTOR `9f287627e`).
 
 **An agent passes an exact entity key obtained from search and gets back every stored
 outgoing `Calls` edge with its source or macro-expansion location, external-target proof
@@ -208,7 +208,29 @@ Follows the ARCH layout (`docs/phase-20261116/ARCH-itoa-graph-query-commands.md`
 
 ## 6 — Quality gate results
 
-Not run.
+Measured on 2026-12-03 on `research/tiny-rust-code-mapper`:
+
+| Gate | Command | Result | Wall time | Peak RSS |
+| --- | --- | --- | --- | --- |
+| RED (unit) | `cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features` at `792a205db` | 4 passed (Part 1), **5 failed (Part 2 `todo!()`)**, 0 ignored | 0:03.67 | 432,528 KiB |
+| RED (itoa integration) | `cargo test --release -p parseltongue-graph-query-commands --test itoa-callees-journey-checks` at `792a205db` | 0 passed, **5 failed (exit 101 `todo!()`)**, 0 ignored | 0:28.43 | 347,972 KiB |
+| Format | `cargo fmt --all -- --check` at `9f287627e` | PASS (0 diffs) | <1s | — |
+| Clippy | `cargo clippy --release -p parseltongue-graph-query-commands --all-targets --all-features -- -D warnings` at `9f287627e` | PASS (0 warnings) | 0:00.67 | 196,988 KiB |
+| Crate tests (GREEN + REFACTOR) | `cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features` at `9f287627e` | **PASS: 26 passed** (9 unit + 5 Part 2 real-itoa + 12 Part 1 real-itoa), 0 failed, 0 ignored | 0:53.23 | 432,688 KiB |
+| Producer acceptance | `cargo test --release -p parseltongue-cli-dispatcher-binary --test itoa-source-acceptance-tests -- --test-threads=1` at `95b8a84b2` | **PASS: 64 passed**, 0 failed, 0 ignored | 22:07.85 | 1,987,872 KiB |
+
+Release CLI latency and determinism (median of 5 runs on `/home/ubuntu/phase8-work/accept2/e2e-out/full-graph-dataset.duckdb`, SHA-256 unchanged `d594ade21664498604c641e5e82b198129de7a762bb2dc43fb8c701b51e3ec07`):
+
+| Query | Exit | Median | Min..Max | Max RSS | Deterministic |
+| --- | --- | --- | --- | --- | --- |
+| `Buffer::format` (V-02) | 0 | 0.0511 s | 0.0491..0.0525 s | 46,324 KiB | yes (5/5) |
+| `private::Sealed::write` (V-03) | 0 | 0.0500 s | 0.0497..0.0578 s | 46,832 KiB | yes (5/5) |
+| `<i8 as private::Sealed>::write` | 0 | 0.0517 s | 0.0481..0.0534 s | 45,776 KiB | yes (5/5) |
+| `callees --entity format` (V-15) | 3 | 0.0502 s | 0.0494..0.0535 s | 45,664 KiB | yes (5/5) |
+
+**`codebase-memory` REFACTOR audit:**
+- Re-indexed after GREEN (`28,687` nodes, `69,396` edges) and queried cyclomatic complexity across `parseltongue-graph-query-commands/src`.
+- Split `parse_forward_callees_arguments` (complexity 9 -> ≤4), `collect_node_boundary_record` (complexity 6 -> ≤4), and `build_query_response_bytes` (complexity 9 -> 6). Re-indexed after REFACTOR (`9f287627e`).
 
 ## 7 — Open questions and parked Part 1 chinks
 
