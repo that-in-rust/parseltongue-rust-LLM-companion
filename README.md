@@ -367,17 +367,19 @@ $Q callers $DB --entity KEY | jq '.boundaries'
 ## Repository Map
 
 ```text
-crates/                  12 workspace crates, all named parseltongue-*
+crates/                  12 workspace crates, all named parseltongue-* (crates/README.md has each role)
   parseltongue-cli-dispatcher-binary   → `parseltongue` (mapper)
   parseltongue-graph-dataset-loader    → `parseltongue-graph-dataset-loader`
   parseltongue-graph-query-commands    → `parseltongue-graph-query-commands`
-docs/phase-20261113/     graph producer: PRD, ARCH, SOP, SPEC, LOG, frozen expected itoa graph
-docs/phase-20261116/     query CLI: PRD, ARCH, SPEC parts 1-4, backlog, reviews
-docs/phase-20261111/     pin manifests the code still reads, plus the earlier HLD phase
-docs/research*/          research notes from earlier eras
-tools/                   build script used by the code, plus earlier qualification scripts
+docs/                    docs/README.md is the reading order
+  graph-producer/        current: PRD, ARCH, SOP, SPEC, LOG, BACKLOG, frozen expected itoa graph
+  query-cli/             current: PRD, ARCH, SPEC parts 1-4, reviews, draft backlog
+  phase-20261111/        earlier HLD phase, plus two pin files the code still reads
+  history/               research notes and one-time audits no code reads
+roadmap-2026/            proposals for the next phase (not decided)
+tools/                   build script and parser pins used by the code, plus earlier scripts
 .agents/skills/          Rust skills for coding agents working in this repository
-AGENTS.md                rules for agents (CLAUDE.md links to it)
+AGENTS.md                rules for agents (CLAUDE.md is a link to it)
 ```
 
 ## Tests
@@ -395,9 +397,9 @@ gate is in [AGENTS.md](AGENTS.md).
 
 ## Where to Read Next
 
-- Status: [LOG — Where we are](docs/phase-20261113/LOG-itoa-full-item-graph-progress.md)
-- Query contract: [PRD](docs/phase-20261116/PRD-itoa-graph-query-commands.md) · [SPEC](docs/phase-20261116/SPEC-itoa-graph-query-commands/README.md)
-- How the graph is built: [ARCH](docs/phase-20261113/ARCH-itoa-full-item-graph-pipeline.md)
+- Status: [LOG — Where we are](docs/graph-producer/LOG-itoa-full-item-graph-progress.md)
+- Query contract: [PRD](docs/query-cli/PRD-itoa-graph-query-commands.md) · [SPEC](docs/query-cli/SPEC-itoa-graph-query-commands/README.md)
+- How the graph is built: [ARCH](docs/graph-producer/ARCH-itoa-full-item-graph-pipeline.md)
 - Previous release (v1.7.2): [`legacy-main-before-promotion-20261203`](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/tree/legacy-main-before-promotion-20261203)
 
 ---

@@ -5,11 +5,11 @@ then its answer and rules, then reference facts.
 
 ## Choose the phase
 
-- **Graph producer:** `docs/phase-20261113/` governs the pinned-itoa mapper, its dataset
+- **Graph producer:** `docs/graph-producer/` governs the pinned-itoa mapper, its dataset
   and acceptance. "This phase" and graph-completion claims below refer to that work.
-- **CLI consumer:** start at [phase-20261116/ReadMe.md](docs/phase-20261116/ReadMe.md).
+- **CLI consumer:** start at [query-cli/ReadMe.md](docs/query-cli/ReadMe.md).
   This phase uses the published dataset to inform coding agents via the CLI; it does NOT
-  improve the dataset. Missing producer facts remain in the phase-20261113 backlog, not
+  improve the dataset. Missing producer facts remain in the graph-producer backlog, not
   hidden extraction or guessed relationships in the CLI. Shared source-proof, spec-first,
   test-first and delivery rules still apply; a passing query never accepts the producer.
 
@@ -26,7 +26,7 @@ every higher-abstraction table (interface level, HLD, roll-ups). Do not build, e
 against them.
 
 Where we are: status is kept in one place, the "Where we are" page at the top of
-[the log](docs/phase-20261113/LOG-itoa-full-item-graph-progress.md). Read it before answering
+[the log](docs/graph-producer/LOG-itoa-full-item-graph-progress.md). Read it before answering
 "how far". Do not copy numbers from it into this file.
 
 ## Rule 1 — Only source-backed facts count
@@ -50,7 +50,7 @@ Where we are: status is kept in one place, the "Where we are" page at the top of
   stored sites against a count of expected rows.
 - A number in a part file or the log is measured, with its command, or marked predicted.
 - `codebase-memory-mcp` and `clarity` show structure. They are navigation aids, not evidence.
-- `docs/phase-20261113/itoa-target-dataset/` is the expected graph, frozen on
+- `docs/graph-producer/itoa-target-dataset/` is the expected graph, frozen on
   2026-11-16 and checked against source by its author alone. A correction needs a source
   citation and a new freeze (SOP S1).
 
@@ -92,7 +92,7 @@ Scope:
 - Interface levels, collapse and roll-ups are later queries over the stored graph. They are
   not part of this phase.
 - Anything not needed for the itoa full graph goes in
-  [the backlog](docs/phase-20261113/BACKLOG-deferred-work-open-decisions.md). Do not implement an
+  [the backlog](docs/graph-producer/BACKLOG-deferred-work-open-decisions.md). Do not implement an
   undecided choice; ask, or backlog it.
 - If most of a part's expected rows wait on an open decision, ask for that decision before
   starting the part.
@@ -186,7 +186,7 @@ Two limits:
 ## Rule 5 — retired 2026-11-16 (user decision)
 
 No GLM-5.3 or other second-opinion review is run. The check for pinned itoa is the expected
-graph in `docs/phase-20261113/itoa-target-dataset/`, compared by
+graph in `docs/graph-producer/itoa-target-dataset/`, compared by
 `test_itoa_declarations_graph_equality` (scope `declarations`) and
 `test_itoa_whole_graph_equality` (scope `excluded`).
 Earlier part files cite reviews made under this rule; those records stay as history.
@@ -208,8 +208,8 @@ Earlier part files cite reviews made under this rule; those records stay as hist
 
 ### Documents
 
-`docs/phase-20261113/` is current documentation for the graph producer. The bounded CLI
-consumer phase starts at [its entry document](docs/phase-20261116/ReadMe.md); it does not
+`docs/graph-producer/` is current documentation for the graph producer. The bounded CLI
+consumer phase starts at [its entry document](docs/query-cli/ReadMe.md); it does not
 change the producer's scope, frozen expected graph or acceptance SOP.
 
 ```text
@@ -231,8 +231,12 @@ SPEC     SPEC-itoa-full-item-graph/                     README.md is the index; 
 - One document at a time, in commits of at most about 1,000 changed lines, each pushed to
   `main` before the next starts.
 - A change to architecture or to a pin updates ARCH, SOP and this file in the same commit.
-- Outside these two phase directories, `docs/` is history. Exception: code and tools still read these files in
-  `docs/phase-20261111/`, so do not move or delete them without updating the readers:
+- Layout (2026-12-03): `docs/graph-producer/` and `docs/query-cli/` are current;
+  `docs/history/` and `docs/phase-20261111/` are history; `roadmap-2026/` holds proposals
+  that are not decided. [docs/README.md](docs/README.md) is the reading order.
+- `docs/phase-20261111/` keeps its name: the frozen expected-graph builders name its itoa pin
+  in their frozen bytes. Code and tools still read these files there, so do not move or
+  delete them without updating the readers and re-freezing:
   `phase-one-benchmark-pin.json` (the itoa pin) and `parser-source-pin-manifest.json`. Three
   more are read only by the older five-repository tools under `tools/`:
   `corpus-source-pin-manifest.json`, `oracle-source-build-manifest.json`,
@@ -288,7 +292,7 @@ cargo test --release -p parseltongue-cli-dispatcher-binary \
   `test_default_new_call_roundtrip` (four words after `test_`).
 - Exempt: enum variants, status values, and names owned by other projects.
 - Every test carries a doc comment naming its REQ-RUST id.
-- Use only names that exist in the code or in the phase-20261113 documents. The older
+- Use only names that exist in the code or in the graph-producer documents. The older
   `cpu-tool-*` and `tiny-llm-*` vocabulary names nothing in this code.
 
 ### Machine
