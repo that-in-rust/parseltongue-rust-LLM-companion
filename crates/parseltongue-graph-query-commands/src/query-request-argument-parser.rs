@@ -26,6 +26,7 @@ pub struct ReverseCallersRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryCommandRequest {
+    Help,
     EntitySearch(EntitySearchRequest),
     ForwardCallees(ForwardCalleesRequest),
     ReverseCallers(ReverseCallersRequest),
@@ -654,5 +655,59 @@ mod tests {
                 }
             ))
         );
+    }
+
+    /// REQ-RUST-401.0: --help, -h, help, and <subcommand> --help parse to QueryCommandRequest::Help.
+    #[test]
+    fn test_help_flag_prints_usage_exit_zero() {
+        for argv in [
+            &["--help"][..],
+            &["-h"][..],
+            &["help"][..],
+            &["search", "--help"][..],
+            &["callees", "-h"][..],
+            &["callers", "--help"][..],
+        ] {
+            let arguments = build_request_arguments(argv);
+            assert_eq!(
+                parse_query_command_arguments(&arguments),
+                Ok(QueryCommandRequest::Help)
+            );
+        }
+    }
+
+    /// REQ-RUST-402.0: --query '--foo' parses cleanly; --query --limit 5 still fails as missing value.
+    #[test]
+    fn test_query_accepts_double_dash_value() {
+        let valid = build_request_arguments(&[
+            "search",
+            "--dataset-file-path",
+            "graph.duckdb",
+            "--query",
+            "--foo",
+        ]);
+        assert_eq!(
+            parse_query_command_arguments(&valid),
+            Ok(QueryCommandRequest::EntitySearch(
+                super::EntitySearchRequest {
+                    dataset_file_path: PathBuf::from("graph.duckdb"),
+                    query_text: "--foo".to_owned(),
+                    limit_value: 10,
+                }
+            ))
+        );
+
+        let missing_value = build_request_arguments(&[
+            "search",
+            "--dataset-file-path",
+            "graph.duckdb",
+            "--query",
+            "--limit",
+            "5",
+        ]);
+        assert!(matches!(
+            parse_query_command_arguments(&missing_value),
+            Err(GraphQueryCommandError::MalformedRequest { .. })
+        ));
     }
 }
