@@ -15,7 +15,7 @@ use four words. A named test contract is not a passing test; section 6 says whic
 
 **Active Phase 1:** detailed full-map production, evidence and comparison (REQ-RUST-044.0).
 Interface selection, HLD collapse, roll-ups, derived publication and projection-only decisions
-are deferred in the [backlog](../phase-20261113/BACKLOG-deferred-work-open-decisions.md). Their existing
+are deferred in the [backlog](../graph-producer/BACKLOG-deferred-work-open-decisions.md). Their existing
 contracts and regressions remain valid when invoked; they are not Phase 1 exit gates.
 The original-top-level mode is a retained diagnostic, not the full-map implementation path.
 
@@ -2125,7 +2125,7 @@ incomplete/frozen-boundary contracts; component evidence does not qualify the co
 ## 7. Implementation plan
 
 Development order (2026-11-13): Phase 1 is the single pinned itoa library in
-[SOP §1.1](../phase-20261113/SOP-itoa-full-item-graph-acceptance.md#11-phase-1--pinned-source-vertical-hld-acceptance)
+[SOP §1.1](../graph-producer/SOP-itoa-full-item-graph-acceptance.md#11-phase-1--pinned-source-vertical-hld-acceptance)
 and [phase-one-benchmark-pin.json](phase-one-benchmark-pin.json).
 Construct and independently verify its expected full-item-dependency-graph and detailed evidence
 from source before production comparison, then repeatedly test each available stage against

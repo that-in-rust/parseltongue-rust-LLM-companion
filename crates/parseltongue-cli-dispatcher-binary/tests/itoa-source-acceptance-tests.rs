@@ -5623,8 +5623,7 @@ fn convert_camel_snake_text(name: &str) -> String {
 /// REQ-RUST-044.3 F2: the files compared against are the frozen ones. Panics when a file's
 /// digest differs from the freeze record written beside it.
 fn verify_frozen_expected_files(files: &ExpectedGraphFileNames) {
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/phase-20261113/itoa-target-dataset");
+    let directory = Path::new(EXPECTED_DATASET_DIRECTORY_PATH);
     let record: Value = serde_json::from_str(
         &fs::read_to_string(directory.join(files.freeze_record_name)).unwrap(),
     )
@@ -5672,9 +5671,7 @@ const DECLARATIONS_GRAPH_FILE_NAMES: ExpectedGraphFileNames = ExpectedGraphFileN
 };
 
 fn read_expected_graph_rows(name: &str) -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/phase-20261113/itoa-target-dataset")
-        .join(name);
+    let path = Path::new(EXPECTED_DATASET_DIRECTORY_PATH).join(name);
     let value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     value["rows"].as_array().unwrap().clone()
 }
@@ -6033,7 +6030,7 @@ fn verify_stored_graph_equality(
 
 const EXPECTED_DATASET_DIRECTORY_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/phase-20261113/itoa-target-dataset"
+    "/../../docs/graph-producer/itoa-target-dataset"
 );
 const CORE_TARGET_DATASET_NAME: &str = "itoa-expected-core-member-targets.json";
 const CORE_TARGET_FREEZE_NAME: &str = "itoa-expected-core-target-freeze.json";
