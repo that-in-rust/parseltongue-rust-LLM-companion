@@ -2,7 +2,7 @@
 
 Back to the [index](README.md).
 
-Status on 2026-12-03: **written, not built.**
+Status on 2026-12-03: **built** (STUB `6a4dd93f0`, RED `18eaac0a3`, GREEN `21f0842b4`, REFACTOR committed).
 
 **An agent passes an exact entity key and optional `--hops N` (default 1, range 1..=10) and
 gets back every stored caller reachable within `N` reverse `Calls` hops, deduplicated at its
@@ -112,7 +112,30 @@ No producer or loader files are modified.
 
 ## 6 — Quality gate results
 
-Not run.
+Measured on 2026-12-03 on `research/tiny-rust-code-mapper`:
+
+| Gate | Command | Result | Wall time | Peak RSS |
+| --- | --- | --- | --- | --- |
+| RED (unit) | `cargo test --release -p parseltongue-graph-query-commands --lib` at `18eaac0a3` | 9 passed (Parts 1–2), **2 failed (Part 3 `todo!()`)**, 0 ignored | 0:01.31 | 378,800 KiB |
+| RED (itoa integration) | `cargo test --release -p parseltongue-graph-query-commands --test itoa-callers-journey-checks` at `18eaac0a3` | 0 passed, **6 failed (exit 101 `todo!()`)**, 0 ignored | 0:25.53 | 431,896 KiB |
+| Format | `cargo fmt --all -- --check` after REFACTOR | PASS (0 diffs) | <1s | — |
+| Clippy | `cargo clippy --release -p parseltongue-graph-query-commands --all-targets --all-features -- -D warnings` after REFACTOR | PASS (0 warnings) | 0:00.46 | — |
+| Crate tests (GREEN + REFACTOR) | `cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features` after REFACTOR | **PASS: 34 passed** (11 unit + 6 Part 3 real-itoa + 5 Part 2 real-itoa + 12 Part 1 real-itoa), 0 failed, 0 ignored | 1:22.00 | 432,676 KiB |
+
+Release CLI latency and determinism (median of 5 runs on `/home/ubuntu/phase8-work/accept2/e2e-out/full-graph-dataset.duckdb`, SHA-256 unchanged `d594ade21664498604c641e5e82b198129de7a762bb2dc43fb8c701b51e3ec07`):
+
+| Query | Exit | Median | Min..Max | Max RSS | Deterministic |
+| --- | --- | --- | --- | --- | --- |
+| `mulhi --hops 3` (V-04) | 0 | 0.0518 s | 0.0504..0.0569 s | 46,420 KiB | yes (5/5) |
+| `mulhi --hops 2` (V-05) | 0 | 0.0502 s | 0.0493..0.0514 s | 46,436 KiB | yes (5/5) |
+| `Buffer::format` (V-06) | 0 | 0.0498 s | 0.0478..0.0512 s | 46,592 KiB | yes (5/5) |
+| `[T]::get_unchecked --hops 2` (V-07) | 0 | 0.0520 s | 0.0503..0.0557 s | 46,592 KiB | yes (5/5) |
+| `DECIMAL_PAIRS` (V-08) | 0 | 0.0522 s | 0.0494..0.0530 s | 46,304 KiB | yes (5/5) |
+| `callers --entity Buffer::format` (V-15) | 3 | 0.0502 s | 0.0494..0.0523 s | 46,444 KiB | yes (5/5) |
+
+**`codebase-memory` REFACTOR audit:**
+- Re-indexed after GREEN (`21f0842b4`): every new traversal function in `call-graph-walk-traversal.rs` has complexity ≤ 5; `assign_reverse_callers_flag` is complexity 6.
+- Unified duplicate flag-value reader (`read_allowed_flag_value_argument`), lookup-error builder (`build_lookup_error_document_for_command`), and exit-0/exit-3 outcome serializers (`serialize_found_document`, `serialize_lookup_error_document`). Re-indexed after REFACTOR.
 
 ## 7 — Open questions
 
