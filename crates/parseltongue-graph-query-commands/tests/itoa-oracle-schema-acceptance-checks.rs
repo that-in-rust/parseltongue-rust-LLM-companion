@@ -168,7 +168,30 @@ fn pinned_itoa_dataset_path() -> &'static Path {
 }
 
 fn load_oracle_calls_adjacency() -> BTreeMap<String, Vec<OracleCallEdgeRecord>> {
-    todo!("load frozen oracle 1 calls edges from ORACLE_EDGES_FILE_PATH")
+    let text = fs::read_to_string(ORACLE_EDGES_FILE_PATH).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    doc["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["relation"].as_str() == Some("calls"))
+        .fold(BTreeMap::new(), |mut adjacency, row| {
+            let source = row["source"].as_str().unwrap().to_owned();
+            let target = row["target"].as_str().unwrap().to_owned();
+            let ranges: Vec<(i64, i64)> = row["site_exact_ranges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|site| {
+                    (
+                        site["first_token_start"].as_i64().unwrap(),
+                        site["last_token_end"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            adjacency.entry(source).or_default().push((target, ranges));
+            adjacency
+        })
 }
 
 fn compute_oracle_reverse_closure(
@@ -176,7 +199,45 @@ fn compute_oracle_reverse_closure(
     target_label: &str,
     max_hops: usize,
 ) -> BTreeMap<String, usize> {
-    todo!("compute reverse BFS closure over oracle 1 calls edges")
+    let incoming: BTreeMap<&str, BTreeSet<&str>> = adjacency.iter().fold(
+        BTreeMap::new(),
+        |mut reverse_map, (source_label, outgoing_edges)| {
+            outgoing_edges.iter().for_each(|(callee_label, _)| {
+                reverse_map
+                    .entry(callee_label.as_str())
+                    .or_default()
+                    .insert(source_label.as_str());
+            });
+            reverse_map
+        },
+    );
+
+    let mut visited: BTreeSet<String> = BTreeSet::from([target_label.to_owned()]);
+    let mut results: BTreeMap<String, usize> = BTreeMap::new();
+    let mut frontier: Vec<String> = vec![target_label.to_owned()];
+
+    for hop in 1..=max_hops {
+        let next_layer: BTreeSet<String> = frontier
+            .iter()
+            .flat_map(|node| {
+                incoming
+                    .get(node.as_str())
+                    .into_iter()
+                    .flat_map(|callers| callers.iter().copied())
+            })
+            .filter(|caller| !visited.contains(*caller))
+            .map(str::to_owned)
+            .collect();
+        if next_layer.is_empty() {
+            break;
+        }
+        next_layer.iter().for_each(|caller| {
+            visited.insert(caller.clone());
+            results.insert(caller.clone(), hop);
+        });
+        frontier = next_layer.into_iter().collect();
+    }
+    results
 }
 
 fn derive_oracle_label_for_key(
@@ -185,7 +246,46 @@ fn derive_oracle_label_for_key(
     item_kind: Option<&str>,
     source_relative_path: Option<&str>,
 ) -> String {
-    todo!("map DuckDB node row to frozen oracle 1 symbolic label")
+    match input_category {
+        Some("FilePublicArea") => format!("area:{}", source_relative_path.unwrap_or_default()),
+        Some("Builtin" | "ExternalDefinition") => key.to_owned(),
+        _ => {
+            let local = key
+                .strip_prefix("itoa::src/u128_ext.rs::")
+                .map(|rest| format!("u128_ext::{rest}"))
+                .or_else(|| key.strip_prefix("itoa::src/lib.rs::").map(str::to_owned))
+                .unwrap_or_else(|| key.to_owned());
+            if local.starts_with("const _ #") {
+                local.replace("!(", "(").replace(", ", ",")
+            } else if item_kind == Some("MacroDefinition") {
+                format!("macro_rules! {local}")
+            } else {
+                local
+            }
+        }
+    }
+}
+
+fn resolve_schema_ref<'a>(schema_root: &'a Value, ref_path: &str) -> &'a Value {
+    let def_name = ref_path
+        .strip_prefix("#/$defs/")
+        .unwrap_or_else(|| panic!("unsupported $ref: {ref_path}"));
+    schema_root["$defs"]
+        .get(def_name)
+        .unwrap_or_else(|| panic!("missing $defs entry: {def_name}"))
+}
+
+fn matches_json_type(document: &Value, expected_type: &str) -> bool {
+    match expected_type {
+        "object" => document.is_object(),
+        "array" => document.is_array(),
+        "string" => document.is_string(),
+        "boolean" => document.is_boolean(),
+        "null" => document.is_null(),
+        "integer" => document.is_i64() || document.is_u64(),
+        "number" => document.is_number(),
+        _ => false,
+    }
 }
 
 fn validate_json_against_schema(
@@ -194,7 +294,118 @@ fn validate_json_against_schema(
     schema_node: &Value,
     pointer: &str,
 ) -> Result<(), Vec<String>> {
-    todo!("validate JSON document against frozen schema-v1-query-responses.json")
+    if let Some(ref_path) = schema_node.get("$ref").and_then(Value::as_str) {
+        let target = resolve_schema_ref(schema_root, ref_path);
+        return validate_json_against_schema(document, schema_root, target, pointer);
+    }
+
+    let mut errors = Vec::new();
+
+    if let Some(one_of) = schema_node.get("oneOf").and_then(Value::as_array) {
+        let match_count = one_of
+            .iter()
+            .filter(|branch| {
+                validate_json_against_schema(document, schema_root, branch, pointer).is_ok()
+            })
+            .count();
+        if match_count != 1 {
+            errors.push(format!(
+                "{pointer}: expected exactly 1 oneOf branch to match, got {match_count}"
+            ));
+        }
+    }
+
+    if let Some(expected_const) = schema_node.get("const")
+        && document != expected_const
+    {
+        errors.push(format!(
+            "{pointer}: expected const {expected_const}, got {document}"
+        ));
+    }
+
+    if let Some(enum_values) = schema_node.get("enum").and_then(Value::as_array)
+        && !enum_values.contains(document)
+    {
+        errors.push(format!("{pointer}: value {document} not in enum"));
+    }
+
+    if let Some(type_spec) = schema_node.get("type") {
+        let valid_type = match type_spec {
+            Value::String(name) => matches_json_type(document, name),
+            Value::Array(names) => names
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| matches_json_type(document, name)),
+            _ => false,
+        };
+        if !valid_type {
+            errors.push(format!(
+                "{pointer}: type mismatch, expected {type_spec}, got {document}"
+            ));
+            return Err(errors);
+        }
+    }
+
+    if let Some(number) = document.as_f64() {
+        if let Some(minimum) = schema_node.get("minimum").and_then(Value::as_f64)
+            && number < minimum
+        {
+            errors.push(format!("{pointer}: {number} < minimum {minimum}"));
+        }
+        if let Some(maximum) = schema_node.get("maximum").and_then(Value::as_f64)
+            && number > maximum
+        {
+            errors.push(format!("{pointer}: {number} > maximum {maximum}"));
+        }
+    }
+
+    if let Some(object) = document.as_object() {
+        if let Some(required) = schema_node.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    errors.push(format!("{pointer}: missing required field '{field}'"));
+                }
+            }
+        }
+        let properties = schema_node.get("properties").and_then(Value::as_object);
+        let additional = schema_node.get("additionalProperties");
+        for (key, value) in object {
+            let child_pointer = format!("{pointer}.{key}");
+            if let Some(prop_schema) = properties.and_then(|map| map.get(key)) {
+                if let Err(mut child_errors) =
+                    validate_json_against_schema(value, schema_root, prop_schema, &child_pointer)
+                {
+                    errors.append(&mut child_errors);
+                }
+            } else if let Some(add_schema) = additional {
+                if add_schema.as_bool() == Some(false) {
+                    errors.push(format!("{child_pointer}: additional property not allowed"));
+                } else if add_schema.is_object()
+                    && let Err(mut child_errors) =
+                        validate_json_against_schema(value, schema_root, add_schema, &child_pointer)
+                {
+                    errors.append(&mut child_errors);
+                }
+            }
+        }
+    }
+
+    if let (Some(array), Some(item_schema)) = (document.as_array(), schema_node.get("items")) {
+        for (index, element) in array.iter().enumerate() {
+            let child_pointer = format!("{pointer}[{index}]");
+            if let Err(mut child_errors) =
+                validate_json_against_schema(element, schema_root, item_schema, &child_pointer)
+            {
+                errors.append(&mut child_errors);
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 /// PRD V-19: for every one of the 173 itoa entities, callees, hop-1 callers,

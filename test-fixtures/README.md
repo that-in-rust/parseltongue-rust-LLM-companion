@@ -24,7 +24,10 @@ mkdir -p test-fixtures/test-repos/heck
 git -C test-fixtures/test-repos/heck init
 git -C test-fixtures/test-repos/heck fetch --depth 1 https://github.com/withoutboats/heck.git 252c1906cefefb8d13ecad7fce7b8f27ce6437e0
 git -C test-fixtures/test-repos/heck checkout FETCH_HEAD
+cargo generate-lockfile --manifest-path test-fixtures/test-repos/heck/Cargo.toml
 ```
+
+Library crates on GitHub usually omit `Cargo.lock`, which `parseltongue map-workspace-full-run` requires to pin the crate graph; `cargo generate-lockfile` creates it locally (and root `Cargo.toml` has `exclude = ["test-fixtures"]` so Cargo keeps these repos isolated from our workspace).
 
 To shallow-clone all 5 at their pinned commits:
 

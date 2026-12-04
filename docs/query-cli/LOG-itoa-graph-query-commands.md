@@ -47,3 +47,15 @@ workflow (STUB → RED → GREEN → REFACTOR) with a checkpoint after each phas
   - `cargo test --release -p parseltongue-graph-query-commands --test itoa-oracle-schema-acceptance-checks -- --test-threads=1` (0 passed, 2 failed)
 - **Next steps:** **Phase 3: GREEN** — implement oracle-1 loader/BFS closure, pure-Rust JSON Schema Draft 2020-12 validator, and external-repo pipeline runner.
 - **Blockers:** none.
+
+### Checkpoint 3 — Phase 3: GREEN (2026-12-04)
+- **Current TDD phase:** GREEN (complete — 3/3 new tests passing)
+- **Tests written and status:**
+  - `test_verify_oracle_calls_closure` (V-19) — **PASS** (173/173 itoa entities match oracle 1 for callees, hop-1 callers, and hop-10 BFS closure)
+  - `test_validate_schema_responses_v1` (V-24) — **PASS** (search, callees, callers, and exit-3 error documents validate against frozen `schema-v1-query-responses.json`; mutated doc rejected; 34.19 s combined)
+  - `test_index_query_external_repo` (REQ-RUST-503.0) — **PASS** (9.63 s end-to-end on shallow-cloned `withoutboats/heck` at `252c1906`, 9 files / 866 LOC, zero `itoa::` keys)
+- **Decisions & rationale:**
+  - Added `exclude = ["test-fixtures"]` to root `Cargo.toml` so Cargo isolates shallow-cloned repos under `test-fixtures/test-repos/` from the workspace.
+  - Library crates on GitHub omit `Cargo.lock`; `cargo generate-lockfile` satisfies `parseltongue-crate-graph-loader` without modifying production code.
+- **Next steps:** **Phase 4: REFACTOR** — remove unused attributes/helpers, run full crate + itoa acceptance gates + V-28 timings, write CLI SOP, update stale PRD/ReadMe headers, re-index `codebase-memory`.
+- **Blockers:** none.
