@@ -72,3 +72,9 @@ workflow (STUB → RED → GREEN → REFACTOR) with a checkpoint after each phas
   - Workspace `cargo test`: **NOT PASS** (`test_lang_items_in_sysroot` skipped per `AGENTS.md`)
 - **Next steps:** run the remaining 4 planned <5,000 LOC Rust repos in `test-fixtures/README.md` (`cfg-if`, `fnv`, `scopeguard`, `hex`).
 - **Blockers:** none.
+
+### Checkpoint 5 — All 5 external <5,000 LOC Rust repos verified (2026-12-04)
+- **Changes:** shallow-cloned `cfg-if` (`14432a28`), `fnv` (`4e55052a`), `scopeguard` (`bb988222`), and `hex` (`e25a8701`) into gitignored `test-fixtures/test-repos/` (with `cargo generate-lockfile` + `cargo fetch`), added `test_index_query_four_fixtures` in `external-repo-pipeline-journey-checks.rs`, and recorded measured stored-row counts in `test-fixtures/README.md`.
+- **Gate:** `cargo fmt --all -- --check`, `cargo clippy --release -p parseltongue-graph-query-commands --all-targets --all-features -- -D warnings`, and `cargo test --release -p parseltongue-graph-query-commands --test external-repo-pipeline-journey-checks -- --test-threads=1` — **PASS (2/2 tests covering all 5 repos, 18.08 s wall, 252,840 KiB peak RSS)**; total query-crate tests now **44**.
+- **Measured stored rows:** `cfg-if` (3 nodes / 2 edges, 2.14 s), `fnv` (25 / 51, 2.32 s), `scopeguard` (44 / 81, 2.92 s), `hex` (71 / 480, 3.57 s), `heck` (124 / 342, 3.78 s).
+- **Blockers:** none.

@@ -7,10 +7,16 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WORKSPACE_ROOT_DIRECTORY_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-const EXTERNAL_HECK_REPO_PATH: &str = concat!(
+const TEST_REPOS_DIRECTORY_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../test-fixtures/test-repos/heck"
+    "/../../test-fixtures/test-repos"
 );
+
+struct ExternalRepoFixtureSpec {
+    repo_name: &'static str,
+    search_query: &'static str,
+    min_callers_count: u64,
+}
 
 struct TemporaryDirectoryGuard {
     directory_path: PathBuf,
@@ -102,14 +108,13 @@ fn build_external_repo_dataset(repo_dir: &Path, work_dir: &Path) -> PathBuf {
     dataset_path
 }
 
-/// REQ-RUST-503.0: end-to-end index and query on a shallow-cloned Rust repo in
-/// gitignored test-fixtures/test-repos/heck.
-#[test]
-fn test_index_query_external_repo() {
-    let repo_dir = Path::new(EXTERNAL_HECK_REPO_PATH);
+fn verify_external_repo_pipeline(spec: &ExternalRepoFixtureSpec) {
+    let repo_dir = Path::new(TEST_REPOS_DIRECTORY_PATH).join(spec.repo_name);
     assert!(
         repo_dir.join("Cargo.toml").is_file(),
-        "shallow-clone heck into test-fixtures/test-repos/heck per test-fixtures/README.md"
+        "shallow-clone {} into test-fixtures/test-repos/{} per test-fixtures/README.md",
+        spec.repo_name,
+        spec.repo_name
     );
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -117,11 +122,12 @@ fn test_index_query_external_repo() {
         .as_nanos();
     let guard = TemporaryDirectoryGuard {
         directory_path: std::env::temp_dir().join(format!(
-            "parseltongue-ext-heck-{}-{timestamp}",
+            "parseltongue-ext-{}-{}-{timestamp}",
+            spec.repo_name,
             std::process::id()
         )),
     };
-    let dataset_path = build_external_repo_dataset(repo_dir, &guard.directory_path);
+    let dataset_path = build_external_repo_dataset(&repo_dir, &guard.directory_path);
 
     let query_binary = Path::new(WORKSPACE_ROOT_DIRECTORY_PATH)
         .join("target/release/parseltongue-graph-query-commands");
@@ -133,24 +139,28 @@ fn test_index_query_external_repo() {
                 "--dataset-file-path",
                 dataset_path.to_str().unwrap(),
                 "--query",
-                "transform",
+                spec.search_query,
             ])
             .output()
             .unwrap(),
     );
     let search_doc: Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    assert_eq!(search_doc["schema_version"].as_u64(), Some(1));
     let results = search_doc["results"].as_array().unwrap();
     assert!(
         !results.is_empty(),
-        "expected heck::transform in search results"
+        "expected search results for '{}' in {}",
+        spec.search_query,
+        spec.repo_name
     );
     assert!(
         results
             .iter()
             .all(|row| !row["key"].as_str().unwrap().starts_with("itoa::")),
-        "external repo dataset must not contain itoa:: keys"
+        "external repo dataset {} must not contain itoa:: keys",
+        spec.repo_name
     );
-    let transform_key = results[0]["key"].as_str().unwrap().to_owned();
+    let top_key = results[0]["key"].as_str().unwrap().to_owned();
 
     let callers_out = require_command_success(
         "callers",
@@ -160,7 +170,7 @@ fn test_index_query_external_repo() {
                 "--dataset-file-path",
                 dataset_path.to_str().unwrap(),
                 "--entity",
-                &transform_key,
+                &top_key,
                 "--hops",
                 "2",
             ])
@@ -168,9 +178,14 @@ fn test_index_query_external_repo() {
             .unwrap(),
     );
     let callers_doc: Value = serde_json::from_slice(&callers_out.stdout).unwrap();
+    assert_eq!(callers_doc["schema_version"].as_u64(), Some(1));
+    assert_eq!(callers_doc["entity"].as_str(), Some(top_key.as_str()));
     assert!(
-        callers_doc["result_count"].as_u64().unwrap() > 0,
-        "expected heck case-conversion functions to call transform"
+        callers_doc["result_count"].as_u64().unwrap() >= spec.min_callers_count,
+        "expected at least {} callers for {} in {}",
+        spec.min_callers_count,
+        top_key,
+        spec.repo_name
     );
 
     let callees_out = require_command_success(
@@ -181,12 +196,54 @@ fn test_index_query_external_repo() {
                 "--dataset-file-path",
                 dataset_path.to_str().unwrap(),
                 "--entity",
-                &transform_key,
+                &top_key,
             ])
             .output()
             .unwrap(),
     );
     let callees_doc: Value = serde_json::from_slice(&callees_out.stdout).unwrap();
     assert_eq!(callees_doc["schema_version"].as_u64(), Some(1));
-    assert_eq!(callees_doc["entity"].as_str(), Some(transform_key.as_str()));
+    assert_eq!(callees_doc["entity"].as_str(), Some(top_key.as_str()));
+}
+
+/// REQ-RUST-503.0: end-to-end index and query on a shallow-cloned Rust repo in
+/// gitignored test-fixtures/test-repos/heck.
+#[test]
+fn test_index_query_external_repo() {
+    verify_external_repo_pipeline(&ExternalRepoFixtureSpec {
+        repo_name: "heck",
+        search_query: "transform",
+        min_callers_count: 1,
+    });
+}
+
+/// End-to-end index and query across the other four planned <5,000 LOC Rust
+/// repositories in gitignored test-fixtures/test-repos/.
+#[test]
+fn test_index_query_four_fixtures() {
+    let fixtures = [
+        ExternalRepoFixtureSpec {
+            repo_name: "cfg-if",
+            search_query: "cfg_if",
+            min_callers_count: 0,
+        },
+        ExternalRepoFixtureSpec {
+            repo_name: "fnv",
+            search_query: "FnvHasher",
+            min_callers_count: 0,
+        },
+        ExternalRepoFixtureSpec {
+            repo_name: "scopeguard",
+            search_query: "guard",
+            min_callers_count: 0,
+        },
+        ExternalRepoFixtureSpec {
+            repo_name: "hex",
+            search_query: "encode",
+            min_callers_count: 0,
+        },
+    ];
+    for spec in &fixtures {
+        verify_external_repo_pipeline(spec);
+    }
 }
