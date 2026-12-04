@@ -11,7 +11,7 @@ find relevant code, inspect evidence and follow relationships without loading th
 dataset into its context. Production never reads the frozen expected dataset as its input;
 that dataset is the acceptance oracle for the producer.
 
-**State:** the [PRD](PRD-itoa-graph-query-commands.md) picks three commands (2026-12-01); nothing is built yet. The phase also has a canonical coverage/method summary and historical route map; the API backlog and full inventory are planning drafts under review. No new query command, query schema, executable part or CLI acceptance run is delivered by these documents. The initial target remains pinned itoa 1.0.18, not general multi-repository coverage.
+**State (2026-12-04):** all three commands (`code-entities-search-fuzzy`, `forward-callees-query-graph`, `reverse-callers-query-graph`) and all 5 SPEC parts (V-01..V-29, including V-19 oracle 1 diff, V-24 frozen JSON Schema v1, CLI SOP, and an end-to-end index+query test on `test-fixtures/test-repos/heck`) are **built and passing** (43/43 `parseltongue-graph-query-commands` tests, 64/64 producer itoa acceptance tests). Workspace `cargo test` remains NOT PASS while `test_lang_items_in_sysroot` is skipped per `AGENTS.md`. See [LOG](LOG-itoa-graph-query-commands.md) and [SOP](SOP-itoa-graph-query-commands.md).
 
 ## CLI research documents
 

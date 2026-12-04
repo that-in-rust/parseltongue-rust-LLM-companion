@@ -5,8 +5,8 @@ workflow (STUB → RED → GREEN → REFACTOR) with a checkpoint after each phas
 
 ## Current state (2026-12-04)
 
-- **Parts 1–4:** built and passing (40/40 `parseltongue-graph-query-commands` tests covering V-01..V-18, V-20..V-23, V-25..V-27, partial V-28/V-29).
-- **Part 5 (in progress):** V-19 (oracle 1 whole-graph diff), V-24 (frozen JSON Schema v1), CLI SOP, and end-to-end index+query test on a shallow-cloned Rust repo in gitignored `test-fixtures/test-repos/`.
+- **Parts 1–5 (COMPLETE):** all 3 CLI commands and all 29 PRD checks (V-01..V-29) plus the external-repo E2E test (`test-fixtures/test-repos/heck`) are built and passing (**43/43** `parseltongue-graph-query-commands` tests, **64/64** producer itoa acceptance tests, V-28 release timings 0.05–0.09 s / ≤46.8 MiB RSS).
+- **Workspace note:** workspace `cargo test` remains NOT PASS solely because `test_lang_items_in_sysroot` is skipped per `AGENTS.md`.
 
 ## Checkpoints
 
@@ -58,4 +58,17 @@ workflow (STUB → RED → GREEN → REFACTOR) with a checkpoint after each phas
   - Added `exclude = ["test-fixtures"]` to root `Cargo.toml` so Cargo isolates shallow-cloned repos under `test-fixtures/test-repos/` from the workspace.
   - Library crates on GitHub omit `Cargo.lock`; `cargo generate-lockfile` satisfies `parseltongue-crate-graph-loader` without modifying production code.
 - **Next steps:** **Phase 4: REFACTOR** — remove unused attributes/helpers, run full crate + itoa acceptance gates + V-28 timings, write CLI SOP, update stale PRD/ReadMe headers, re-index `codebase-memory`.
+- **Blockers:** none.
+
+### Checkpoint 4 — Phase 4: REFACTOR + VERIFY (2026-12-04)
+- **Current TDD phase:** REFACTOR (complete — PRD phase closed)
+- **Changes:** removed temporary `dead_code, unused_variables` allow attributes in `itoa-oracle-schema-acceptance-checks.rs`, added `docs/query-cli/SOP-itoa-graph-query-commands.md`, updated `docs/query-cli/ReadMe.md`, `PRD-itoa-graph-query-commands.md`, `SPEC/README.md`, and `SPEC/part-5`.
+- **Gates:**
+  - `cargo fmt --all -- --check`: **PASS**
+  - `cargo clippy --release -p parseltongue-graph-query-commands --all-targets --all-features -- -D warnings`: **PASS** (0 warnings, 0.16 s)
+  - `cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features -- --test-threads=1`: **PASS (43/43, 139.90 s, 437,188 KiB)**
+  - `cargo test --release -p parseltongue-cli-dispatcher-binary --test itoa-source-acceptance-tests -- --test-threads=1`: **PASS (64/64)**
+  - V-28 release timings: 0.05–0.09 s wall, 45,844–46,812 KiB RSS (well under 2.00 s kill limit)
+  - Workspace `cargo test`: **NOT PASS** (`test_lang_items_in_sysroot` skipped per `AGENTS.md`)
+- **Next steps:** run the remaining 4 planned <5,000 LOC Rust repos in `test-fixtures/README.md` (`cfg-if`, `fnv`, `scopeguard`, `hex`).
 - **Blockers:** none.

@@ -11,8 +11,7 @@ phase is done when the production commands pass the 29 checks of section 5.**
 Out of scope: every other command of the [CLI backlog](CLI-query-backlog.md), HTTP and MCP,
 every other repository, and any change to the mapper, the loader or the graph.
 
-Status on 2026-12-01: **PRD only, after two adversarial reviews. No command, test, expected
-result or SOP exists yet.**
+Status on 2026-12-04: **All 3 commands and all 29 checks (V-01..V-29) are built and passing** (43/43 `parseltongue-graph-query-commands` tests, 64/64 producer itoa acceptance tests; see [SOP](SOP-itoa-graph-query-commands.md) and [LOG](LOG-itoa-graph-query-commands.md)). Workspace `cargo test` remains NOT PASS while `test_lang_items_in_sysroot` is skipped per `AGENTS.md`.
 
 ```text
 input    the DuckDB file written by the loader from the accepted run's export

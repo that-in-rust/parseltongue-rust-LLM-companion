@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, dead_code, unused_variables)]
+#![allow(clippy::unwrap_used)]
 
 use parseltongue_graph_query_commands::call_graph_walk_traversal::{
     ForwardCalleesOutcome, ReverseCallersOutcome, build_forward_callees_outcome,

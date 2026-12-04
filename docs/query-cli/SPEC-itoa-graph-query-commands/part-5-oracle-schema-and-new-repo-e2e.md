@@ -2,7 +2,7 @@
 
 Back to the [index](README.md).
 
-Status on 2026-12-04: **SPEC written (starting TDD Phase 1: STUB)**.
+Status on 2026-12-04: **built** (STUB `b02e9a63e` → RED `d18bc3364` → GREEN `918265170` → REFACTOR).
 
 **Closes the last two open PRD checks (V-19 whole-graph comparison against oracle 1 and V-24 frozen JSON Schema v1 validation), adds the CLI acceptance SOP and TDD progress log in `docs/query-cli/`, and proves that the production pipeline can index and query a newly shallow-cloned Rust repository inside gitignored `test-fixtures/test-repos/`.**
 
@@ -98,7 +98,18 @@ Spec Mode + Delivery Mode + Reliability Mode, following `tdd-workflow-for-rust-s
 
 ## 6 — Quality gate results
 
-*(Populated after GREEN and REFACTOR.)*
+Measured on 2026-12-04 on `main`:
+
+| Gate | Command | Result | Wall time | Peak RSS |
+| --- | --- | --- | --- | --- |
+| STUB (`b02e9a63e`) | `cargo check --release -p parseltongue-graph-query-commands --tests` | **PASS** | 0.64 s | — |
+| RED (`d18bc3364`) | `cargo test --release -p parseltongue-graph-query-commands --test external-repo-pipeline-journey-checks --test itoa-oracle-schema-acceptance-checks -- --test-threads=1` | **3/3 FAIL** on `todo!()` | 30.64 s | — |
+| Format | `cargo fmt --all -- --check` | **PASS** (0 diffs) | <1 s | — |
+| Clippy (crate) | `cargo clippy --release -p parseltongue-graph-query-commands --all-targets --all-features -- -D warnings` | **PASS** (0 warnings) | 0.16 s | — |
+| Query crate tests | `cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features -- --test-threads=1` | **PASS: 43 passed**, 0 failed, 0 ignored | 139.90 s | 437,188 KiB |
+| V-28 release timings | 5 release CLI queries on accepted itoa DuckDB | **PASS** (0.05–0.09 s, kill limit 2.00 s) | 0.05–0.09 s | 45,844–46,812 KiB |
+| Producer itoa tests | `cargo test --release -p parseltongue-cli-dispatcher-binary --test itoa-source-acceptance-tests -- --test-threads=1` | **PASS: 64 passed**, 0 failed | — | — |
+| Workspace `test` | `test_lang_items_in_sysroot` skipped per `AGENTS.md` | **NOT PASS** (open sysroot defect) | — | — |
 
 ## 7 — Open questions
 
