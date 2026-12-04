@@ -22,3 +22,16 @@ workflow (STUB → RED → GREEN → REFACTOR) with a checkpoint after each phas
   - Map DuckDB node keys to oracle-1 labels using the exact `derive_expected_graph_label` rule from `test_itoa_declarations_graph_equality`.
 - **Next steps:** set up `test-fixtures/` + `.gitignore` + shallow-clone first test repo, then enter **Phase 1: STUB**.
 - **Blockers:** none.
+
+### Checkpoint 1 — Phase 1: STUB (2026-12-04)
+- **Current TDD phase:** STUB (complete)
+- **Artifacts written:**
+  - `crates/parseltongue-graph-query-commands/tests/itoa-oracle-schema-acceptance-checks.rs`
+  - `crates/parseltongue-graph-query-commands/tests/external-repo-pipeline-journey-checks.rs`
+- **Tests written and status:**
+  - `test_verify_oracle_calls_closure` — pending (`todo!()`)
+  - `test_validate_schema_responses_v1` — pending (`todo!()`)
+  - `test_index_query_external_repo` — pending (`todo!()`)
+- **Gate:** `cargo fmt --all -- --check` and `cargo check --release -p parseltongue-graph-query-commands --tests` pass (0.64 s).
+- **Next steps:** **Phase 2: RED** — write full failing assertions for all 3 tests and confirm 3/3 fail.
+- **Blockers:** none.
