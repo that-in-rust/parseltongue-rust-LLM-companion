@@ -1,6 +1,14 @@
-# Test Fixtures — External Rust Repositories (< 5,000 LOC)
+# Parseltongue test fixtures
 
-This folder holds the plan and local checkout location for external Rust repositories used to test Parseltongue end-to-end (mapping a new Rust codebase into DuckDB and querying it with the CLI).
+Fixtures 1 and 2 use the same source from `itoa` 1.0.18. Choose a fixture according to the question you want to answer. Run the commands in each guide from the repository root.
+
+| Question | Where to start | What it checks |
+| --- | --- | --- |
+| Does Parseltongue still produce the graph we accepted for `itoa`? | [Fixture 1 · Frozen expected graph](fixture-1/README.md) | The graph producer's acceptance tests compare source-backed nodes and relationship sites with the frozen baseline. |
+| Which calls does the Rust compiler see in that same code? | [Fixture 2 · Compiler evidence](fixture-2/README.md) | Reproduce 234 typed call expressions and compare eight `Buffer` sites with Fixture 1 by owner, target, file and byte range. |
+| Can an agent index and query another Rust crate end to end? | [External repositories](#external-repositories) | Exercise the mapping, export, load and query pipeline on five small crates. The table records pipeline measurements. |
+
+## External repositories
 
 - `test-fixtures/test-repos/` is **gitignored** so cloned repositories never enter this repo's history.
 - Every repository below is under 5,000 LOC (`src/**/*.rs`), MIT/Apache-2.0 licensed, and pinned to a specific commit so results are reproducible.
