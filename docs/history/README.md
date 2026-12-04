@@ -7,7 +7,8 @@ that, see [graph-producer](../graph-producer/) and [query-cli](../query-cli/).
 |--------|-----|---------------|
 | [research/research000/](research/research000/) to [research004/](research/research004/) | 2026-07 | Notes from the tree-sitter / CozoDB / HTTP API product (v1.7.2) and its successor ideas |
 | [research/devin-research/](research/devin-research/) | 2026-11 | Product research, images, and the second-opinion reviews made under the retired Rule 5 |
-| [research/agent-working-method-playbook.md](research/agent-working-method-playbook.md) | 2026-11 | The agent playbook that [AGENTS.md](../../AGENTS.md) replaced |
+| [research/agent-working-method-playbook.md](research/agent-working-method-playbook.md) | 2026-11 | The agent playbook that [AGENTS.md](agent-instructions/AGENTS.md) replaced |
+| [agent-instructions/](agent-instructions/) | 2026-12 | Former root agent instructions and the Claude symlink |
 | [2026-11-cli-ideation/](2026-11-cli-ideation/) | 2026-11 | One-time audit behind the query CLI: Markdown inventory, review coverage, legacy route map, API families |
 
 **Where each era's code lives:**

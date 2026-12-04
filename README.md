@@ -465,7 +465,6 @@ docs/                    docs/README.md is the reading order
 roadmap-2026/            proposals for the next phase (not decided)
 tools/                   build script and parser pins used by the code, plus earlier scripts
 .agents/skills/          Rust skills for coding agents working in this repository
-AGENTS.md                rules for agents (CLAUDE.md is a link to it)
 ```
 
 ## Tests
@@ -481,7 +480,7 @@ compared against frozen oracle 1 (V-19), frozen JSON Schema v1 validation (V-24)
 cycle / duplicate-key / dangling-edge datasets, read-only `0444`/`0555` files, reversed-row
 determinism, renamed-crate provenance, and end-to-end index+query across all 5 external
 crates in `test-fixtures/test-repos/`. The producer has **64 itoa acceptance tests**. The
-full workspace gate is in [AGENTS.md](AGENTS.md).
+full workspace gate is documented in the [archived agent instructions](docs/history/agent-instructions/AGENTS.md).
 
 ## Where to Read Next
 

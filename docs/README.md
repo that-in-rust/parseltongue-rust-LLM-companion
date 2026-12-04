@@ -22,4 +22,4 @@ flowchart LR
 The 5-repo external fixture harness is in [test-fixtures/](../test-fixtures/README.md).
 The plan for what comes next is in [roadmap-2026/](../roadmap-2026/).
 
-Rules for agents editing these files are in [AGENTS.md](../AGENTS.md).
+The former repository-wide agent instructions are [archived under history](history/agent-instructions/AGENTS.md).

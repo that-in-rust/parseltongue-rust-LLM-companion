@@ -124,7 +124,7 @@ files' digests equal the freeze record; for `declarations`, the compiler version
 
 ### S2 — Gates and production run
 
-Run the repository gates in [AGENTS.md](../../AGENTS.md) first. Then:
+Run the repository gates in the [archived agent instructions](../history/agent-instructions/AGENTS.md) first. Then:
 
 ```bash
 REPO=/home/ubuntu/repos/rust-tools/itoa   OUT=<run output directory>

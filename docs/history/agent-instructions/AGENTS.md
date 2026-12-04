@@ -7,7 +7,7 @@ then its answer and rules, then reference facts.
 
 - **Graph producer:** `docs/graph-producer/` governs the pinned-itoa mapper, its dataset
   and acceptance. "This phase" and graph-completion claims below refer to that work.
-- **CLI consumer:** start at [query-cli/ReadMe.md](docs/query-cli/ReadMe.md).
+- **CLI consumer:** start at [query-cli/ReadMe.md](../../query-cli/ReadMe.md).
   This phase uses the published dataset to inform coding agents via the CLI; it does NOT
   improve the dataset. Missing producer facts remain in the graph-producer backlog, not
   hidden extraction or guessed relationships in the CLI. Shared source-proof, spec-first,
@@ -26,7 +26,7 @@ every higher-abstraction table (interface level, HLD, roll-ups). Do not build, e
 against them.
 
 Where we are: status is kept in one place, the "Where we are" page at the top of
-[the log](docs/graph-producer/LOG-itoa-full-item-graph-progress.md). Read it before answering
+[the log](../../graph-producer/LOG-itoa-full-item-graph-progress.md). Read it before answering
 "how far". Do not copy numbers from it into this file.
 
 ## Rule 1 — Only source-backed facts count
@@ -92,7 +92,7 @@ Scope:
 - Interface levels, collapse and roll-ups are later queries over the stored graph. They are
   not part of this phase.
 - Anything not needed for the itoa full graph goes in
-  [the backlog](docs/graph-producer/BACKLOG-deferred-work-open-decisions.md). Do not implement an
+  [the backlog](../../graph-producer/BACKLOG-deferred-work-open-decisions.md). Do not implement an
   undecided choice; ask, or backlog it.
 - If most of a part's expected rows wait on an open decision, ask for that decision before
   starting the part.
@@ -209,7 +209,7 @@ Earlier part files cite reviews made under this rule; those records stay as hist
 ### Documents
 
 `docs/graph-producer/` is current documentation for the graph producer. The bounded CLI
-consumer phase starts at [its entry document](docs/query-cli/ReadMe.md); it does not
+consumer phase starts at [its entry document](../../query-cli/ReadMe.md); it does not
 change the producer's scope, frozen expected graph or acceptance SOP.
 
 ```text
@@ -233,7 +233,7 @@ SPEC     SPEC-itoa-full-item-graph/                     README.md is the index; 
 - A change to architecture or to a pin updates ARCH, SOP and this file in the same commit.
 - Layout (2026-12-03): `docs/graph-producer/` and `docs/query-cli/` are current;
   `docs/history/` and `docs/phase-20261111/` are history; `roadmap-2026/` holds proposals
-  that are not decided. [docs/README.md](docs/README.md) is the reading order.
+  that are not decided. [docs/README.md](../../README.md) is the reading order.
 - `docs/phase-20261111/` keeps its name: the frozen expected-graph builders name its itoa pin
   in their frozen bytes. Code and tools still read these files there, so do not move or
   delete them without updating the readers and re-freezing:
