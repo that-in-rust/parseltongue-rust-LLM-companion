@@ -45,3 +45,6 @@ artifacts/
 git-ref-repo/ignore-this-folder-repos
 # Python bytecode caches
 __pycache__/
+
+# Shallow-cloned external Rust repositories for end-to-end indexing and query tests
+/test-fixtures/test-repos/
