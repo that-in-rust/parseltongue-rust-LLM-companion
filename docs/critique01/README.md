@@ -22,6 +22,7 @@ This folder holds the assessments, comparisons and proposals written on 2026-12-
 | [why-the-generic-constructor-was-missed.md](why-the-generic-constructor-was-missed.md) | The exact resolver rule that produced `MissingTarget` and the design change that removes it. |
 | [evaluation-lessons-from-the-itoa-dataset.md](evaluation-lessons-from-the-itoa-dataset.md) | Whether the target dataset was wrong, a plain-English explanation, and how to design the next benchmark. |
 | [compiler-grounded-graph-direction.md](compiler-grounded-graph-direction.md) | What `rustc` reports for `itoa` and `scopeguard`, Fixture 1 and Fixture 2, and how to build the graph from compiler facts. |
+| [part-01-agent-lsp-direction.md](part-01-agent-lsp-direction.md) | Forward direction: Agent LSP meta-pattern, exact library audit, `rust-analyzer` vs. `rustc` trade-offs, and 5 differentiated product ideas. |
 | [rust-navigation-coverage-backlog.md](rust-navigation-coverage-backlog.md) | The ranked P0–P2 feature backlog with an acceptance test for each capability. |
 
 ## Where related material lives
