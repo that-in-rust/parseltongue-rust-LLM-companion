@@ -1,6 +1,6 @@
 # SPEC — the three graph query commands, index
 
-Status on 2026-12-03: parts 1, 2, 3, and 4 built (all three CLI commands, parked chinks, and whole-graph/synthetic/read-only/determinism checks passing: 40/40 query-crate tests).
+Status on 2026-12-04: parts 1–4 built (40/40 query-crate tests); part 5 (V-19 oracle 1 diff, V-24 JSON Schema v1, CLI SOP, and new-repo E2E test) in progress.
 
 Serves the [PRD](../PRD-itoa-graph-query-commands.md) and the
 [ARCH](../ARCH-itoa-graph-query-commands.md). Requirements are numbered REQ-RUST-101 and
@@ -12,5 +12,6 @@ up, so they never collide with the producer's REQ-RUST-001 to 073.
 | [2](part-2-forward-callees.md) | `forward-callees-query-graph`, locations, exit 3 | V-02, V-03, V-15 | built |
 | [3](part-3-reverse-callers.md) | `reverse-callers-query-graph`, gaps, frontier | V-04 to V-08 | built |
 | [4](part-4-hardening-and-whole-graph-checks.md) | Whole-graph properties, synthetic V-23, read-only, determinism, `--help`, parked chinks | V-18, V-20..V-23, V-25..V-29 | built |
+| [5](part-5-oracle-schema-and-new-repo-e2e.md) | Oracle 1 diff, frozen JSON Schema v1, CLI SOP, new-repo E2E test | V-19, V-24, V-28, V-29 | in progress |
 
 Build order is the table order. A part starts only when the previous one is built.
