@@ -35,3 +35,15 @@ workflow (STUB → RED → GREEN → REFACTOR) with a checkpoint after each phas
 - **Gate:** `cargo fmt --all -- --check` and `cargo check --release -p parseltongue-graph-query-commands --tests` pass (0.64 s).
 - **Next steps:** **Phase 2: RED** — write full failing assertions for all 3 tests and confirm 3/3 fail.
 - **Blockers:** none.
+
+### Checkpoint 2 — Phase 2: RED (2026-12-04)
+- **Current TDD phase:** RED (complete — 3/3 failing as required)
+- **Tests written and status:**
+  - `test_index_query_external_repo` — **FAIL** (`todo!()` in `build_external_repo_dataset`, 0.00 s)
+  - `test_validate_schema_responses_v1` — **FAIL** (`todo!()` in `validate_json_against_schema`)
+  - `test_verify_oracle_calls_closure` — **FAIL** (`todo!()` in `load_oracle_calls_adjacency`, 30.64 s combined)
+- **Commands:**
+  - `cargo test --release -p parseltongue-graph-query-commands --test external-repo-pipeline-journey-checks -- --test-threads=1` (0 passed, 1 failed)
+  - `cargo test --release -p parseltongue-graph-query-commands --test itoa-oracle-schema-acceptance-checks -- --test-threads=1` (0 passed, 2 failed)
+- **Next steps:** **Phase 3: GREEN** — implement oracle-1 loader/BFS closure, pure-Rust JSON Schema Draft 2020-12 validator, and external-repo pipeline runner.
+- **Blockers:** none.
