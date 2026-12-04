@@ -5,18 +5,22 @@
 ║                                                                             ║
 ╠═════════════════════════════════════════════════════════════════════════════╣
 ║                                                                             ║
-║   ✅ What Works (accepted on pinned itoa 1.0.18):                           ║
-║      • Full item graph from real source: 173 nodes, 686 edge rows          ║
-║      • Equal, row for row, to a frozen expected graph                      ║
-║      • Macro expansion, call resolution into `core`, typed gaps            ║
-║      • One read-only DuckDB file of the finished graph                     ║
-║      • 3 CLI queries: fuzzy search, callees, callers --hops N              ║
+║   ✅ What Works:                                                            ║
+║      • Accepted on pinned itoa 1.0.18: 173 nodes, 686 edge rows, equal      ║
+║        row for row to a frozen expected graph (oracle 1)                    ║
+║      • Macro expansion, call resolution into `core`, typed gaps             ║
+║      • One read-only DuckDB file of the finished graph                      ║
+║      • 3 CLI queries: fuzzy search, callees, callers --hops N (all 29       ║
+║        PRD checks V-01..V-29 + frozen JSON Schema v1 passing)               ║
+║      • End-to-end index + query verified on 5 external Rust crates          ║
+║        (< 5,000 LOC): cfg-if, fnv, scopeguard, hex, heck (stored rows)      ║
 ║                                                                             ║
 ║   ⚠️  Known Limitations:                                                     ║
-║      • Proven on one crate (itoa); other crates are not in scope yet       ║
-║      • Walks follow `Calls` edges only (reads / type uses are counted)     ║
-║      • Impl-member → trait-method links are not stored; reported as gaps   ║
-║      • Workspace test `test_lang_items_in_sysroot` is skipped (open)       ║
+║      • Frozen-oracle row equality is proven on itoa 1.0.18 only; the 5      ║
+║        external repos verify stored rows and CLI queries, not an oracle     ║
+║      • Walks follow `Calls` edges only (reads / type uses are counted)      ║
+║      • Impl-member → trait-method links are not stored; reported as gaps    ║
+║      • Workspace test `test_lang_items_in_sysroot` is skipped (open)        ║
 ║                                                                             ║
 ║   📦 Previous release (v1.7.2: tree-sitter, CozoDB, HTTP API):              ║
 ║      tag legacy-main-before-promotion-20261203                             ║
@@ -101,6 +105,43 @@ graph LR
 3. **Stores** one edge row per source site, with file and byte range, then copies the graph to DuckDB
 4. **Answers** agent queries from that file, read-only, as JSON
 
+### End-to-End Architecture
+
+```mermaid
+flowchart LR
+    subgraph Inputs
+        SRC[Rust Crate Source<br/>Cargo.toml + Cargo.lock]
+        CORE[Rust Sysroot<br/>core declarations]
+    end
+
+    subgraph Producer["Producer: parseltongue"]
+        PARSE[Parse & Expand Macros<br/>ra_ap_syntax + macro port]
+        RESOLVE[DuckDB Name Resolution<br/>& Graph Projection]
+        TURSO[(Turso Stage Store<br/>frozen snapshots)]
+        PARSE --> RESOLVE --> TURSO
+    end
+
+    subgraph Export["Loader: parseltongue-graph-dataset-loader"]
+        JSON[nodes.json + edges.json]
+        DUCK[(graph.duckdb<br/>single read-only file)]
+        JSON --> DUCK
+    end
+
+    subgraph Consumer["Query CLI: parseltongue-graph-query-commands"]
+        Q1[search]
+        Q2[callees]
+        Q3[callers --hops N]
+    end
+
+    AGENT[LLM Coding Agent<br/>JSON Schema v1 + typed gaps]
+
+    SRC --> PARSE
+    CORE --> RESOLVE
+    TURSO -->|export-published-stage-rows| JSON
+    DUCK --> Q1 & Q2 & Q3
+    Q1 & Q2 & Q3 --> AGENT
+```
+
 ---
 
 ## Impact Analysis
@@ -124,6 +165,24 @@ parseltongue-graph-query-commands callers --dataset-file-path graph.duckdb \
 
 The agent learns three things: 2 callers within 2 hops, 1 more caller beyond the limit, and
 that calls through the `Unsigned` trait are not linked to this impl member.
+
+```mermaid
+flowchart BT
+    M["itoa::src/u128_ext.rs::mulhi<br/>(target)"]
+    D["itoa::src/lib.rs::div_rem_1e16<br/>(hop 1 — 1 site)"]
+    F["itoa::src/lib.rs::&lt;u128 as Unsigned&gt;::fmt<br/>(hop 2 — 2 sites)"]
+    MORE["+1 caller beyond --hops 2<br/>(hop_limit frontier)"]
+    GAP["Boundary gap:<br/>trait_impl_member_dispatch_not_recorded"]
+
+    M -->|called by| D
+    D -->|called by| F
+    F -.-> MORE
+    F -.-> GAP
+
+    style M fill:#e8f4fd,stroke:#2b6cb0
+    style GAP fill:#fff5f5,stroke:#c53030,stroke-dasharray: 5 5
+    style MORE fill:#fefcbf,stroke:#b7791f,stroke-dasharray: 5 5
+```
 
 ---
 
@@ -320,6 +379,16 @@ in `not_reached_by_calls`.
 
 ## Best Practices: Ready-Made Workflows
 
+```mermaid
+flowchart LR
+    S["1. search --query TEXT"] -->|exact key| W["2. callees / callers --hops N"]
+    S -->|no match| EP["inspect entry_points"] --> W
+    W -->|exit 3 miss| CAND["pick from candidates"] --> W
+    W --> B{"3. boundaries empty?"}
+    B -->|yes| SRC["4. read cited file + byte_start..byte_end"]
+    B -->|no| GAP["account for stated gaps<br/>before trusting a zero"] --> SRC
+```
+
 ### New Codebase Orientation
 
 ```bash
@@ -364,6 +433,22 @@ $Q callers $DB --entity KEY | jq '.boundaries'
 
 ---
 
+## Tested on 5 External Rust Crates (< 5,000 LOC)
+
+In addition to the frozen-oracle acceptance on `itoa 1.0.18`, the full pipeline (`map-workspace-full-run` → `export` → `loader` → `search`/`callers`/`callees`) is verified end-to-end on 5 pinned external crates shallow-cloned into gitignored `test-fixtures/test-repos/` (see [test-fixtures/README.md](test-fixtures/README.md)):
+
+| Crate | Pin | Files / LOC | Map wall / RSS | Nodes | Edges | Calls (resolved / total) | Type uses | Reads | Implements | Imports |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cfg-if` | `14432a28` | 1 / 220 | 2.14 s / 218 MiB | 3 | 2 | 0 / 0 | 0 | 0 | 0 | 0 |
+| `fnv` | `4e55052a` | 1 / 540 | 2.32 s / 227 MiB | 25 | 51 | 4 / 7 | 17 | 4 | 2 | 5 |
+| `scopeguard` | `bb988222` | 1 / 595 | 2.92 s / 199 MiB | 44 | 81 | 9 / 17 | 23 | 1 | 3 | 6 |
+| `hex` | `e25a8701` | 3 / 766 | 3.57 s / 259 MiB | 71 | 480 | 30 / 65 | 107 | 249 | 2 | 6 |
+| `heck` | `252c1906` | 9 / 866 | 3.78 s / 259 MiB | 124 | 342 | 25 / 70 | 85 | 0 | 8 | 68 |
+
+Counts above are **stored rows** from the current mapper, not frozen expected-graph matches.
+
+---
+
 ## Repository Map
 
 ```text
@@ -371,9 +456,10 @@ crates/                  12 workspace crates, all named parseltongue-* (crates/R
   parseltongue-cli-dispatcher-binary   → `parseltongue` (mapper)
   parseltongue-graph-dataset-loader    → `parseltongue-graph-dataset-loader`
   parseltongue-graph-query-commands    → `parseltongue-graph-query-commands`
+test-fixtures/           5-repo (< 5,000 LOC) E2E fixture plan; test-repos/ is gitignored
 docs/                    docs/README.md is the reading order
   graph-producer/        current: PRD, ARCH, SOP, SPEC, LOG, BACKLOG, frozen expected itoa graph
-  query-cli/             current: PRD, ARCH, SPEC parts 1-4, reviews, draft backlog
+  query-cli/             current: PRD, ARCH, SOP, LOG, SPEC parts 1–5, frozen JSON Schema v1
   phase-20261111/        earlier HLD phase, plus two pin files the code still reads
   history/               research notes and one-time audits no code reads
 roadmap-2026/            proposals for the next phase (not decided)
@@ -385,20 +471,23 @@ AGENTS.md                rules for agents (CLAUDE.md is a link to it)
 ## Tests
 
 ```bash
-cargo test --release -p parseltongue-graph-query-commands --all-targets
+cargo test --release -p parseltongue-graph-query-commands --all-targets --all-features -- --test-threads=1
 cargo test --release -p parseltongue-cli-dispatcher-binary \
   --test itoa-source-acceptance-tests -- --test-threads=1
 ```
 
-The query crate has 40 tests. They cover all 173 itoa keys, a synthetic cycle /
-duplicate-key / dangling-edge dataset, a read-only `0444` file in a `0555` directory, a copy
-with its rows stored in reverse order, and a copy with the crate renamed. The full workspace
-gate is in [AGENTS.md](AGENTS.md).
+The query crate has **44 tests** covering all 29 PRD checks (V-01..V-29): all 173 itoa keys
+compared against frozen oracle 1 (V-19), frozen JSON Schema v1 validation (V-24), synthetic
+cycle / duplicate-key / dangling-edge datasets, read-only `0444`/`0555` files, reversed-row
+determinism, renamed-crate provenance, and end-to-end index+query across all 5 external
+crates in `test-fixtures/test-repos/`. The producer has **64 itoa acceptance tests**. The
+full workspace gate is in [AGENTS.md](AGENTS.md).
 
 ## Where to Read Next
 
-- Status: [LOG — Where we are](docs/graph-producer/LOG-itoa-full-item-graph-progress.md)
-- Query contract: [PRD](docs/query-cli/PRD-itoa-graph-query-commands.md) · [SPEC](docs/query-cli/SPEC-itoa-graph-query-commands/README.md)
+- Producer status: [LOG — Where we are](docs/graph-producer/LOG-itoa-full-item-graph-progress.md)
+- Query CLI: [PRD](docs/query-cli/PRD-itoa-graph-query-commands.md) · [SPEC](docs/query-cli/SPEC-itoa-graph-query-commands/README.md) · [SOP](docs/query-cli/SOP-itoa-graph-query-commands.md) · [LOG](docs/query-cli/LOG-itoa-graph-query-commands.md)
+- External 5-repo harness: [test-fixtures/README.md](test-fixtures/README.md)
 - How the graph is built: [ARCH](docs/graph-producer/ARCH-itoa-full-item-graph-pipeline.md)
 - Previous release (v1.7.2): [`legacy-main-before-promotion-20261203`](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/tree/legacy-main-before-promotion-20261203)
 

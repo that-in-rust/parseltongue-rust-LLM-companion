@@ -11,13 +11,25 @@ find relevant code, inspect evidence and follow relationships without loading th
 dataset into its context. Production never reads the frozen expected dataset as its input;
 that dataset is the acceptance oracle for the producer.
 
-**State (2026-12-04):** all three commands (`code-entities-search-fuzzy`, `forward-callees-query-graph`, `reverse-callers-query-graph`) and all 5 SPEC parts (V-01..V-29, including V-19 oracle 1 diff, V-24 frozen JSON Schema v1, CLI SOP, and an end-to-end index+query test on `test-fixtures/test-repos/heck`) are **built and passing** (43/43 `parseltongue-graph-query-commands` tests, 64/64 producer itoa acceptance tests). Workspace `cargo test` remains NOT PASS while `test_lang_items_in_sysroot` is skipped per `AGENTS.md`. See [LOG](LOG-itoa-graph-query-commands.md) and [SOP](SOP-itoa-graph-query-commands.md).
+**State (2026-12-04):** all three commands (`code-entities-search-fuzzy`, `forward-callees-query-graph`, `reverse-callers-query-graph`) and all 5 SPEC parts (V-01..V-29, including V-19 oracle 1 diff, V-24 frozen JSON Schema v1, CLI SOP, and end-to-end index+query across all 5 external Rust crates in `test-fixtures/test-repos/`) are **built and passing** (**44/44** `parseltongue-graph-query-commands` tests, **64/64** producer itoa acceptance tests). Workspace `cargo test` remains NOT PASS while `test_lang_items_in_sysroot` is skipped per `AGENTS.md`. See [LOG](LOG-itoa-graph-query-commands.md) and [SOP](SOP-itoa-graph-query-commands.md).
 
-## CLI research documents
+```mermaid
+flowchart LR
+    DB[(graph.duckdb<br/>read-only)] --> PORT[GraphQueryRowSourcePort<br/>DuckdbDatasetRowReader]
+    PORT --> EXEC[execute_query_request]
+    EXEC --> S[search]
+    EXEC --> C1[callees]
+    EXEC --> C2[callers --hops N]
+    S & C1 & C2 --> OUT[JSON Schema v1<br/>+ boundaries / gaps]
+```
+
+## CLI phase documents
 
 - [PRD: three graph query commands](PRD-itoa-graph-query-commands.md)
 - [ARCH: three graph query commands](ARCH-itoa-graph-query-commands.md)
-- [SPEC: three graph query commands](SPEC-itoa-graph-query-commands/README.md)
+- [SPEC: three graph query commands (parts 1–5 + schema v1)](SPEC-itoa-graph-query-commands/README.md)
+- [SOP: CLI acceptance procedure (V-01..V-29)](SOP-itoa-graph-query-commands.md)
+- [LOG: TDD progress checkpoints](LOG-itoa-graph-query-commands.md)
 - [Canonical Markdown review coverage/method summary](../history/2026-11-cli-ideation/markdown-review-coverage.md)
 - [Historical root README route map](../history/2026-11-cli-ideation/legacy-route-map.md)
 - [Draft CLI query backlog](CLI-query-backlog.md)

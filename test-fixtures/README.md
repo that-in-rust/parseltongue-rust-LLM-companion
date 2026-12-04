@@ -5,6 +5,15 @@ This folder holds the plan and local checkout location for external Rust reposit
 - `test-fixtures/test-repos/` is **gitignored** so cloned repositories never enter this repo's history.
 - Every repository below is under 5,000 LOC (`src/**/*.rs`), MIT/Apache-2.0 licensed, and pinned to a specific commit so results are reproducible.
 
+```mermaid
+flowchart LR
+    CLONE["1. Shallow clone<br/>git fetch --depth 1 &lt;sha&gt;"] --> LOCK["2. Lock & cache<br/>cargo generate-lockfile<br/>cargo fetch"]
+    LOCK --> MAP["3. Map crate<br/>parseltongue map-workspace-full-run"]
+    MAP --> EXP["4. Export JSON<br/>nodes + edges"]
+    EXP --> LOAD["5. Load DuckDB<br/>parseltongue-graph-dataset-loader"]
+    LOAD --> QRY["6. Query CLI<br/>search · callers · callees"]
+```
+
 ## Measured 5 small Rust repositories (< 5,000 LOC)
 
 All 5 repositories below were shallow-cloned into `test-fixtures/test-repos/`, mapped with `parseltongue map-workspace-full-run --sysroot-source-scope-kind declarations`, loaded into DuckDB, and queried (`search`, `callers`, `callees`) by `external-repo-pipeline-journey-checks.rs` (2026-12-04, **5/5 PASS** in 17.62 s combined, 252,840 KiB peak RSS).
