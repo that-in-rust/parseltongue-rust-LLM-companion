@@ -4,6 +4,8 @@ This folder holds the assessments, comparisons and proposals written on 2026-12-
 
 ## The findings in one page
 
+Start with [Parseltongue Versus Codebase Memory](parseltongue-versus-codebase-memory.md) for the illustrated thread synthesis: what tied on `itoa`, why each tool won a different `scopeguard` question, and the one edit that could distinguish them next.
+
 1. **Codebase Memory won the constructor lookup on `scopeguard` 1.2.0.** It linked `guard`, `guard_on_success` and `guard_on_unwind` to `ScopeGuard::with_strategy`. Parseltongue recorded the three call expressions and returned `MissingTarget`.
 2. **Parseltongue won the destructor audit on the same crate.** It returned four call sites under `ScopeGuard::drop` with exact byte ranges, two of them unresolved with a typed reason. Codebase Memory's method trace returned zero callees.
 3. **No overall Rust accuracy winner and no latency winner has been established.** Both results come from one crate, and no timing was measured.
@@ -16,9 +18,11 @@ This folder holds the assessments, comparisons and proposals written on 2026-12-
 
 | Read this | To learn |
 |---|---|
+| [Who Resolves Rust Calls?](who-resolves-rust-calls.md) | Which parser each product borrows, who links a call to its definition, and when Parseltongue actually invokes rustc. |
 | [truthful-codebase-navigation-assessment.md](truthful-codebase-navigation-assessment.md) | What is built, what the evidence supports, and what a 10–20M-line operating system demands. Includes milestones and experiments. |
 | [parseltongue-vs-codebase-memory-demo.md](parseltongue-vs-codebase-memory-demo.md) | The 30-second demo pitch on the `scopeguard` destructor, the terminal commands, and how to pick a smaller demo crate. |
 | [rust-graph-implementation-comparison.md](rust-graph-implementation-comparison.md) | How the two tools parse, resolve, persist and query Rust, with the stored edges behind each result. |
+| [codebase-memory-index-limits.md](codebase-memory-index-limits.md) | Why MCP's full self-index stopped, what its fast index can answer, and why memory use and Rust accuracy need separate tests. |
 | [why-the-generic-constructor-was-missed.md](why-the-generic-constructor-was-missed.md) | The exact resolver rule that produced `MissingTarget` and the design change that removes it. |
 | [evaluation-lessons-from-the-itoa-dataset.md](evaluation-lessons-from-the-itoa-dataset.md) | Whether the target dataset was wrong, a plain-English explanation, and how to design the next benchmark. |
 | [compiler-grounded-graph-direction.md](compiler-grounded-graph-direction.md) | What `rustc` reports for `itoa` and `scopeguard`, Fixture 1 and Fixture 2, and how to build the graph from compiler facts. |
