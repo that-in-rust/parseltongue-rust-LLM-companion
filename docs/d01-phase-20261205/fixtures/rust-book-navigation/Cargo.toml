@@ -1,0 +1,12 @@
+[package]
+name = "rust_book_navigation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+changed = []
+new_variant = []
+require_whole_send = []
+
+[workspace]
