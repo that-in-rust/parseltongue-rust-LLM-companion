@@ -176,4 +176,23 @@ flowchart TB
 2. **Slice 2 — Level 2 MIR invariants + `pr-diff` against Fixture 3:** Match `l2-drop-guards-vtables.jsonl` (344 rows: `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`, and all 4 `negative_guard_released_before_call` exclusions).
 3. **Slice 3 — External `rust-analyzer` broken-workspace overlay:** Match `broken-overlay-cases.json` (`B1` syntax, `B2` type `E0308`, `B3` borrowck `E0382`), verifying untouched crates retain `rustc` facts while broken bodies report `ra-hir` + `l2_status=unavailable`.
 4. **Retire `v1`:** Once Fixtures 1, 2, and 3 pass on `v2`, delete the 48.6K LOC v1 SQL/syntax crates in a single clean PR.
+---
+
+### 2.4 Coverage against `a02` & `A02A` (34 of 41 Candidates in Scope)
+
+Proposal 2 delivers **34 of the 41 differentiation candidates (~83%)** across [`a02-differentiation-points.md`](./a02-differentiation-points.md) (`01`–`21`) and [`A02A-Differentiation-possibilities.md`](./A02A-Differentiation-possibilities.md) (`22`–`41`), including **100% of the PR-review wedge (`36`–`41`)** and **100% of the structural & invisible-control-flow wins over Codebase Memory MCP**:
+
+| Backlog group | Covered by Proposal 2 (Level 1 + Level 2) | Deferred to Level 3 (dataflow) |
+|---|---|---|
+| **`a02` core (`01`–`12`)** | **`01`–`11`** — exact `rustc` calls, `Wrapper<u8>` vs. `Wrapper<u16>`, `#[cfg]`/feature loss, `?` → `From`, `Drop`/unwind, live guards, `dyn Trait` vtables, macro origins, `layout_of`, cross-crate re-exports, `OUT_DIR` | **`12`** (exact field-write vs. `&mut` read-only across helpers) |
+| **`a02` measured misses & Book/Ref (`13`–`21`)** | **`13`–`21`** — implicit `Deref`, `Index` vs. `IndexMut`, `IntoIterator`/`for`, match fallback arms, closure captures, unwind/layout/lowering | *None* |
+| **`A02A` Flowistry (`22`–`27`)** | *None* (plugs into the same `parseltongue-rustc-driver` MIR pass later) | **`22`–`27`** — context-pruning slices, `Definitely`/`Possibly` mutation graph, interior-mutability escape, taint/IFC, function decomposition, cross-crate I/O summaries |
+| **`A02A` syntax × lowering (`28`–`35`)** | **All 8 (`28`–`35`)** — turbofish, `build.rs`/`OUT_DIR`, `IntoIterator`/`IntoFuture`, `Index`/`IndexMut`, fn-ptr coercions, `CoerceUnsized`/`Pin`, cross-crate `#[macro_export]`, GATs / `-> impl Trait` | *None* |
+| **`A02A` PR-review wedge (`36`–`41`)** | **All 6 (`36`–`41`)** — live guards at *any* call or `.await`, PR sibling/bypass branches, static test obligations, unwind audit, base-vs-head invisible-edge diff, lock-order graph | *None* |
+
+**Three explicit boundaries to keep honest:**
+1. **Deferred Level 3 (7 of 41):** `12` and `22`–`27` require MIR dataflow / Flowistry-style slicing and are out of scope for `v2.0`, though Proposal 2’s out-of-tree `parseltongue-rustc-driver` preserves a direct upgrade path without rework.
+2. **Extra compiler hooks beyond basic `cargo check` THIR/MIR:** `09` (layout/ABI) queries `tcx.layout_of(...)` inside the same driver pass; full closed-world cross-crate monomorphized vtables (`07`) require a codegen-stage build (while `cargo check` already provides every `Unsize` coercion site and call-site `GenericArgs`).
+3. **Hard physical limits:** `11` (`OUT_DIR` generated code) maps back to an editable input spec line *only* when the generator emits a source map (otherwise returns generator + `include!` site); broken bodies that fail to typecheck/borrowck serve `ra-hir` Level 1 and honestly mark Level 2 `unavailable` until they compile.
+
 
