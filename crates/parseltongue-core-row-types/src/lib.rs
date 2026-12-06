@@ -12,6 +12,10 @@ pub const MAPPED_TARGET_FLAG_FIELD: &str = "unit_mapped_target_flag";
 mod graph_query_row_records;
 pub use graph_query_row_records::*;
 
+#[path = "v2-graph-row-records.rs"]
+mod v2_graph_row_records;
+pub use v2_graph_row_records::*;
+
 #[path = "stage-pipeline-row-types.rs"]
 mod stage_pipeline_row_types;
 pub use stage_pipeline_row_types::*;

@@ -27,3 +27,25 @@ Tracks STUB → RED → GREEN → REFACTOR per `tdd-workflow-for-rust-stub-red-g
   8. `test_execute_end_to_end_cli_apis` — FAILING (expected)
 - **Observed RED result:** `test result: FAILED. 0 passed; 8 failed; 0 ignored`.
 - **Next steps:** Implement Phase 3 (GREEN) with DuckDB indexed store, external `rustc` THIR/MIR collector + `RUSTC_WRAPPER` passthrough support, external `rust-analyzer` overlay, and offline CLI (`search`, `callees`, `callers`, `impact`, Level 2 queries).
+
+---
+
+## Checkpoint 3 · Phase 3: GREEN (Completed)
+- **Current TDD phase:** GREEN
+- **Implementation highlights:**
+  - `indexed_adjacency_store.rs`: Typed DuckDB `v2_edges` + `v2_build_coverage` tables with indexes on `(owner, relation)` and `(target, relation)`, atomic per-crate shard replacement, and `< 1 ms` in-memory + reloaded DuckDB adjacency lookups.
+  - `rustc_thir_mir_collector.rs`: External `rustc` THIR/MIR parser (zero regex, fail-closed call-count check, `RUSTC_BOOTSTRAP=1`, `build_rustc_wrapper_passthrough_command` for workspace-wide `RUSTC_WRAPPER`).
+  - `rust_analyzer_overlay.rs`: External `rust-analyzer lsif` + `diagnostics` cross-check and live `B1`/`B2`/`B3` fault-injection verification.
+  - `e2e_query_cli_runner.rs`: Offline CLI runner preserving `search`, `callees`, `callers` + adding `impact` (Function Impact Card), `implicit-try`, `live-guards`, `unwind-cleanup`, `vtable-unsize` with exit codes 0–4.
+- **Observed GREEN result:** `8 passed; 0 failed; 0 ignored` (exact site-for-site parity across all 3,384 Fixture 3 edges + 3 broken-overlay cases).
+
+---
+
+## Checkpoint 4 · Phase 4: REFACTOR & `v1.9.0` Release Prep (Completed)
+- **Current TDD phase:** REFACTOR (Complete)
+- **Refactors applied:** Extracted `DumpCacheKey` / `DumpCacheMap` type aliases to satisfy `clippy::type_complexity`, added `impact` coverage to `test_execute_end_to_end_cli_apis`, bumped workspace version to `1.9.0`, updated `README.md` for Proposal 3.
+- **Quality Gates:**
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy -p parseltongue-core-row-types -p parseltongue-table-store-traits -p parseltongue-v2-rustc-adapter --all-targets -- -D warnings`: PASS (0 warnings)
+  - `cargo test -p parseltongue-v2-rustc-adapter --test fixture3_parity_checks`: **8 / 8 PASS** (DuckDB reloaded indexed adjacency latency: **0.1220 ms**)
+- **Blockers:** None.

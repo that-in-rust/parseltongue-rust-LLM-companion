@@ -10,6 +10,10 @@
 mod graph_query_row_source_port;
 pub use graph_query_row_source_port::*;
 
+#[path = "v2-adjacency-query-port.rs"]
+mod v2_adjacency_query_port;
+pub use v2_adjacency_query_port::*;
+
 #[path = "hld-materialization-analysis-port.rs"]
 mod hld_materialization_analysis_port;
 pub use hld_materialization_analysis_port::*;

@@ -1,0 +1,710 @@
+use parseltongue_core_row_types::{
+    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, V2SemanticEdgeRecord,
+    V2SourceSpanRange,
+};
+use parseltongue_table_store_traits::V2StoreQueryError;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct RustcBuildTargetSpec {
+    pub features: Vec<String>,
+    pub target_kind: String,
+    pub target_name: Option<String>,
+    pub build_config_label: String,
+}
+
+type DumpCacheKey = (Vec<String>, String, Option<String>);
+type DumpCacheMap = HashMap<DumpCacheKey, (String, String)>;
+
+#[derive(Clone, Debug)]
+pub struct RustcThirMirCollector {
+    pub workspace_root: PathBuf,
+    pub cargo_target_dir: PathBuf,
+    dump_cache: Arc<Mutex<DumpCacheMap>>,
+}
+
+impl RustcThirMirCollector {
+    pub fn new(workspace_root: impl AsRef<Path>, cargo_target_dir: impl AsRef<Path>) -> Self {
+        Self {
+            workspace_root: workspace_root.as_ref().to_path_buf(),
+            cargo_target_dir: cargo_target_dir.as_ref().to_path_buf(),
+            dump_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn build_rustc_wrapper_passthrough_command(
+        &self,
+        wrapper_binary: &Path,
+        features: &[String],
+    ) -> Command {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("check")
+            .arg("--manifest-path")
+            .arg(self.workspace_root.join("Cargo.toml"))
+            .arg("--workspace")
+            .arg("--all-targets");
+        if !features.is_empty() {
+            cmd.arg("--features").arg(features.join(","));
+        }
+        cmd.env("RUSTC_WRAPPER", wrapper_binary)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("CARGO_TARGET_DIR", &self.cargo_target_dir);
+        cmd
+    }
+
+    fn collect_thir_and_mir(
+        &self,
+        spec: &RustcBuildTargetSpec,
+    ) -> Result<(String, String), V2StoreQueryError> {
+        let key = (
+            spec.features.clone(),
+            spec.target_kind.clone(),
+            spec.target_name.clone(),
+        );
+        if let Ok(guard) = self.dump_cache.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+
+        let thir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=thir-flat"])?;
+        let mir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=mir", "-Zmir-include-spans"])?;
+        if let Ok(mut guard) = self.dump_cache.lock() {
+            guard.insert(key, (thir.clone(), mir.clone()));
+        }
+        Ok((thir, mir))
+    }
+
+    fn run_cargo_rustc_dump(
+        &self,
+        spec: &RustcBuildTargetSpec,
+        rustc_flags: &[&str],
+    ) -> Result<String, V2StoreQueryError> {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("rustc")
+            .arg("--manifest-path")
+            .arg(self.workspace_root.join("Cargo.toml"));
+        if !spec.features.is_empty() {
+            cmd.arg("--features").arg(spec.features.join(","));
+        }
+        match spec.target_kind.as_str() {
+            "lib" => {
+                cmd.arg("--lib");
+            }
+            "bin" => {
+                let name = spec.target_name.as_deref().ok_or_else(|| {
+                    V2StoreQueryError::InvalidRequest {
+                        detail: "target_name required for bin target".to_string(),
+                    }
+                })?;
+                cmd.arg("--bin").arg(name);
+            }
+            other => {
+                return Err(V2StoreQueryError::InvalidRequest {
+                    detail: format!("unsupported target_kind: {other}"),
+                });
+            }
+        }
+        cmd.arg("--");
+        for flag in rustc_flags {
+            cmd.arg(flag);
+        }
+        cmd.env("RUSTC_BOOTSTRAP", "1")
+            .env("CARGO_TARGET_DIR", &self.cargo_target_dir);
+
+        let output = cmd
+            .output()
+            .map_err(|e| V2StoreQueryError::ProducerCommandFailure {
+                detail: format!("failed spawning cargo rustc: {e}"),
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(V2StoreQueryError::ProducerCommandFailure {
+                detail: format!(
+                    "cargo rustc failed for {} (status {}): {}",
+                    spec.build_config_label, output.status, stderr
+                ),
+            });
+        }
+        String::from_utf8(output.stdout).map_err(|e| V2StoreQueryError::ParseFailure {
+            detail: format!("non-UTF-8 rustc dump output: {e}"),
+        })
+    }
+
+    fn load_source_lines(&self) -> Result<HashMap<String, Vec<String>>, V2StoreQueryError> {
+        let mut out = HashMap::new();
+        let src_dir = self.workspace_root.join("src");
+        collect_rs_files(&self.workspace_root, &src_dir, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn collect_level1_thir_calls(
+        &self,
+        targets: &[RustcBuildTargetSpec],
+    ) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+        let src_lines = self.load_source_lines()?;
+        let mut rows = Vec::new();
+        for spec in targets {
+            let (thir, _) = self.collect_thir_and_mir(spec)?;
+            let parsed = parse_thir_calls(&thir, &spec.build_config_label, &src_lines)?;
+            rows.extend(parsed);
+        }
+        Ok(rows)
+    }
+
+    pub fn collect_level2_implicit_try(
+        &self,
+        targets: &[RustcBuildTargetSpec],
+    ) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+        let src_lines = self.load_source_lines()?;
+        let mut rows = Vec::new();
+        for spec in targets {
+            let (_, mir) = self.collect_thir_and_mir(spec)?;
+            rows.extend(parse_mir_implicit_try(
+                &mir,
+                &spec.build_config_label,
+                &src_lines,
+            ));
+        }
+        Ok(rows)
+    }
+
+    pub fn collect_level2_mir_lifecycle(
+        &self,
+        targets: &[RustcBuildTargetSpec],
+    ) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+        let src_lines = self.load_source_lines()?;
+        let mut rows = Vec::new();
+        for spec in targets {
+            let (_, mir) = self.collect_thir_and_mir(spec)?;
+            rows.extend(parse_mir_lifecycle_facts(
+                &mir,
+                &spec.build_config_label,
+                &src_lines,
+            ));
+        }
+        Ok(rows)
+    }
+}
+
+fn collect_rs_files(
+    workspace_root: &Path,
+    dir: &Path,
+    out: &mut HashMap<String, Vec<String>>,
+) -> Result<(), V2StoreQueryError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| V2StoreQueryError::IoFailure {
+        detail: format!("failed reading {}: {e}", dir.display()),
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed reading dir entry: {e}"),
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(workspace_root, &path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let rel = path
+                .strip_prefix(workspace_root)
+                .map_err(|e| V2StoreQueryError::IoFailure {
+                    detail: format!("strip_prefix failed: {e}"),
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content =
+                std::fs::read_to_string(&path).map_err(|e| V2StoreQueryError::IoFailure {
+                    detail: format!("failed reading {}: {e}", path.display()),
+                })?;
+            let lines: Vec<String> = content.split_inclusive('\n').map(String::from).collect();
+            out.insert(rel, lines);
+        }
+    }
+    Ok(())
+}
+
+fn byte_offset(lines: &[String], line: u32, col: u32) -> Option<u64> {
+    let line_idx = line.checked_sub(1)? as usize;
+    let target_line = lines.get(line_idx)?;
+    let prefix_bytes: usize = lines.get(..line_idx)?.iter().map(String::len).sum();
+    let col_idx = col.checked_sub(1)? as usize;
+    let col_bytes: usize = target_line.chars().take(col_idx).map(char::len_utf8).sum();
+    Some((prefix_bytes + col_bytes) as u64)
+}
+
+fn normalize_span(
+    file_raw: &str,
+    line_columns: [u32; 4],
+    src_lines: &HashMap<String, Vec<String>>,
+) -> V2SourceSpanRange {
+    if let Some(lines) = src_lines.get(file_raw) {
+        let start = byte_offset(lines, line_columns[0], line_columns[1]);
+        let end = byte_offset(lines, line_columns[2], line_columns[3]);
+        return V2SourceSpanRange {
+            relative_file_path: file_raw.to_string(),
+            line_columns,
+            byte_range: start.zip(end).map(|(s, e)| [s, e]),
+        };
+    }
+    for marker in [
+        "/library/core/src/",
+        "/library/alloc/src/",
+        "/library/std/src/",
+    ] {
+        if let Some((_, rest)) = file_raw.split_once(marker) {
+            return V2SourceSpanRange {
+                relative_file_path: format!("{}{}", marker.trim_start_matches('/'), rest),
+                line_columns,
+                byte_range: None,
+            };
+        }
+    }
+    if let Some((_, after_reg)) = file_raw.split_once("/registry/src/") {
+        let tail = after_reg
+            .split_once('/')
+            .map_or(after_reg, |(_, rest)| rest);
+        return V2SourceSpanRange {
+            relative_file_path: format!("registry/{tail}"),
+            line_columns,
+            byte_range: None,
+        };
+    }
+    V2SourceSpanRange {
+        relative_file_path: file_raw.to_string(),
+        line_columns,
+        byte_range: None,
+    }
+}
+
+fn parse_span_coords(raw: &str) -> Option<(String, [u32; 4], Option<u32>)> {
+    let (coords_part, ctx) = match raw.rfind(" (#") {
+        Some(pos) => {
+            let after = raw.get(pos + 3..)?;
+            let ctx_num = after.strip_suffix(')')?.parse::<u32>().ok()?;
+            (raw.get(..pos)?, Some(ctx_num))
+        }
+        None => (raw, None),
+    };
+    let (start_part, end_part) = coords_part.rsplit_once(": ")?;
+    let (end_line_s, end_col_s) = end_part.split_once(':')?;
+    let end_line = end_line_s.parse::<u32>().ok()?;
+    let end_col = end_col_s.parse::<u32>().ok()?;
+
+    let (file_and_line, start_col_s) = start_part.rsplit_once(':')?;
+    let start_col = start_col_s.parse::<u32>().ok()?;
+    let (file_part, start_line_s) = file_and_line.rsplit_once(':')?;
+    let start_line = start_line_s.parse::<u32>().ok()?;
+    Some((
+        file_part.to_string(),
+        [start_line, start_col, end_line, end_col],
+        ctx,
+    ))
+}
+
+fn parse_thir_calls(
+    raw_thir: &str,
+    build_config: &str,
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+    let expected_calls = raw_thir.matches("kind: Call {").count();
+    let lines: Vec<&str> = raw_thir.lines().collect();
+    let mut rows = Vec::with_capacity(expected_calls);
+    let mut current_owner: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("DefId(")
+            && line.ends_with("):")
+            && let Some((_, rest)) = line.split_once(" ~ ")
+            && let Some(owner) = rest.strip_suffix("):")
+        {
+            current_owner = Some(owner.to_string());
+            i += 1;
+            continue;
+        }
+        if line == "        Expr {" && lines.get(i + 1).copied() == Some("            kind: Call {")
+        {
+            let owner = current_owner
+                .clone()
+                .ok_or_else(|| V2StoreQueryError::ParseFailure {
+                    detail: "encountered THIR Call without enclosing DefId".to_string(),
+                })?;
+            let start = i + 2;
+            let mut end = start;
+            while end < lines.len() && lines[end] != "        }," {
+                end += 1;
+            }
+            let block = &lines[start..end];
+            let (target, relation) = match block.first().copied() {
+                Some("                ty: FnDef(") => {
+                    let def_line = block.get(1).copied().unwrap_or_default().trim();
+                    let callee = def_line
+                        .split_once(" ~ ")
+                        .and_then(|(_, rest)| rest.strip_suffix("),"))
+                        .ok_or_else(|| V2StoreQueryError::ParseFailure {
+                            detail: format!("malformed FnDef line: {def_line}"),
+                        })?;
+                    (callee.to_string(), SemanticRelationKind::DirectFnDefCall)
+                }
+                Some(s) if s.starts_with("                ty: FnPtr(") => (
+                    "<fn_ptr>".to_string(),
+                    SemanticRelationKind::IndirectFnPtrCall,
+                ),
+                _ => (
+                    "<closure_or_other>".to_string(),
+                    SemanticRelationKind::OtherCallableCall,
+                ),
+            };
+
+            let mut span_opt = None;
+            let mut syntax_ctx = None;
+            let mut from_hir_call = None;
+            for &bl in block {
+                if let Some(rest) = bl.strip_prefix("            span: ")
+                    && let Some(trimmed) = rest.strip_suffix(',')
+                    && let Some((file_raw, lc, ctx)) = parse_span_coords(trimmed)
+                {
+                    span_opt = Some(normalize_span(&file_raw, lc, src_lines));
+                    syntax_ctx = ctx;
+                } else if let Some(val) = bl.strip_prefix("                from_hir_call: ") {
+                    from_hir_call = Some(val.trim_end_matches(',') == "true");
+                }
+            }
+
+            let span = span_opt.ok_or_else(|| V2StoreQueryError::ParseFailure {
+                detail: format!("missing span in THIR Call under {owner}"),
+            })?;
+            let hir = from_hir_call.ok_or_else(|| V2StoreQueryError::ParseFailure {
+                detail: format!("missing from_hir_call in THIR Call under {owner}"),
+            })?;
+
+            rows.push(V2SemanticEdgeRecord {
+                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                relation,
+                owner,
+                target,
+                span,
+                evidence_source: EvidenceProvenanceKind::RustcThir,
+                from_hir_call: Some(hir),
+                syntax_context: syntax_ctx,
+                detail_label: None,
+                secondary_type: None,
+                basic_block: None,
+                local_slot: None,
+                guard_types: Vec::new(),
+            });
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    if rows.len() != expected_calls {
+        return Err(V2StoreQueryError::ParseFailure {
+            detail: format!(
+                "THIR call count mismatch in {build_config}: parsed {} vs expected {expected_calls}",
+                rows.len()
+            ),
+        });
+    }
+    Ok(rows)
+}
+
+fn extract_mir_span_comment(line: &str) -> Option<(String, [u32; 4])> {
+    let (_, after_scope) = line.split_once("// scope ")?;
+    let (_, after_at) = after_scope.split_once(" at ")?;
+    let mut parts = after_at.splitn(3, ' ');
+    let start_tok = parts.next()?;
+    let end_tok = parts.next()?;
+    let combined = format!("{start_tok} {end_tok}");
+    let (file_raw, lc, _) = parse_span_coords(&combined)?;
+    Some((file_raw, lc))
+}
+
+fn split_mir_bodies(mir: &str) -> Vec<(String, Vec<&str>)> {
+    let lines: Vec<&str> = mir.lines().collect();
+    let mut bodies = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = line.strip_prefix("fn ")
+            && line.ends_with('{')
+        {
+            let owner = rest
+                .split('{')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let start = i + 1;
+            let mut end = start;
+            while end < lines.len() && lines[end] != "}" {
+                end += 1;
+            }
+            bodies.push((owner, lines[start..end].to_vec()));
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    bodies
+}
+
+fn parse_from_residual_types(call_expr: &str) -> (String, String) {
+    let Some(lt) = call_expr.find('<') else {
+        return ("unknown".to_string(), "unknown".to_string());
+    };
+    let rest = &call_expr[lt + 1..];
+    for marker in [
+        " as std::ops::FromResidual<",
+        " as core::ops::FromResidual<",
+        " as FromResidual<",
+    ] {
+        if let Some((target_ty, after_marker)) = rest.split_once(marker)
+            && let Some((residual_ty, _)) = after_marker.split_once(">>::from_residual")
+        {
+            return (target_ty.to_string(), residual_ty.to_string());
+        }
+    }
+    ("unknown".to_string(), "unknown".to_string())
+}
+
+fn parse_mir_implicit_try(
+    mir: &str,
+    build_config: &str,
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Vec<V2SemanticEdgeRecord> {
+    let mut rows = Vec::new();
+    for (owner, body_lines) in split_mir_bodies(mir) {
+        for line in body_lines {
+            if !line.contains("from_residual(") {
+                continue;
+            }
+            let Some((file_raw, lc)) = extract_mir_span_comment(line) else {
+                continue;
+            };
+            let span = normalize_span(&file_raw, lc, src_lines);
+            if !span.relative_file_path.starts_with("src/") {
+                continue;
+            }
+            let after_eq = line.split_once('=').map_or(line, |(_, r)| r);
+            let call_expr = after_eq
+                .split_once("->")
+                .map_or(after_eq, |(l, _)| l)
+                .trim();
+            let (target_ty, residual_ty) = parse_from_residual_types(call_expr);
+            rows.push(V2SemanticEdgeRecord {
+                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                relation: SemanticRelationKind::ImplicitTry,
+                owner: owner.clone(),
+                target: call_expr.to_string(),
+                span,
+                evidence_source: EvidenceProvenanceKind::RustcMir,
+                from_hir_call: None,
+                syntax_context: None,
+                detail_label: Some(target_ty),
+                secondary_type: Some(residual_ty),
+                basic_block: None,
+                local_slot: None,
+                guard_types: Vec::new(),
+            });
+        }
+    }
+    rows
+}
+
+fn parse_mir_lifecycle_facts(
+    mir: &str,
+    build_config: &str,
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Vec<V2SemanticEdgeRecord> {
+    let mut rows = Vec::new();
+    for (owner, body_lines) in split_mir_bodies(mir) {
+        let mut locals_map: HashMap<String, String> = HashMap::new();
+        for &line in &body_lines {
+            let trimmed = line
+                .strip_prefix("    let mut ")
+                .or_else(|| line.strip_prefix("    let "));
+            if let Some(rest) = trimmed
+                && rest.starts_with('_')
+                && let Some((loc, after_colon)) = rest.split_once(": ")
+                && let Some((ty, _)) = after_colon.split_once(';')
+            {
+                locals_map.insert(loc.to_string(), ty.trim().to_string());
+            }
+        }
+
+        let guard_locals: BTreeSet<String> = locals_map
+            .iter()
+            .filter(|(_, ty)| ty.contains("MutexGuard"))
+            .map(|(loc, _)| loc.clone())
+            .collect();
+        let sorted_guard_types: Vec<String> = guard_locals
+            .iter()
+            .filter_map(|g| locals_map.get(g).cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut guard_live = false;
+        let mut guard_released = false;
+        let mut i = 0usize;
+
+        while i < body_lines.len() {
+            let line = body_lines[i];
+            if let Some(after_indent) = line.strip_prefix("    bb")
+                && line.ends_with(": {")
+            {
+                let header = after_indent.trim_end_matches(": {");
+                let (bb_num, is_cleanup) = match header.strip_suffix(" (cleanup)") {
+                    Some(num) => (num, true),
+                    None => (header, false),
+                };
+                let bb_name = format!("bb{bb_num}");
+                let start = i + 1;
+                let mut end = start;
+                while end < body_lines.len() && body_lines[end] != "    }" {
+                    end += 1;
+                }
+
+                for &raw_line in &body_lines[start..end] {
+                    let trimmed = raw_line.trim();
+                    let span_pair = extract_mir_span_comment(trimmed);
+
+                    if let Some(after_drop) = trimmed.strip_prefix("drop(_")
+                        && let Some((digits, _)) = after_drop.split_once(')')
+                        && digits.chars().all(|c| c.is_ascii_digit())
+                        && let Some((ref file_raw, lc)) = span_pair
+                    {
+                        let span = normalize_span(file_raw, lc, src_lines);
+                        if span.relative_file_path.starts_with("src/") {
+                            let loc = format!("_{digits}");
+                            let target_type = locals_map
+                                .get(&loc)
+                                .cloned()
+                                .unwrap_or_else(|| "unknown".to_string());
+                            rows.push(V2SemanticEdgeRecord {
+                                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                                relation: if is_cleanup {
+                                    SemanticRelationKind::UnwindCleanup
+                                } else {
+                                    SemanticRelationKind::ImplicitDrop
+                                },
+                                owner: owner.clone(),
+                                target: target_type,
+                                span,
+                                evidence_source: EvidenceProvenanceKind::RustcMir,
+                                from_hir_call: None,
+                                syntax_context: None,
+                                detail_label: None,
+                                secondary_type: None,
+                                basic_block: Some(bb_name.clone()),
+                                local_slot: Some(loc),
+                                guard_types: Vec::new(),
+                            });
+                        }
+                    }
+
+                    if trimmed.contains("PointerCoercion(Unsize")
+                        && let Some((ref file_raw, lc)) = span_pair
+                    {
+                        let span = normalize_span(file_raw, lc, src_lines);
+                        if span.relative_file_path.starts_with("src/") {
+                            let target_type = trimmed
+                                .split_once(" as ")
+                                .and_then(|(_, r)| r.split_once(" (PointerCoercion(Unsize"))
+                                .map_or("unknown", |(ty, _)| ty.trim())
+                                .to_string();
+                            rows.push(V2SemanticEdgeRecord {
+                                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                                relation: SemanticRelationKind::VtableUnsize,
+                                owner: owner.clone(),
+                                target: target_type,
+                                span,
+                                evidence_source: EvidenceProvenanceKind::RustcMir,
+                                from_hir_call: None,
+                                syntax_context: None,
+                                detail_label: None,
+                                secondary_type: None,
+                                basic_block: Some(bb_name.clone()),
+                                local_slot: None,
+                                guard_types: Vec::new(),
+                            });
+                        }
+                    }
+
+                    if !guard_locals.is_empty()
+                        && !is_cleanup
+                        && trimmed.starts_with('_')
+                        && let Some((lhs, rest)) = trimmed.split_once(" = ")
+                        && let Some((rhs, _)) = rest.split_once(" -> [return:")
+                    {
+                        let callee = rhs.split('(').next().unwrap_or_default().trim();
+                        if guard_locals.contains(lhs) {
+                            guard_live = true;
+                            continue;
+                        }
+                        if callee.contains("std::mem::drop") && callee.contains("MutexGuard") {
+                            guard_live = false;
+                            guard_released = true;
+                            continue;
+                        }
+                        if let Some((ref file_raw, lc)) = span_pair {
+                            let span = normalize_span(file_raw, lc, src_lines);
+                            if span.relative_file_path.starts_with("src/") {
+                                if guard_live {
+                                    rows.push(V2SemanticEdgeRecord {
+                                        build_config: BuildConfigIdentityKey(
+                                            build_config.to_string(),
+                                        ),
+                                        relation: SemanticRelationKind::LiveGuardAtCall,
+                                        owner: owner.clone(),
+                                        target: callee.to_string(),
+                                        span,
+                                        evidence_source: EvidenceProvenanceKind::RustcMir,
+                                        from_hir_call: None,
+                                        syntax_context: None,
+                                        detail_label: None,
+                                        secondary_type: None,
+                                        basic_block: Some(bb_name.clone()),
+                                        local_slot: None,
+                                        guard_types: sorted_guard_types.clone(),
+                                    });
+                                } else if guard_released {
+                                    rows.push(V2SemanticEdgeRecord {
+                                        build_config: BuildConfigIdentityKey(
+                                            build_config.to_string(),
+                                        ),
+                                        relation:
+                                            SemanticRelationKind::NegativeGuardReleasedBeforeCall,
+                                        owner: owner.clone(),
+                                        target: callee.to_string(),
+                                        span,
+                                        evidence_source: EvidenceProvenanceKind::RustcMir,
+                                        from_hir_call: None,
+                                        syntax_context: None,
+                                        detail_label: None,
+                                        secondary_type: None,
+                                        basic_block: Some(bb_name.clone()),
+                                        local_slot: None,
+                                        guard_types: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    rows
+}

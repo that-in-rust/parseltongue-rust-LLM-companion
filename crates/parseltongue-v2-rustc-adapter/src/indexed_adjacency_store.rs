@@ -1,0 +1,463 @@
+use duckdb::{Connection, params};
+use parseltongue_core_row_types::{
+    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, V2BuildCoverageRecord,
+    V2SemanticEdgeRecord, V2SourceSpanRange,
+};
+use parseltongue_table_store_traits::{
+    V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+
+#[derive(Clone, Debug, Default)]
+pub struct V2IndexedAdjacencyStore {
+    shards: BTreeMap<(String, String), Vec<V2SemanticEdgeRecord>>,
+    edges: Vec<V2SemanticEdgeRecord>,
+    outgoing_by_owner: HashMap<String, Vec<usize>>,
+    incoming_by_target: HashMap<String, Vec<usize>>,
+    by_relation: HashMap<SemanticRelationKind, Vec<usize>>,
+    entities: BTreeSet<String>,
+}
+
+impl V2IndexedAdjacencyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.edges.clear();
+        self.outgoing_by_owner.clear();
+        self.incoming_by_target.clear();
+        self.by_relation.clear();
+        self.entities.clear();
+
+        for shard_edges in self.shards.values() {
+            for edge in shard_edges {
+                let idx = self.edges.len();
+                self.outgoing_by_owner
+                    .entry(edge.owner.clone())
+                    .or_default()
+                    .push(idx);
+                self.incoming_by_target
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .push(idx);
+                self.by_relation.entry(edge.relation).or_default().push(idx);
+                self.entities.insert(edge.owner.clone());
+                self.entities.insert(edge.target.clone());
+                self.edges.push(edge.clone());
+            }
+        }
+    }
+
+    pub fn load_indexed_dataset_snapshot(path: &Path) -> Result<Self, V2StoreQueryError> {
+        let conn = Connection::open(path).map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed opening DuckDB v2 snapshot {}: {e}", path.display()),
+        })?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT crate_name, build_config, relation, owner, target, file_path,
+                        line_start, col_start, line_end, col_end,
+                        byte_start, byte_end, evidence_source,
+                        from_hir_call, syntax_context, detail_label,
+                        secondary_type, basic_block, local_slot, guard_types_json
+                 FROM v2_edges",
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed preparing v2_edges read: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let crate_name: String = row.get(0)?;
+                let build_config: String = row.get(1)?;
+                let relation_str: String = row.get(2)?;
+                let owner: String = row.get(3)?;
+                let target: String = row.get(4)?;
+                let file_path: String = row.get(5)?;
+                let l0: i64 = row.get(6)?;
+                let l1: i64 = row.get(7)?;
+                let l2: i64 = row.get(8)?;
+                let l3: i64 = row.get(9)?;
+                let b0: Option<i64> = row.get(10)?;
+                let b1: Option<i64> = row.get(11)?;
+                let evidence_str: String = row.get(12)?;
+                let from_hir_call: Option<bool> = row.get(13)?;
+                let syntax_context: Option<i64> = row.get(14)?;
+                let detail_label: Option<String> = row.get(15)?;
+                let secondary_type: Option<String> = row.get(16)?;
+                let basic_block: Option<String> = row.get(17)?;
+                let local_slot: Option<String> = row.get(18)?;
+                let guard_types_json: String = row.get(19)?;
+                Ok((
+                    crate_name,
+                    build_config,
+                    relation_str,
+                    owner,
+                    target,
+                    file_path,
+                    [l0 as u32, l1 as u32, l2 as u32, l3 as u32],
+                    b0.zip(b1).map(|(s, e)| [s as u64, e as u64]),
+                    evidence_str,
+                    from_hir_call,
+                    syntax_context.map(|v| v as u32),
+                    detail_label,
+                    secondary_type,
+                    basic_block,
+                    local_slot,
+                    guard_types_json,
+                ))
+            })
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed querying v2_edges: {e}"),
+            })?;
+
+        let mut store = Self::new();
+        for row_res in rows {
+            let (
+                crate_name,
+                build_config,
+                relation_str,
+                owner,
+                target,
+                file_path,
+                line_columns,
+                byte_range,
+                evidence_str,
+                from_hir_call,
+                syntax_context,
+                detail_label,
+                secondary_type,
+                basic_block,
+                local_slot,
+                guard_types_json,
+            ) = row_res.map_err(|e| V2StoreQueryError::ParseFailure {
+                detail: format!("failed decoding v2_edges row: {e}"),
+            })?;
+
+            let relation = parse_relation_kind(&relation_str)?;
+            let evidence_source = parse_evidence_kind(&evidence_str)?;
+            let guard_types: Vec<String> =
+                serde_json::from_str(&guard_types_json).map_err(|e| {
+                    V2StoreQueryError::ParseFailure {
+                        detail: format!("invalid guard_types_json: {e}"),
+                    }
+                })?;
+
+            store
+                .shards
+                .entry((build_config.clone(), crate_name))
+                .or_default()
+                .push(V2SemanticEdgeRecord {
+                    build_config: BuildConfigIdentityKey(build_config),
+                    relation,
+                    owner,
+                    target,
+                    span: V2SourceSpanRange {
+                        relative_file_path: file_path,
+                        line_columns,
+                        byte_range,
+                    },
+                    evidence_source,
+                    from_hir_call,
+                    syntax_context,
+                    detail_label,
+                    secondary_type,
+                    basic_block,
+                    local_slot,
+                    guard_types,
+                });
+        }
+        store.rebuild_indexes();
+        Ok(store)
+    }
+}
+
+fn parse_relation_kind(raw: &str) -> Result<SemanticRelationKind, V2StoreQueryError> {
+    match raw {
+        "direct_fn_def" => Ok(SemanticRelationKind::DirectFnDefCall),
+        "indirect_fn_ptr" => Ok(SemanticRelationKind::IndirectFnPtrCall),
+        "other_callable" => Ok(SemanticRelationKind::OtherCallableCall),
+        "implicit_try" => Ok(SemanticRelationKind::ImplicitTry),
+        "implicit_drop" => Ok(SemanticRelationKind::ImplicitDrop),
+        "unwind_cleanup" => Ok(SemanticRelationKind::UnwindCleanup),
+        "live_guard_at_call" => Ok(SemanticRelationKind::LiveGuardAtCall),
+        "negative_guard_released_before_call" => {
+            Ok(SemanticRelationKind::NegativeGuardReleasedBeforeCall)
+        }
+        "vtable_unsize" => Ok(SemanticRelationKind::VtableUnsize),
+        other => Err(V2StoreQueryError::ParseFailure {
+            detail: format!("unknown SemanticRelationKind: {other}"),
+        }),
+    }
+}
+
+fn parse_evidence_kind(raw: &str) -> Result<EvidenceProvenanceKind, V2StoreQueryError> {
+    match raw {
+        "rustc_thir" => Ok(EvidenceProvenanceKind::RustcThir),
+        "rustc_mir" => Ok(EvidenceProvenanceKind::RustcMir),
+        "ra-hir" => Ok(EvidenceProvenanceKind::RustAnalyzerHir),
+        "prior-build" => Ok(EvidenceProvenanceKind::PriorBuildSnapshot),
+        "unavailable" => Ok(EvidenceProvenanceKind::Unavailable),
+        other => Err(V2StoreQueryError::ParseFailure {
+            detail: format!("unknown EvidenceProvenanceKind: {other}"),
+        }),
+    }
+}
+
+impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
+    fn replace_build_config_edges(
+        &mut self,
+        build_config: &BuildConfigIdentityKey,
+        crate_name: &str,
+        edges: Vec<V2SemanticEdgeRecord>,
+    ) -> Result<usize, V2StoreQueryError> {
+        let count = edges.len();
+        self.shards
+            .insert((build_config.0.clone(), crate_name.to_string()), edges);
+        self.rebuild_indexes();
+        Ok(count)
+    }
+
+    fn persist_indexed_dataset_snapshot(
+        &self,
+        output_path: &Path,
+    ) -> Result<(), V2StoreQueryError> {
+        if output_path.exists() {
+            std::fs::remove_file(output_path).map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!(
+                    "failed clearing existing snapshot {}: {e}",
+                    output_path.display()
+                ),
+            })?;
+        }
+        let conn = Connection::open(output_path).map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!(
+                "failed creating DuckDB v2 snapshot {}: {e}",
+                output_path.display()
+            ),
+        })?;
+        conn.execute_batch(
+            "CREATE TABLE v2_edges (
+                crate_name VARCHAR NOT NULL,
+                build_config VARCHAR NOT NULL,
+                relation VARCHAR NOT NULL,
+                owner VARCHAR NOT NULL,
+                target VARCHAR NOT NULL,
+                file_path VARCHAR NOT NULL,
+                line_start BIGINT NOT NULL,
+                col_start BIGINT NOT NULL,
+                line_end BIGINT NOT NULL,
+                col_end BIGINT NOT NULL,
+                byte_start BIGINT,
+                byte_end BIGINT,
+                evidence_source VARCHAR NOT NULL,
+                from_hir_call BOOLEAN,
+                syntax_context BIGINT,
+                detail_label VARCHAR,
+                secondary_type VARCHAR,
+                basic_block VARCHAR,
+                local_slot VARCHAR,
+                guard_types_json VARCHAR NOT NULL
+            );
+            CREATE TABLE v2_build_coverage (
+                build_config VARCHAR NOT NULL,
+                crate_name VARCHAR NOT NULL,
+                edge_count BIGINT NOT NULL,
+                evidence_source VARCHAR NOT NULL
+            );",
+        )
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed initializing v2 DuckDB schema: {e}"),
+        })?;
+
+        let mut appender = conn
+            .appender("v2_edges")
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed opening DuckDB appender: {e}"),
+            })?;
+        for ((_cfg, crate_name), shard_edges) in &self.shards {
+            for edge in shard_edges {
+                let guard_json = serde_json::to_string(&edge.guard_types).map_err(|e| {
+                    V2StoreQueryError::ParseFailure {
+                        detail: format!("failed encoding guard_types: {e}"),
+                    }
+                })?;
+                let byte_start = edge.span.byte_range.map(|r| r[0] as i64);
+                let byte_end = edge.span.byte_range.map(|r| r[1] as i64);
+                let syntax_ctx = edge.syntax_context.map(i64::from);
+                appender
+                    .append_row(params![
+                        crate_name,
+                        edge.build_config.as_str(),
+                        edge.relation.as_str(),
+                        edge.owner,
+                        edge.target,
+                        edge.span.relative_file_path,
+                        i64::from(edge.span.line_columns[0]),
+                        i64::from(edge.span.line_columns[1]),
+                        i64::from(edge.span.line_columns[2]),
+                        i64::from(edge.span.line_columns[3]),
+                        byte_start,
+                        byte_end,
+                        edge.evidence_source.as_str(),
+                        edge.from_hir_call,
+                        syntax_ctx,
+                        edge.detail_label,
+                        edge.secondary_type,
+                        edge.basic_block,
+                        edge.local_slot,
+                        guard_json,
+                    ])
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed appending v2_edges row: {e}"),
+                    })?;
+            }
+        }
+        appender.flush().map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed flushing v2_edges appender: {e}"),
+        })?;
+        drop(appender);
+
+        for cov in self.query_build_coverage_summary()? {
+            conn.execute(
+                "INSERT INTO v2_build_coverage VALUES (?, ?, ?, ?)",
+                params![
+                    cov.build_config.as_str(),
+                    cov.crate_name,
+                    cov.edge_count as i64,
+                    cov.evidence_source.as_str()
+                ],
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed inserting v2_build_coverage: {e}"),
+            })?;
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX idx_v2_edges_owner_rel ON v2_edges (owner, relation);
+             CREATE INDEX idx_v2_edges_target_rel ON v2_edges (target, relation);",
+        )
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed creating DuckDB adjacency indexes: {e}"),
+        })?;
+        Ok(())
+    }
+}
+
+impl V2AdjacencyQueryPort for V2IndexedAdjacencyStore {
+    fn search_entities_by_query(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, V2StoreQueryError> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Err(V2StoreQueryError::InvalidRequest {
+                detail: "search query must be non-empty and limit >= 1".to_string(),
+            });
+        }
+        let matches = self
+            .entities
+            .iter()
+            .filter(|e| e.to_ascii_lowercase().contains(&needle))
+            .take(limit)
+            .cloned()
+            .collect();
+        Ok(matches)
+    }
+
+    fn query_outgoing_semantic_edges(
+        &self,
+        owner: &str,
+        relation_filter: Option<SemanticRelationKind>,
+    ) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+        let Some(indices) = self.outgoing_by_owner.get(owner) else {
+            return Ok(Vec::new());
+        };
+        let out = indices
+            .iter()
+            .filter_map(|&idx| self.edges.get(idx))
+            .filter(|edge| relation_filter.is_none_or(|rel| edge.relation == rel))
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    fn query_incoming_semantic_edges(
+        &self,
+        target: &str,
+        relation_filter: Option<SemanticRelationKind>,
+        max_hops: usize,
+    ) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+        if max_hops == 0 {
+            return Err(V2StoreQueryError::InvalidRequest {
+                detail: "max_hops must be >= 1".to_string(),
+            });
+        }
+        let mut results = Vec::new();
+        let mut seen_edges = BTreeSet::new();
+        let mut visited_nodes = BTreeSet::new();
+        let mut frontier = VecDeque::new();
+        frontier.push_back((target.to_string(), 0usize));
+        visited_nodes.insert(target.to_string());
+
+        while let Some((node, depth)) = frontier.pop_front() {
+            if depth >= max_hops {
+                continue;
+            }
+            if let Some(indices) = self.incoming_by_target.get(&node) {
+                for &idx in indices {
+                    if let Some(edge) = self.edges.get(idx) {
+                        if relation_filter.is_some_and(|rel| edge.relation != rel) {
+                            continue;
+                        }
+                        if seen_edges.insert(idx) {
+                            results.push(edge.clone());
+                        }
+                        if visited_nodes.insert(edge.owner.clone()) {
+                            frontier.push_back((edge.owner.clone(), depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn query_edges_by_relation(
+        &self,
+        relation: SemanticRelationKind,
+    ) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+        let Some(indices) = self.by_relation.get(&relation) else {
+            return Ok(Vec::new());
+        };
+        let out = indices
+            .iter()
+            .filter_map(|&idx| self.edges.get(idx))
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    fn query_build_coverage_summary(
+        &self,
+    ) -> Result<Vec<V2BuildCoverageRecord>, V2StoreQueryError> {
+        let summary = self
+            .shards
+            .iter()
+            .map(|((build_config, crate_name), edges)| {
+                let evidence_source = edges
+                    .first()
+                    .map_or(EvidenceProvenanceKind::Unavailable, |e| e.evidence_source);
+                V2BuildCoverageRecord {
+                    build_config: BuildConfigIdentityKey(build_config.clone()),
+                    crate_name: crate_name.clone(),
+                    edge_count: edges.len(),
+                    evidence_source,
+                }
+            })
+            .collect();
+        Ok(summary)
+    }
+}

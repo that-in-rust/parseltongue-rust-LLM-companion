@@ -105,7 +105,18 @@ Tracked in `docs/d01-phase-20261205/journal/002-proposal3-v19-tdd.md`:
 
 ## 6. Quality Gate Results
 
-*(Populated on completion of Phase 4 REFACTOR.)*
+- **`cargo fmt --all -- --check`:** PASS (exit 0)
+- **`cargo clippy -p parseltongue-core-row-types -p parseltongue-table-store-traits -p parseltongue-v2-rustc-adapter --all-targets -- -D warnings`:** PASS (0 warnings, 0 `unsafe`, 0 production `unwrap`/`expect`)
+- **`cargo test -p parseltongue-v2-rustc-adapter --test fixture3_parity_checks -- --nocapture`:** **8 / 8 PASS** in 44.57s:
+  - `REQ-RUST-001.1`: `test_construct_typed_v2_records` — PASS
+  - `REQ-RUST-002.1`: `test_query_indexed_adjacency_latency` — PASS (**0.1220 ms** on reloaded DuckDB snapshot with 3,384 Fixture 3 edges, target `< 10 ms`)
+  - `REQ-RUST-003.1`: `test_match_fixture3_level1_calls` — PASS (**2,902 / 2,902** exact site-for-site parity + `otel` delta)
+  - `REQ-RUST-004.1`: `test_match_fixture3_implicit_try` — PASS (**138 / 138** exact site-for-site parity)
+  - `REQ-RUST-005.1`: `test_match_fixture3_drop_unsize` — PASS (**307 / 307** exact site-for-site parity: 157 `unwind_cleanup`, 87 `implicit_drop`, 63 `vtable_unsize`)
+  - `REQ-RUST-006.1`: `test_exclude_released_guard_calls` — PASS (**33** `live_guard_at_call`, **4** `negative_guard_released_before_call`, **0 false positives** on `notify_one` after `drop(state)`)
+  - `REQ-RUST-007.1`: `test_verify_broken_overlay_truthfulness` — PASS (**5 / 5** `otel` `inactive_code` regions + **3 / 3** fault cases `B1`/`B2`/`B3` including `E0382` with 0 RA diagnostics)
+  - `REQ-RUST-009.1`: `test_execute_end_to_end_cli_apis` — PASS (offline `search`, `impact`, `implicit-try`, exit codes 0 & 2)
+  - `REQ-RUST-010.1`: Workspace bumped to `1.9.0` and root `README.md` updated for Proposal 3
 
 ---
 

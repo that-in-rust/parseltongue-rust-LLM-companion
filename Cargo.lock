@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-cli-dispatcher-binary"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "ctrlc",
@@ -2180,11 +2180,11 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-core-row-types"
-version = "1.8.2"
+version = "1.9.0"
 
 [[package]]
 name = "parseltongue-crate-graph-loader"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "cargo_metadata",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-duckdb-analysis-adapter"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "duckdb",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-graph-dataset-loader"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "duckdb",
  "serde_json",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-graph-query-commands"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "duckdb",
  "parseltongue-core-row-types",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-port-macro-expander"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -2254,14 +2254,14 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-stage-worker-scheduler"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "parseltongue-core-row-types",
 ]
 
 [[package]]
 name = "parseltongue-syntax-span-extractor"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "parseltongue-core-row-types",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-table-store-traits"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "parseltongue-core-row-types",
  "thiserror",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-turso-store-adapter"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "parseltongue-core-row-types",
  "parseltongue-table-store-traits",
@@ -2291,6 +2291,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "turso",
+]
+
+[[package]]
+name = "parseltongue-v2-rustc-adapter"
+version = "1.9.0"
+dependencies = [
+ "duckdb",
+ "parseltongue-core-row-types",
+ "parseltongue-table-store-traits",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

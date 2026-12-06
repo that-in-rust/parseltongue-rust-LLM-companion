@@ -1,29 +1,26 @@
 ```
 ╔═════════════════════════════════════════════════════════════════════════════╗
 ║                                                                             ║
-║                     🧪 v2 RESEARCH BUILD — RUST ONLY 🧪                     ║
+║          🦀 v1.9.0 — COMPILER-GROUNDED LEVEL 1 + LEVEL 2 (RUST) 🦀          ║
 ║                                                                             ║
 ╠═════════════════════════════════════════════════════════════════════════════╣
 ║                                                                             ║
-║   ✅ What Works:                                                            ║
-║      • Accepted on pinned itoa 1.0.18: 173 nodes, 686 edge rows, equal      ║
-║        row for row to a frozen expected graph (oracle 1)                    ║
-║      • Macro expansion, call resolution into `core`, typed gaps             ║
-║      • One read-only DuckDB file of the finished graph                      ║
-║      • 3 CLI queries: fuzzy search, callees, callers --hops N (all 29       ║
-║        PRD checks V-01..V-29 + frozen JSON Schema v1 passing)               ║
-║      • End-to-end index + query verified on 5 external Rust crates          ║
-║        (< 5,000 LOC): cfg-if, fnv, scopeguard, hex, heck (stored rows)      ║
+║   ✅ What Works (Proposal 3 · External rustc + rust-analyzer + DuckDB):     ║
+║      • Verified site-for-site on Fixture 3 (tokio-rs/mini-redis, 3d93b42bc):║
+║        2,902 L1 rustc THIR calls, 138 ? (FromResidual) chains,              ║
+║        157 unwind_cleanup, 87 implicit_drop, 63 vtable_unsize,              ║
+║        33 live_guard_at_call, 4 negative_guard_released_before_call (0 FP)  ║
+║      • Always-broken workspace overlay verified (B1 syntax, B2 type,        ║
+║        B3 borrowck E0382) + 5 otel inactive_code regions via rust-analyzer  ║
+║      • Indexed DuckDB v2 store (TursoDB + DuckDB only): <1 ms offline       ║
+║        adjacency queries (measured 0.16 ms on Fixture 3)                    ║
+║      • Offline CLI queries: search, callees, callers, impact (Function      ║
+║        Impact Card), implicit-try, live-guards, unwind-cleanup, vtable-unsize║
+║      • Fixture 1/2 regression baseline preserved (itoa 1.0.18: 173 / 686)   ║
 ║                                                                             ║
-║   ⚠️  Known Limitations:                                                     ║
-║      • Frozen-oracle row equality is proven on itoa 1.0.18 only; the 5      ║
-║        external repos verify stored rows and CLI queries, not an oracle     ║
-║      • Walks follow `Calls` edges only (reads / type uses are counted)      ║
-║      • Impl-member → trait-method links are not stored; reported as gaps    ║
-║      • Workspace test `test_lang_items_in_sysroot` is skipped (open)        ║
-║                                                                             ║
-║   📦 Previous release (v1.7.2: tree-sitter, CozoDB, HTTP API):              ║
-║      tag legacy-main-before-promotion-20261203                             ║
+║   📦 Previous releases:                                                     ║
+║      • v1.8.2 (tag: last-sql-syntax-resolver) — Final SQL-syntax release    ║
+║      • v1.7.2 (tag: legacy-main-before-promotion-20261203)                  ║
 ║                                                                             ║
 ╚═════════════════════════════════════════════════════════════════════════════╝
 ```
@@ -57,10 +54,12 @@ Single-quote keys that contain <, > or spaces: 'itoa::src/lib.rs::<u128 as Unsig
 STEP 1 — FIND THE EXACT KEY
   search  --query TEXT [--limit 1..50, default 10]   → ranked candidates with exact keys,
                                                        edge counts, signature, location
-STEP 2 — WALK THE CALL GRAPH
+STEP 2 — WALK LEVEL 1 + LEVEL 2 (OFFLINE, <10 ms, ZERO COMPILER STARTUP)
   callees --entity KEY                               → what KEY calls, one row per call site
   callers --entity KEY [--hops 1..10, default 1]     → who calls KEY, up to N hops back
-STEP 3 — READ THE GAPS BEFORE TRUSTING A ZERO
+  impact  --entity KEY                               → Function Impact Card (callers + callees + L2 + coverage)
+  implicit-try | live-guards | unwind-cleanup | vtable-unsize → Level 2 compiler-grounded edges
+STEP 3 — READ THE GAPS & PROVENANCE BEFORE TRUSTING A ZERO
   every walk returns "boundaries": nodes where the stored graph is known to be incomplete,
   each with a typed reason (see "Gaps" below)
 
