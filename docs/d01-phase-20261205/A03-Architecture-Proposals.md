@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Where we stand (`v1.8.1` frozen baseline)
+## Baseline · Where we stand (`v1.8.1` frozen release)
 
 Verified via `codebase-memory-mcp` (`get_architecture`: 12 workspace crates, 183 Rust files, 36,189 graph nodes) and `cargo metadata`, the frozen [`v1.8.1` release](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v1.8.1) is ~25–30% built on the **reusable outer shell** (row types, MVCC snapshots, ports, typed `unresolved_reason`, CLI) and **0% built on the compiler/semantic core**. Roughly 72% of current Rust LOC (~48.6K LOC) is a hand-written syntax-only resolver that `v2.0` retires rather than extends.
 
@@ -52,7 +52,9 @@ Verified via `codebase-memory-mcp` (`get_architecture`: 12 workspace crates, 183
 
 ---
 
-## 2. Proposed Parseltongue (`v2.0`) — `rustc`-First Base + `rust-analyzer` Live Overlay
+## Proposal 1 · `rustc`-First Base + `rust-analyzer` Surgical Live Overlay
+
+### 1.1 Proposed `v2.0` architecture
 
 Aligned with [a01-objective.md](a01-objective.md) and [A99-Meta-Commentary.md](A99-Meta-Commentary.md), `v2.0` makes **pinned `rustc`** the authoritative producer for both Level 1 and Level 2 on indexed builds, and uses **`rust-analyzer` (`ra_ap_hir` / `hir-expand`)** strictly as a surgical overlay for dirty/unbuilt buffers, editable macro-argument spans, and foreign `#[cfg]` targets.
 
@@ -96,7 +98,7 @@ Aligned with [a01-objective.md](a01-objective.md) and [A99-Meta-Commentary.md](A
 
 ---
 
-## 3. Crate-level transition plan (Keep / Retire / Add / Upgrade)
+### 1.2 Crate-level transition plan (Keep / Retire / Add / Upgrade)
 
 | Status | Crates / Components | Current state (`v1.8.1`) | Target state (`v2.0`) |
 |---|---|---|---|
@@ -109,7 +111,7 @@ Aligned with [a01-objective.md](a01-objective.md) and [A99-Meta-Commentary.md](A
 
 ---
 
-## 4. Key architectural invariants for `v2.0`
+### 1.3 Key architectural invariants
 
 1. **Keep the `rustc_private` surface thin:** Isolate all nightly `rustc_private` API calls inside one small collector crate (~1–2K LOC) emitting version-neutral rows into `parseltongue-core-row-types`. Toolchain bumps never touch storage or queries.
 2. **Match compiler stages to what they actually prove:** `cargo check` supplies typeck and pre-codegen MIR; concrete monomorphized instances and `dyn Trait` vtables require a code-generating build. Borrow-check failures do not guarantee post-elaboration drops or coroutine layout. Record coverage explicitly by crate, body, and fact kind.
@@ -119,7 +121,7 @@ Aligned with [a01-objective.md](a01-objective.md) and [A99-Meta-Commentary.md](A
 
 ---
 
-## 5. Delivery sequence from `v1.8.1`
+### 1.4 Delivery sequence from `v1.8.1`
 
 1. **Spike 1 — Candidate `04` offline CLI gate:** Build the minimal `parseltongue-rustc-mir-collector` capturing implicit `?` (`Try::branch` → `FromResidual` → concrete `From::from`) and explicit `map_err` edges, persist into the existing store, and pass the frozen `error_policy.rs` + held-out Parquet acceptance test offline through the CLI.
 2. **Spike 2 — Indexed query reader + PR-review invariants:** Replace the full-table load-and-sort in `duckdb-dataset-row-reader.rs`, add generalized live-guard-at-call/`.await` (`36`) and panic-unwind `Drop` edges (`39`), and add the patch-survival regression.
