@@ -27,7 +27,7 @@ Start with [Parseltongue Versus Codebase Memory](parseltongue-versus-codebase-me
 | [evaluation-lessons-from-the-itoa-dataset.md](evaluation-lessons-from-the-itoa-dataset.md) | Whether the target dataset was wrong, a plain-English explanation, and how to design the next benchmark. |
 | [compiler-grounded-graph-direction.md](compiler-grounded-graph-direction.md) | What `rustc` reports for `itoa` and `scopeguard`, Fixture 1 and Fixture 2, and how to build the graph from compiler facts. |
 | [part-01-agent-lsp-direction.md](part-01-agent-lsp-direction.md) | Forward direction: Agent LSP meta-pattern, exact library audit, `rust-analyzer` vs. `rustc` trade-offs, and 5 differentiated product ideas. |
-| [part-02-user-segment-and-journey.md](part-02-user-segment-and-journey.md) | Living doc: ICP, flagship reference repos (`reth`, `wasmtime`, `tokio`), 4 Rust verticals, beachhead, and user journey. |
+| [part-02-user-segment-and-journey.md](part-02-user-segment-and-journey.md) | Living doc: ICP, flagship reference repos (`datafusion`, `arrow-rs`, `wasmtime`, `tokio`), 3 Rust infra verticals, beachhead, and user journey. |
 | [rust-navigation-coverage-backlog.md](rust-navigation-coverage-backlog.md) | The ranked P0–P2 feature backlog with an acceptance test for each capability. |
 
 ## Where related material lives
