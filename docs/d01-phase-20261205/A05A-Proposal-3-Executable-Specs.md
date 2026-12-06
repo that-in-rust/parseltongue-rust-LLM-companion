@@ -1,4 +1,4 @@
-# A05A · Proposal 2 Executable Specifications (`v2.0` Slice 1–3 on Fixture 3)
+# A05A · Proposal 3 Executable Specifications (`v1.9.0` External Binaries + Indexed DuckDB Store on Fixture 3)
 
 Executable specification authored per `rust-executable-specs-01` and implemented per `rust-agent-mega-01` + `tdd-workflow-for-rust-stub-red-green-refactor` against frozen Fixture 3 (`tokio-rs/mini-redis`, commit `3d93b42bc`).
 
@@ -28,8 +28,25 @@ Executable specification authored per `rust-executable-specs-01` and implemented
   WHEN `RustcThirMirCollector` analyzes `MutexGuard` liveness in `Db::shutdown_purge_task` (`src/db.rs`), THEN it SHALL match all **33** `live_guard_at_call` rows (including `deref_mut` at `src/db.rs:277`) AND all **4** `negative_guard_released_before_call` rows, and SHALL emit **0** `live_guard_at_call` rows for `Notify::notify_one` at `src/db.rs:283` (after explicit `drop(state)` at line 282).
 - **`REQ-RUST-007.1` (External `rust-analyzer` Overlay & Broken-Workspace Truthfulness — L3):**
   WHEN `RustAnalyzerExternalOverlay` inspects clean `mini-redis` and the 3 deterministic fault cases (`B1` syntax, `B2` type `E0308`, `B3` borrowck `E0382`), THEN it SHALL confirm all **5** `#[cfg(feature = "otel")]` `inactive_code` regions in `src/bin/server.rs`, catch `B1`/`B2` with both `rustc` and `rust-analyzer`, catch `B3` with `rustc E0382` while recording `ra_diagnostic_count == 0`, and preserve `prior-build` `rustc` facts on untouched modules while marking broken-body Level 2 facts `unavailable` / `partial_or_unavailable`.
+- **`REQ-RUST-009.1` (End-to-End CLI & Existing Query API Compatibility):**
+  WHEN a user or coding agent runs the end-to-end Parseltongue workflow — indexing a Rust workspace, persisting the `v2` dataset, and querying offline via the existing CLI command contract (`code-entities-search-fuzzy` / `search`, `forward-callees-query-graph` / `callees`, `reverse-callers-query-graph` / `callers`, plus new Level 2 queries `implicit-try`, `live-guards`, `unwind-cleanup`, `vtable-unsize`, and `broken-overlay`) — THEN all existing commands SHALL preserve their exact exit-code contract (`0` JSON stdout / empty stderr, `1` internal error, `2` malformed request, `3` not found/ambiguous recovery JSON, `4` missing/invalid dataset) and return structured offline JSON with `evidence_source` and `build_config_key` without invoking `rustc` at query time.
+- **`REQ-RUST-010.1` (Release `v1.9.0` & `README.md` Documentation Sync):**
+  WHEN Phase 4 REFACTOR passes all quality gates, THEN workspace version SHALL be bumped to `1.9.0` and root `README.md` SHALL be updated to document the `v1.9` Proposal 3 external-binary (`rustc` + `rust-analyzer`) Level 1 + Level 2 architecture, indexed DuckDB `v2` store (TursoDB + DuckDB only), Fixture 3 (`tokio-rs/mini-redis`), offline CLI query APIs, and broken-workspace overlay behavior.
 - **`REQ-RUST-008.1` (Workspace Quality & Non-Regression Gates):**
   WHEN all changes are built and verified, THEN `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p parseltongue-core-row-types -p parseltongue-table-store-traits -p parseltongue-v2-rustc-adapter` SHALL pass with **0** warnings, **0** `unsafe` blocks, and **0** `unwrap`/`expect` in production code.
+
+---
+
+### 2.1 End-to-End Usage & Supported APIs
+
+| Workflow stage | Current `v1.8.2` CLI / API | Proposal 2 (`v2.0`) E2E contract |
+|---|---|---|
+| **1. Index workspace** | `parseltongue map-workspace-full-run <REPO> --store-path <STAGE_DB>` | `parseltongue-v2-rustc-adapter` drives external `rustc` + `rust-analyzer` binaries into a single indexed **DuckDB** `v2` store (TursoDB + DuckDB only; no 5 GB JSON copy). |
+| **2. Search entities** | `parseltongue-graph-query-commands code-entities-search-fuzzy (search) --dataset-file-path <PATH> --query <TEXT> [--limit 1..50]` | Preserved verbatim; backed by `V2AdjacencyQueryPort::search_entities_by_query` in `< 10 ms` with `evidence_source` + `build_config`. |
+| **3. Forward callees** | `parseltongue-graph-query-commands forward-callees-query-graph (callees) --dataset-file-path <PATH> --entity <KEY>` | Preserved verbatim; backed by indexed `outgoing_edges` (direct calls + optional Level 2 `implicit_try` / `implicit_drop` / `live_guard_at_call`). |
+| **4. Reverse callers** | `parseltongue-graph-query-commands reverse-callers-query-graph (callers) --dataset-file-path <PATH> --entity <KEY> [--hops 1..10]` | Preserved verbatim; backed by indexed `incoming_edges` with multi-hop BFS and explicit workspace coverage provenance. |
+| **5. Level 2 & Broken-Overlay queries *(new in `v2.0`)*** | *(Not available in `v1.8.2`)* | Offline queries over `V2AdjacencyQueryPort`: `implicit-try`, `live-guards` (incl. explicit negative exclusions), `unwind-cleanup`, `vtable-unsize`, and `broken-overlay` (`rustc` + external `rust-analyzer`). |
+| **Exit-code contract** | `0` ok JSON · `1` internal · `2` malformed · `3` not-found/ambiguous JSON · `4` missing/bad dataset | **Preserved 100%** across all query commands; zero compiler invocation on read path. |
 
 ---
 
@@ -70,6 +87,7 @@ flowchart TB
 | `REQ-RUST-005.1` | `test_match_fixture3_drop_unsize` | integration (oracle parity) | Exact site-for-site equality for `implicit_drop`, `unwind_cleanup`, `vtable_unsize` | 307 / 307 exact |
 | `REQ-RUST-006.1` | `test_exclude_released_guard_calls` | integration (negative + positive) | 33 `live_guard_at_call`, 4 `negative_guard_released_before_call`, 0 false `notify_one` | 37 / 37 exact, 0 FP |
 | `REQ-RUST-007.1` | `test_verify_broken_overlay_truthfulness` | integration (live `rustc` + RA) | 5 `otel` `inactive_code` regions + `B1`/`B2`/`B3` fault parity with `broken-overlay-cases.json` | 3 / 3 fault cases exact |
+| `REQ-RUST-009.1` | `test_execute_end_to_end_cli_apis` | E2E integration | Index Fixture 3 → persist → offline `search`, `callees`, `callers`, `implicit-try`, `live-guards` JSON + exit codes | 100% offline JSON |
 | `REQ-RUST-008.1` | `cargo fmt --check && cargo clippy -D warnings && cargo test` | quality gate | All tests green, zero clippy warnings, zero `unsafe`/`unwrap`/`expect` | 100% pass |
 
 ---

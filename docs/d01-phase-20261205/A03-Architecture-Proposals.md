@@ -194,5 +194,50 @@ Proposal 2 delivers **34 of the 41 differentiation candidates (~83%)** across [`
 1. **Deferred Level 3 (7 of 41):** `12` and `22`–`27` require MIR dataflow / Flowistry-style slicing and are out of scope for `v2.0`, though Proposal 2’s out-of-tree `parseltongue-rustc-driver` preserves a direct upgrade path without rework.
 2. **Extra compiler hooks beyond basic `cargo check` THIR/MIR:** `09` (layout/ABI) queries `tcx.layout_of(...)` inside the same driver pass; full closed-world cross-crate monomorphized vtables (`07`) require a codegen-stage build (while `cargo check` already provides every `Unsize` coercion site and call-site `GenericArgs`).
 3. **Hard physical limits:** `11` (`OUT_DIR` generated code) maps back to an editable input spec line *only* when the generator emits a source map (otherwise returns generator + `include!` site); broken bodies that fail to typecheck/borrowck serve `ra-hir` Level 1 and honestly mark Level 2 `unavailable` until they compile.
+---
+
+## Proposal 3 · External Binaries First (`rustc` CLI + `rust-analyzer` CLI) + Indexed DuckDB `v2` Store (`v1.9.0`)
+
+*Meta-pattern: **default to process-isolated external binaries first**; only pay the coupling tax of in-process linking (`rustc_private` / `ra_ap_*`) when a specific, measured requirement genuinely cannot cross the CLI/LSP boundary.*
+
+### 3.1 Why External Binaries Beat In-Process Linking for `v1.9.0`
+
+| Dimension | Proposal 1/2 (in-process `rustc_private` / `ra_ap_*`) | Proposal 3 (external `rustc` + `rust-analyzer` binaries) |
+|---|---|---|
+| **Toolchain & ABI stability** | Nightly `rustc_private` breaks on compiler upgrades; `proc-macro-srv` ABI drifts. | Uses the repo’s own `rustc` (`rust-toolchain.toml`) and `rust-analyzer` binaries directly — zero ABI coupling. |
+| **Build & distribution** | Requires separate nightly driver builds per target/toolchain. | **100% stable Cargo build** across all 4 release targets (`linux-x86_64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64.exe`). |
+| **Crash & RAM isolation** | Analyzer OOM or panic crashes Parseltongue. | External processes isolate memory spikes and panics cleanly. |
+| **Storage stack** | Same TursoDB + DuckDB stack. | **TursoDB + DuckDB only** — DuckDB stores indexed `v2` tables (`v2_edges`, `v2_build_coverage`) with indexes on `(owner, relation)` and `(target, relation)`; TursoDB retained for `v1` compatibility. |
+| **Future escape hatch** | Locked into nightly from day 1. | If a future requirement (e.g. `tcx.layout_of` for Candidate `09`) cannot be read via CLI, plug in an optional helper binary later without changing the store or query traits. |
+
+### 3.2 Proposal 3 Architecture
+
+```mermaid
+flowchart TB
+    subgraph Binaries["Process-Isolated External Binaries (Zero ABI Coupling)"]
+        R["External rustc binary<br/>(cargo rustc -Zunpretty=thir-flat & mir -Zmir-include-spans)<br/>Level 1 calls + Level 2 ?, Drop, Unwind, MutexGuard, Unsize"]
+        RA["External rust-analyzer binary<br/>(rust-analyzer lsif + diagnostics)<br/>Dirty files, macro origins, inactive #[cfg]"]
+    end
+
+    subgraph Store["Indexed v2 DuckDB Store (TursoDB + DuckDB Only)"]
+        D["v2_edges + v2_build_coverage in DuckDB<br/>Indexes: (owner, relation), (target, relation)<br/>Bulk per-crate write · <10 ms offline queries"]
+    end
+
+    subgraph Query["Offline Query Layer (Zero Compiler Invocation)"]
+        P["V2AdjacencyQueryPort (L2 Trait)"]
+        Q["search · callees · callers (100% v1 exit-code compat)<br/>+ implicit-try · live-guards · unwind-cleanup · vtable-unsize · broken-overlay"]
+    end
+
+    R --> D
+    RA --> D
+    D --> P --> Q
+```
+
+### 3.3 Target Release & Verification Gate (`v1.9.0`)
+
+- **Executable Spec:** [`A05A-Proposal-3-Executable-Specs.md`](./A05A-Proposal-3-Executable-Specs.md) (`REQ-RUST-001.1` through `REQ-RUST-010.1`).
+- **Verification Dataset:** Frozen Fixture 3 (`tokio-rs/mini-redis`, commit `3d93b42bc`) — 2,902 L1 calls + 138 `?` + 344 MIR lifecycle/guard/unsize rows + 3 broken-overlay cases.
+- **Release:** `v1.9.0` with updated `README.md`.
+
 
 
