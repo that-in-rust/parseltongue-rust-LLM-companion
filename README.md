@@ -28,6 +28,22 @@ Every number below was measured live from the compiled `parseltongue` `v1.9.0` b
 
 ---
 
+## Differentiation · Parseltongue `v1.9.0` vs. `codebase-memory-mcp 0.12.1`
+
+Measured head-to-head on the exact same pinned `tokio-rs/mini-redis` checkout (see full report, Cypher queries, and per-file evidence in [`differentiation-doc.md`](differentiation-doc.md)):
+
+| Capability (`a02` / `A02A`) | `codebase-memory-mcp 0.12.1` | Parseltongue `v1.9.0` |
+|---|---:|---:|
+| **Resolved L1 call edges** | 230 *(6 wrong-target hallucinations in 5 files)* | **2,806–2,902** *(0 wrong-target guesses, **12.2× more**)* |
+| **Proc-macro calls (`#[tokio::main]`, `#[derive(Parser)]`)** | 0 *(stubbed out)* | **100% captured** (`Runtime::block_on`, `FromArgMatches`, …) |
+| **`#[cfg(feature = "otel")]` awareness** | 0 | **+96 call delta + 5 `inactive_code` regions** |
+| **Level 2 control flow (`?`, `Drop`, unwind, live guards, vtables)** | 0 *(not in schema)* | **138 `?` · 87 `Drop` · 275 unwind · 33 live guards (0 FP) · 74 vtable unsize** |
+| **Broken-code truthfulness** | Silent heuristic / stale edges | Explicit `evidence_source` (`rustc_thir` / `rustc_mir` / `ra-hir` / `unavailable`) |
+
+*Honest boundary:* `codebase-memory-mcp` supports many languages without Cargo; Parseltongue is Rust-only and trades Cargo build setup for compiler-proven Level 1 + Level 2 truth.
+
+---
+
 ## Architecture (Proposal 3 · External Binaries First)
 
 ```mermaid

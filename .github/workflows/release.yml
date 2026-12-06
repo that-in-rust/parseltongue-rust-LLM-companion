@@ -53,17 +53,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Restore pinned rust-analyzer fork checkout
-        shell: bash
-        run: |
-          mkdir -p ../rust-tools/rust-analyzer
-          git -C ../rust-tools/rust-analyzer init -q
-          git -C ../rust-tools/rust-analyzer remote add origin https://github.com/rust-lang/rust-analyzer.git
-          git -C ../rust-tools/rust-analyzer fetch --depth 1 origin 2a362a41a8eb6e090f1a12d9b712df85af6f0c33
-          git -C ../rust-tools/rust-analyzer fetch "$PWD/tools/parser-source-fork-bundle.bundle" HEAD
-          git -C ../rust-tools/rust-analyzer checkout --detach bf6b2099d6351c37039b01447a9bb64f9a54a586
-          git -C ../rust-tools/rust-analyzer rev-parse HEAD
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
