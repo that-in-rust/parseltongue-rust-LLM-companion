@@ -95,6 +95,34 @@ To test whether the 3-level model matches real Rust infrastructure work (not syn
 
 ---
 
+---
+
+## Wider sweep: 374 consecutive merged PRs across the 10 repos
+
+Expanded the 7-day spot check to **374 consecutive merged PRs** (`apache/datafusion` 35, `astral-sh/ruff` 41, `bevyengine/bevy` 46, `bytecodealliance/wasmtime` 44, `pola-rs/polars` 43, `qdrant/qdrant` 44, `risingwavelabs/risingwave` 7, `rust-lang/rust-analyzer` 41, `tokio-rs/tokio` 35, `zed-industries/zed` 38). Excluding 50 pure CI/docs/bump/chore PRs leaves **324 engineering PRs**:
+
+| Category | Share of 324 engineering PRs | Verified examples | Parseltongue impact |
+|---|---|---|---|
+| **Explicit Level 2 bugs** *(unwind/drop, lock deadlocks, lock-across-`.await`, hidden cancellation, vtables)* | **~2–3%** *(~7–10 PRs after manual false-positive filtering)* | [tokio#8867](https://github.com/tokio-rs/tokio/pull/8867), [#8868](https://github.com/tokio-rs/tokio/pull/8868), [#8869](https://github.com/tokio-rs/tokio/pull/8869), [#8819](https://github.com/tokio-rs/tokio/pull/8819), [zed#66886](https://github.com/zed-industries/zed/pull/66886), [qdrant#10953](https://github.com/qdrant/qdrant/pull/10953), [wasmtime#15579](https://github.com/bytecodealliance/wasmtime/pull/15579) | **High-severity edge surfacing:** rare by count, catastrophic by severity. Surfaces invisible `Drop`/unwind, lock-scope, and early-exit edges that do not appear in source text. |
+| **Level 1 cross-crate / API / trait / macro changes** | **~16–30%** *(53 explicit refactor/API/trait/enum PRs + cross-crate `fix:`/`perf:` PRs)* | [datafusion#27902](https://github.com/apache/datafusion/pull/27902) (12 files), [datafusion#27450](https://github.com/apache/datafusion/pull/27450) (9 files), [datafusion#27725](https://github.com/apache/datafusion/pull/27725), [polars#31380](https://github.com/pola-rs/polars/pull/31380) (15 files), [rust-analyzer#22586](https://github.com/rust-lang/rust-analyzer/pull/22586) | **High speed & recall win:** instant cross-crate blast radius (<50ms) without multi-minute `cargo check` loops, including `_ =>` wildcards and `#[cfg]`-disabled crates. |
+| **Local single-crate logic / perf / UI** | **~65–75%** | Algorithm tweaks, test migrations, single-file fixes | **None needed:** `rg` + reading 1–2 files + `cargo test` is already fast. |
+
+### Scope decision: focus on Levels 1 + 2, defer Level 3
+
+- **Skip Level 3 for now:** Flowistry-style full dataflow + Polonius borrowck slicing is 3–5× harder to build and maintain (pinned nightly `rustc_private`, breaks on interior mutability `Arc<Mutex<T>>`, slow per large function) and rarely appeared as the bottleneck in the 374-PR sweep.
+- **Build effort:** Level 1 + broken-code Level 2 (sync `Drop` + implicit `?`) via pinned `ra_ap_hir` / `ra_ap_hir_ty` is ~1–2 weeks on top of Parseltongue's existing store/CLI; full Level 2 (unwind drops, `.await` live lock guards, closed-world `dyn Trait` vtables) via a narrow `rustc_plugin` pass is ~2–4 weeks on top of that.
+
+### How to quantify and showcase differentiation over Codebase Memory MCP
+
+**One-sentence positioning:** *Codebase Memory MCP reads Rust as text (Tree-sitter + C heuristics); Parseltongue reads Rust as the compiler executes it — generics, traits, proc macros (Level 1) plus invisible `Drop`, `?`, `.await`, and unwind paths (Level 2) — persisted in one millisecond-queryable graph.*
+
+**3-part showcase scorecard:**
+1. **10-Case Rust Semantic Truth Benchmark:** `ScopeGuard::with_strategy`, `Wrapper<u8>` vs. `Wrapper<u16>`, `error_policy.rs` implicit `?`, proc-macro calls, project `impl Deref`, `#[cfg]` matrix, `tokio#8867` unwind drop, `qdrant#10953` lock across `.await`, `dyn Trait` vtables, `repr(C)` layout — scoring **Recall (X/10)** and **Confidently Wrong Edges (0 target)** across Codebase Memory MCP, plain `rust-analyzer`, and Parseltongue.
+2. **Live Coding-Agent A/B Benchmark:** Same agent on 5 unseen cross-crate tasks from `datafusion`, `tokio`, and `qdrant` comparing `rg` only, Codebase Memory MCP, `rg + rust-analyzer`, and Parseltongue on first-try accuracy, tool calls, tokens burned, and minutes to green `cargo test`.
+3. **Scale & Speed Card:** Cold index time, peak RAM, and p50/p95 query latency (<50ms without recompiling) on `tokio` or `datafusion`.
+
+---
+
 ## Related documents
 
 - [a01-objective.md](a01-objective.md) — Target user (Rust infrastructure builders), engineering constraint, and success bar.
