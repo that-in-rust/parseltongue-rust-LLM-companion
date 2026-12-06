@@ -54,6 +54,14 @@ Direct inspection of `rust-analyzer` (`crates/hir-def/src/expr_store/lower.rs` a
 
 **Design rule:** Tag every site with `current`, `prior-build`, or `unavailable` provenance. Selected Level 2 answers already depend on move and liveness facts from `rustc`, which we can consume without building Flowistry-scale slicing.
 
+### Operating model: always assume the workspace is broken mid-edit
+
+Because real systems engineers and coding agents spend most of a refactor in a red-build state, assume the workspace as a whole does **not** compile at query time:
+
+- **Base layer (`rustc` from the last green CI/local build):** Owns exact **Level 2** (`Drop`, `async fn`, `.await` live lock guards, panic-unwind order, `?` → `From`, `dyn Trait` vtables) for the ~95%+ of crates untouched by the current edit, plus any edited crate whose only errors are borrow-checker errors (where `rustc` still finishes typeck and MIR).
+- **Live overlay (`rust-analyzer` on dirty/broken files):** Owns live **Level 1** (generics, traits, macros, `Deref`, `#[cfg]`) even when syntax or imports are broken, plus best-effort `?` → `From` when types resolve.
+- **Honest gap on the actively broken function itself:** If a function fails before `rustc` MIR (syntax/macro/type error), Parseltongue does **not** fake Level 2 with inaccurate `ra-mir` drops (which conflate moved values with dropped values and reject all `async fn` bodies). It serves the last green build tagged `prior-build` (or `stale` if invalidated by a signature/impl change) or reports `unavailable` until the crate compiles.
+
 ---
 
 ## Real-world evidence log: 374 consecutive merged PRs across 10 Rust repos (2026-12-03 to 2026-12-06)
