@@ -233,7 +233,14 @@ flowchart TB
     D --> P --> Q
 ```
 
-### 3.3 Target Release & Verification Gate (`v1.9.0`)
+### 3.3 Four Key Proposal 3 Upgrades (Locked Before Implementation)
+
+1. **Workspace-wide `RUSTC_WRAPPER` passthrough (not per-target `cargo rustc`):** Runs `RUSTC_WRAPPER=parseltongue-shim cargo check --workspace --all-targets` with `RUSTC_BOOTSTRAP=1` (works on the user’s **stable** `rustc`). External crates.io dependencies are zero-overhead passthroughs; only workspace member crates capture THIR/MIR, leveraging Cargo’s own parallelism, `OUT_DIR`, proc-macros, and incremental fingerprint cache.
+2. **Atomic per-crate shards in DuckDB:** Every shard is keyed by `(crate_name, build_config_key)`. A broken edit in crate `B` never wipes `rustc` shards for clean crates `A, C, D` (`evidence=rustc_mir` / `prior-build`); crate `B` receives a surgical `rust-analyzer` overlay shard (`evidence=ra-hir`, Level 2 = `unavailable`).
+3. **TursoDB + DuckDB only — directly agent-queryable `.duckdb`:** Typed `v2_edges` + `v2_build_coverage` tables in DuckDB with indexes on `(owner, relation)` and `(target, relation)` (TursoDB stays for `v1` compatibility only). Both Parseltongue CLI (`<10 ms`) and direct SQL queries work offline with zero compiler startup.
+4. **Single-call `impact` Function Impact Card (plus `pr-diff`):** One `<10 ms` offline query `impact --entity <KEY>` returns callers, callees, `?` → `From` chains, `Drop`/unwind cleanups, live lock guards across calls/`.await`, `dyn Trait` unsizes, and `evidence_source` in a single JSON payload.
+
+### 3.4 Target Release & Verification Gate (`v1.9.0`)
 
 - **Executable Spec:** [`A05A-Proposal-3-Executable-Specs.md`](./A05A-Proposal-3-Executable-Specs.md) (`REQ-RUST-001.1` through `REQ-RUST-010.1`).
 - **Verification Dataset:** Frozen Fixture 3 (`tokio-rs/mini-redis`, commit `3d93b42bc`) — 2,902 L1 calls + 138 `?` + 344 MIR lifecycle/guard/unsize rows + 3 broken-overlay cases.

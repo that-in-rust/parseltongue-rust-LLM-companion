@@ -63,9 +63,10 @@ flowchart TB
     end
 
     subgraph L3["L3 · Adapters (crates/parseltongue-v2-rustc-adapter)"]
-        A1["indexed_adjacency_store.rs<br/>V2IndexedAdjacencyStore (O(1) hash+btree indexes)"]
-        A2["rustc_thir_mir_collector.rs<br/>RustcThirMirCollector (THIR + MIR with spans)"]
-        A3["rust_analyzer_overlay.rs<br/>RustAnalyzerExternalOverlay (diagnostics + fault check)"]
+        A1["indexed_adjacency_store.rs<br/>V2IndexedAdjacencyStore (DuckDB typed tables + adjacency indexes + atomic per-crate shards)"]
+        A2["rustc_thir_mir_collector.rs<br/>RustcThirMirCollector (external rustc binary + RUSTC_WRAPPER workspace passthrough)"]
+        A3["rust_analyzer_overlay.rs<br/>RustAnalyzerExternalOverlay (external rust-analyzer lsif + diagnostics)"]
+        A4["e2e_query_cli_runner.rs<br/>Offline CLI: search · callees · callers · impact · implicit-try · live-guards · unwind-cleanup · vtable-unsize"]
     end
 
     A1 --> T2
@@ -87,14 +88,14 @@ flowchart TB
 | `REQ-RUST-005.1` | `test_match_fixture3_drop_unsize` | integration (oracle parity) | Exact site-for-site equality for `implicit_drop`, `unwind_cleanup`, `vtable_unsize` | 307 / 307 exact |
 | `REQ-RUST-006.1` | `test_exclude_released_guard_calls` | integration (negative + positive) | 33 `live_guard_at_call`, 4 `negative_guard_released_before_call`, 0 false `notify_one` | 37 / 37 exact, 0 FP |
 | `REQ-RUST-007.1` | `test_verify_broken_overlay_truthfulness` | integration (live `rustc` + RA) | 5 `otel` `inactive_code` regions + `B1`/`B2`/`B3` fault parity with `broken-overlay-cases.json` | 3 / 3 fault cases exact |
-| `REQ-RUST-009.1` | `test_execute_end_to_end_cli_apis` | E2E integration | Index Fixture 3 → persist → offline `search`, `callees`, `callers`, `implicit-try`, `live-guards` JSON + exit codes | 100% offline JSON |
+| `REQ-RUST-009.1` | `test_execute_end_to_end_cli_apis` | E2E integration | Index Fixture 3 → persist DuckDB → offline `search`, `callees`, `callers`, `impact`, `implicit-try`, `live-guards` JSON + exit codes | 100% offline JSON |
 | `REQ-RUST-008.1` | `cargo fmt --check && cargo clippy -D warnings && cargo test` | quality gate | All tests green, zero clippy warnings, zero `unsafe`/`unwrap`/`expect` | 100% pass |
 
 ---
 
 ## 5. Implementation Plan (STUB → RED → GREEN → REFACTOR)
 
-Tracked in `docs/d01-phase-20261205/journal/002-proposal2-v2-adapter-tdd.md`:
+Tracked in `docs/d01-phase-20261205/journal/002-proposal3-v19-tdd.md`:
 1. **Phase 1 (STUB):** Add `v2_graph_row_records` in `parseltongue-core-row-types`, `v2_adjacency_query_port` in `parseltongue-table-store-traits`, and new crate `crates/parseltongue-v2-rustc-adapter` with `todo!()` stubs; verify `cargo check --workspace`.
 2. **Phase 2 (RED):** Write all 7 Four-Word tests in `crates/parseltongue-v2-rustc-adapter/tests/fixture3_parity_checks.rs` loading the frozen Fixture 3 expected datasets; run `cargo test -p parseltongue-v2-rustc-adapter` and confirm 7/7 RED.
 3. **Phase 3 (GREEN):** Implement `V2IndexedAdjacencyStore`, `RustcThirMirCollector`, and `RustAnalyzerExternalOverlay` with idiomatic functional Rust (iterators, `Option`/`Result` combinators, typed `thiserror` errors, zero `unwrap`/`expect`); iterate until 7/7 GREEN.
