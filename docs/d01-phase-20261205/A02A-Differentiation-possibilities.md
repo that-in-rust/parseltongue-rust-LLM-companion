@@ -60,3 +60,32 @@ The advantage is not "only control flow" or "only data flow." It is moving up th
 3. **Level 3 · Data flow ("If I change this value, what else is affected?")** — which sites write a field vs. read it, which values depend on an input, which callers' behavior changes when a conversion changes. Flowistry computes this on `rustc` MIR + borrowck facts, but only as a one-off compiler run rather than a persisted whole-repo graph.
 
 **Where Parseltongue wins:** persist **Level 1** (exact Rust structure from `rust-analyzer`) plus the highest-value **Level 2 & 3** facts (invisible execution paths and impact from `rustc_plugin`) into one durable graph an agent can query in milliseconds.
+
+---
+
+## Entry 2026-12-06 (3) · Flowistry deep dive (philosophy & 6 new differentiation candidates `22`–`27`)
+
+Shallow-cloned [`willcrichton/flowistry`](https://github.com/willcrichton/flowistry) (currently tracking `rustc_plugin = "=0.15.0-nightly-2026-05-01"`) and inspected `crates/flowistry/src/{infoflow,mir}`, `crates/flowistry_ide/src/{focus,decompose}`, and `crates/flowistry_ifc/src/analysis.rs`.
+
+### Flowistry's core philosophy (4 pillars)
+
+1. **Modular information flow through ownership (PLDI 2022):** In C/Java/Python, mutation/alias analysis requires whole-program pointer analysis that blows up on huge codebases. In Rust, ownership and `&` vs. `&mut` give a **sound, local, modular upper bound** without reading callee bodies (`crates/flowistry/src/infoflow/mutation.rs`: `ModularMutationVisitor` classifies mutations as `MutationStatus::Definitely` vs. `MutationStatus::Possibly`).
+2. **Lifetimes as free points-to analysis:** Instead of building a separate alias engine, Flowistry harvests `rustc` borrowck/Polonius `RegionVid` loans (`crates/flowistry/src/mir/aliases.rs`: `GatherBorrows`, `Aliases::compute_loans`) to map references to places.
+3. **Focus as cognitive pruning:** Flowistry is built around *fading out* everything irrelevant to a focal variable (`flowistry_ide/src/focus/`). For coding agents, that same primitive is **context pruning** — returning only the exact byte spans that affect or depend on a target place instead of a whole 400-line function.
+4. **One MIR information-flow engine powering 3 distinct tools:** `focus` (backward/forward slices + direct influence), `decompose` (`flowistry_ide/src/decompose/`: connected components + graph cuts to split giant functions into cohesive chunks), and `ifc` (`flowistry_ifc/src/analysis.rs`: trait-driven taint/policy checking via `implements_trait`).
+
+### Documented Flowistry blind spots that Parseltongue can explicitly improve on
+
+- **Interior mutability (`Arc<Mutex<T>>`, `RwLock`, `RefCell`, `Atomic*`):** Lifetimes do not link cloned `Arc` handles, so Flowistry's README explicitly warns it cannot tell that `*x.lock() = 1` mutates `y = x.clone()`.
+- **Single-function & nested-body ceiling:** Flowistry analyzes one MIR body at a time (closures and `async` blocks are split from enclosing functions) and throws results away outside an IDE session instead of persisting cross-crate summaries.
+
+### 6 new Flowistry-inspired differentiation candidates (`22`–`27`)
+
+| # | Candidate | What the agent / engineer asks | Why it beats Codebase Memory MCP & Flowistry | Engine |
+|---|---|---|---|---|
+| **22** | **Agent context-pruning slices (`focus` for LLMs)** | *"Give me only the lines in this 500-line `execute()` function that affect or depend on `self.buffer`."* | MCP returns whole functions; Flowistry only highlights inside VS Code on demand. Persisted backward/forward slices + direct-influence spans cut agent context bloat and wrong edits. | `rustc_plugin` (MIR + borrowck) |
+| **23** | **Modular `Definitely` vs. `Possibly` mutation graph** | *"Which callers definitely mutate `self.state` vs. only pass `&mut` vs. only read `&self`?"* | Uses Rust's ownership rules (`MutationStatus::Definitely` / `Possibly`) to scale modularly to 10M LOC without whole-program alias explosion — and upgrades `a02` candidate `12` with explicit certainty tiers. | `ra-hir` (rough `&mut` tier) + `rustc_plugin` (exact MIR) |
+| **24** | **Interior-mutability escape & hidden-mutation tracker** | *"Which `&self` methods secretly mutate state through `UnsafeCell` / `Mutex` / `Atomic*`, and which `Arc::clone` handles can observe it?"* | Turns Flowistry's #1 documented blind spot into a first-class safety edge (`possibly_mutated_via_interior_mutability`) for concurrent Tokio / DataFusion / runtime code. | `ra-hir` (`UnsafeCell` transitivity) + `rustc_plugin` |
+| **25** | **Trait-driven policy / taint flow (`flowistry_ifc` for infra)** | *"Can an `UntrustedFrame` or `RawSql` value reach an `unsafe` block or `StorageWrite` without passing through a `Validated` type?"* | Generalizes `flowistry_ifc`'s marker-trait flow check (`Secure` → `Insecure`) into a persisted, queryable security/invariant graph across a workspace. | `rustc_plugin` (MIR + trait check) |
+| **26** | **Automatic giant-function decomposition (`decompose` for refactoring agents)** | *"How can I safely split this 400-line Rust function into helper functions, and what variables cross each cut?"* | Borrows `flowistry_ide/src/decompose/` (dependency graph + connected components + min-cut) as a deterministic `suggest-split` query for refactoring agents. | `rustc_plugin` (MIR) |
+| **27** | **Persisted per-function input→output/`&mut` summaries (cross-crate flow)** | *"If I change parameter `policy` in crate A, which outputs or `&mut` buffers in crate C can change?"* | Solves Flowistry's single-function ceiling by persisting compact per-function summary edges (computed modularly via ownership) and composing them across crates in Parseltongue's graph. | `rustc_plugin` (per-body summaries) + Parseltongue graph |
