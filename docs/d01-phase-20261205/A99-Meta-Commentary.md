@@ -146,3 +146,4 @@ Independent adversarial review ([Ultra review session](https://app.devin.ai/sess
 - [A02A-Differentiation-possibilities.md](A02A-Differentiation-possibilities.md) — Append-only research log of candidates `13`–`41` and ecosystem engine precedent.
 - [A03-Architecture-Proposals.md](A03-Architecture-Proposals.md) — Shared `v1.8.1` baseline and Proposal 1 (`rustc`-first base + `rust-analyzer` surgical live overlay).
 - [A04-Fixture-3-Verification-Dataset-Strategy.md](A04-Fixture-3-Verification-Dataset-Strategy.md) — Target-dataset-first strategy for Fixture 3 (`tokio-rs/mini-redis`).
+- [A05-Risks-And-Broken-Code-Behavior.md](A05-Risks-And-Broken-Code-Behavior.md) — Broken-codebase behavior matrix (typos, syntax/type/borrowck errors) and `v2.0` risk register (`R1`–`R10`).
