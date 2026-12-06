@@ -1375,10 +1375,19 @@ impl<'a> CrateSyntaxProjectionState<'a> {
                 })
                 .map(|path| path.to_string_lossy().into_owned())
                 .find(|path| self.projection_source_file_rows.contains_key(path));
+            let Some(selected) = selected else {
+                if self.projection_unit_record_value["unit_build_script_present"]
+                    .as_bool()
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                return Err(build_name_projection_error(format!(
+                    "StageInputMissingError: module {name}"
+                )));
+            };
             return self.visit_namespace_source_file(
-                &selected.ok_or_else(|| {
-                    build_name_projection_error(format!("StageInputMissingError: module {name}"))
-                })?,
+                &selected,
                 &child,
                 file.source_legacy_order_prefix
                     .iter()

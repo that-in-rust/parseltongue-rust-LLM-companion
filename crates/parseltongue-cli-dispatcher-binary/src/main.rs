@@ -392,6 +392,17 @@ fn run_persisted_syntax_stage(
                 .iter()
                 .filter(|p| Path::new(&relocation.restore_workspace_disk_path(p)).is_file())
                 .collect();
+            let unit_key = read_required_json_string(&request, "unit_compilation_identity_key")?;
+            let has_build_script = units
+                .get(unit_key)
+                .and_then(|unit| unit["unit_build_script_present"].as_bool())
+                .unwrap_or(false);
+            if existing.is_empty() && has_build_script {
+                eprintln!(
+                    "stage=source-closure-skip reason=build_script unit={unit_key} candidates={candidates:?}"
+                );
+                continue;
+            }
             if existing.len() != 1 {
                 return Err(build_pipeline_stage_error(format!(
                     "WorkspaceNotCompilingError: source closure expected one file, found {}: {candidates:?}",

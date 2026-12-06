@@ -172,6 +172,7 @@ fn restore_source_byte_offset(offset: ra_ap_syntax::TextSize, removed: &[usize])
 }
 
 fn normalize_cfg_source_tokens(source: &str) -> Result<String, StoreBackendFailureError> {
+    let source = source.replace("\r\n", "\n");
     let parsed = ast::Expr::parse(&format!("cfg!({source}\n)"), Edition::Edition2024);
     if !parsed.errors().is_empty() {
         return Err(build_syntax_stage_failure(format!(

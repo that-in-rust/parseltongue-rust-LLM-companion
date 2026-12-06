@@ -89,7 +89,7 @@ impl DuckdbAnalysisStoreAdapter {
             .and_then(|config| config.with("autoload_known_extensions", "false"))
             .and_then(|config| config.with("allow_community_extensions", "false"))
             .and_then(|config| config.with("threads", "2"))
-            .and_then(|config| config.with("preserve_insertion_order", "false"))
+            .and_then(|config| config.with("preserve_insertion_order", "true"))
             .map_err(|error| StoreBackendFailureError {
                 error_context_detail_text: error.to_string(),
             })?;
