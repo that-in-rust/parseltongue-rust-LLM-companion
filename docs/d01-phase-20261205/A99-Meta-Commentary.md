@@ -58,9 +58,27 @@ Direct inspection of `rust-analyzer` (`crates/hir-def/src/expr_store/lower.rs` a
 
 Because real systems engineers and coding agents spend most of a refactor in a red-build state, assume the workspace as a whole does **not** compile at query time:
 
-- **Base layer (`rustc` from the last green CI/local build):** Owns exact **Level 2** (`Drop`, `async fn`, `.await` live lock guards, panic-unwind order, `?` → `From`, `dyn Trait` vtables) for the ~95%+ of crates untouched by the current edit, plus any edited crate whose only errors are borrow-checker errors (where `rustc` still finishes typeck and MIR).
-- **Live overlay (`rust-analyzer` on dirty/broken files):** Owns live **Level 1** (generics, traits, macros, `Deref`, `#[cfg]`) even when syntax or imports are broken, plus best-effort `?` → `From` when types resolve.
-- **Honest gap on the actively broken function itself:** If a function fails before `rustc` MIR (syntax/macro/type error), Parseltongue does **not** fake Level 2 with inaccurate `ra-mir` drops (which conflate moved values with dropped values and reject all `async fn` bodies). It serves the last green build tagged `prior-build` (or `stale` if invalidated by a signature/impl change) or reports `unavailable` until the crate compiles.
+| Part of the broken workspace | What `rustc` CAN give you | What `rustc` CANNOT give you | How Parseltongue handles it |
+|---|---|---|---|
+| **Untouched crates (~95%+ of repo)** | **Full Level 1 + Level 2** from the last green build (`Drop`, `async fn`, `.await` guards, unwinds, `?` → `From`, `dyn Trait` vtables) | Nothing fresh if a dirty upstream crate changed a trait/signature | Serve the last green `rustc` snapshot; flag edges affected by a dirty signature/impl as `stale / invalidated`. |
+| **Broken crate with only borrow-checker errors** | **Full Level 2 MIR** (`Drop`, `.await` live locals, `?` → `From`, `layout_of`) — borrowck runs *after* those | Monomorphization / `dyn Trait` vtables | Run `rustc` through MIR; mark vtable/codegen facts `prior-build` or `unavailable`. |
+| **Broken crate with a type error in 1 function** | Typeck + MIR for every *other* valid function in that crate | Reliable MIR for that 1 broken function, plus downstream crates waiting on it | Use `rust-analyzer` live for **Level 1**; tag that function's Level 2 facts `prior-build` or `unavailable`. |
+| **Broken crate with syntax / macro / import errors** | **Nothing** for that crate or crates downstream of it | Everything | **`rust-analyzer` carries live Level 1** across the broken files; Level 2 falls back honestly to `prior-build` / `unavailable` instead of faking it. |
+
+### Engine responsibility: `rustc`-first base truth + `rust-analyzer` surgical overlay
+
+If you are willing to invest in compiler integration, **make `rustc` the primary source of truth for BOTH Level 1 and Level 2 on every green build** — do not split clean builds across two different type checkers:
+
+| Responsibility | Engine | Why |
+|---|---|---|
+| **Authoritative Level 1 + Level 2 base snapshot** (calls, generics, traits, proc macros, `#[cfg]`, `?` → `From`, move-aware `Drop` & unwinds, `async fn` `.await` guards, `layout_of`, `effective_visibilities`, closed-world `dyn Trait` vtables) | **`rustc`** (`rustc_plugin` / `RUSTC_WRAPPER` on green CI or local builds) | One ground-truth type/trait/MIR engine eliminates `rust-analyzer`-vs-`rustc` identity drift, aligns directly with `a01-objective.md`, and piggybacks on CI `cargo check` that teams already run. |
+| **Dirty / broken-file live overlay** (when syntax, imports, or types fail before `rustc` MIR) | **`rust-analyzer`** (`ra_ap_hir`, tagged `unbuilt`) | `rustc` stops on broken syntax/imports; `rust-analyzer` keeps Level 1 navigation alive on the 1–5% of files actively being edited. |
+| **Editable macro-origin token mapping** | **`rust-analyzer`** (`hir-expand` / `descend_into_macros`) | `rustc` spans inside heavy macros often collapse to call-site spans; `rust-analyzer` maps expanded tokens back to editable macro-argument bytes. |
+| **Cold / uncompiled repos & foreign `#[cfg]` targets** (e.g., inspecting Windows/ARM branches on Linux without cross-compiling) | **`rust-analyzer`** | Lets an agent navigate Level 1 before a full build or cross-toolchain is available. |
+
+**Two real heavy-lifting costs of `rustc`-first (plan for them upfront):**
+1. **Toolchain coupling (`rustc_private`):** Keep the `rustc` extractor thin (~1–2K LOC) behind Parseltongue's version-neutral graph schema so toolchain upgrades only touch one adapter crate, never the store or query CLI.
+2. **Cross-engine entity identity:** Key both `rustc` (`DefId`) and `rust-analyzer` (`hir` IDs) by `(crate_name, canonical_item_path, relative_file_path, byte_span)` so the live `rust-analyzer` overlay cleanly overrides or invalidates the `rustc` base snapshot.
 
 ---
 
