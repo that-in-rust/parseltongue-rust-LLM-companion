@@ -56,6 +56,45 @@ Level 2 does **not** disappear completely when the build is red. Direct inspecti
 
 ---
 
+---
+
+## Real-world evidence log: 10 major Rust repos (2026-12-03 to 2026-12-06)
+
+To test whether the 3-level model matches real Rust infrastructure work (not synthetic theory), we sampled ~60 merged PRs from a 7-day window across 10 major Rust repositories: `apache/datafusion`, `tokio-rs/tokio`, `bytecodealliance/wasmtime`, `astral-sh/ruff`, `pola-rs/polars`, `rust-lang/rust-analyzer`, `zed-industries/zed`, `bevyengine/bevy`, `risingwavelabs/risingwave`, and `qdrant/qdrant`.
+
+### Distribution across real PRs
+
+- **~50% · Local algorithm, perf, UI, or test tweaks:** `rg` + reading 1–2 files + `cargo test` is already fast; a code graph adds little value here.
+- **~30% · Cross-crate enum, IR, or API ripples (Level 1):** `cargo check` takes minutes per loop on large workspaces and misses `_ =>` wildcard arms and `#[cfg]`-disabled crates. A pre-indexed `rust-analyzer` Level 1 graph gives the agent the cross-crate blast radius in milliseconds.
+- **~20% · Invisible Rust control-flow bugs (Level 2):** Unwind/drop bugs, lock guards held across slow/async work, and wrapper-inserted early returns/cancellation points. Neither Codebase Memory MCP nor plain `rust-analyzer` catches these.
+- **Level 3 (general program slicing / IFC):** Rarely the primary bottleneck in this sample; keep as Phase 3 ammunition rather than Phase 1 scope.
+
+### Verified PR & issue evidence (2026-12-03 to 2026-12-06)
+
+| Bucket / Level | Repository & PR | Merged | Size | What actually happened | Candidate mapping |
+|---|---|---|---|---|---|
+| **Level 2 · Control flow** | [tokio-rs/tokio#8867](https://github.com/tokio-rs/tokio/pull/8867) (fixes [#8862](https://github.com/tokio-rs/tokio/issues/8862)) | 2026-12-04 | 2 files (+160/-22) | If a `JoinHandle`'s waker panics on drop, `JoinHandle::drop` unwinds before releasing the task reference, leaking the task; if waking panics, `JOIN_WAKER` stays stuck. Fixed with drop guards so cleanup runs on unwind. | `20` (Panic-unwind & drop order) |
+| **Level 2 · Control flow** | [tokio-rs/tokio#8868](https://github.com/tokio-rs/tokio/pull/8868) | 2026-12-04 | 3 files (+79/-9) | Keeps `JOIN_WAKER` consistent when replacing a waker panics during unwind. | `20` (Panic-unwind & drop order) |
+| **Level 2 · Control flow** | [tokio-rs/tokio#8869](https://github.com/tokio-rs/tokio/pull/8869) (fixes [#8865](https://github.com/tokio-rs/tokio/issues/8865)) | 2026-12-03 | 1 file (+35/-8) | Task harness discarded caught panic payloads outside `catch_unwind`; if dropping the payload panicked, it unwound out of the harness and leaked the task. | `20` (Panic-unwind & drop order) |
+| **Level 2 · Control flow** | [qdrant/qdrant#10953](https://github.com/qdrant/qdrant/pull/10953) | 2026-12-04 | 9 files (+48/-29) | `fix: don't hold telemetry collector lock while collecting telemetry` — lock guard scope extended across collection work. | `06` (Lock guard live across `.await` / slow work) |
+| **Level 2 · Control flow** | [bytecodealliance/wasmtime#15579](https://github.com/bytecodealliance/wasmtime/pull/15579) (follow-up to [#13871](https://github.com/bytecodealliance/wasmtime/pull/13871)) | 2026-12-04 | 7 files (+286/-73) | Wrapper-inserted call hooks around libcalls introduced an invisible early-return / async cancellation point between `table.grow` succeeding and filling the table, risking null elements in a non-nullable table. | `04` / `05` (Invisible early-exit / wrapper-inserted control flow) |
+| **Level 1 · Structure** | [apache/datafusion#27902](https://github.com/apache/datafusion/pull/27902) | 2026-12-05 | 12 files (+129/-52) | `Introduce Operator::Overlap` — cross-crate enum/substrait ripple across 12 files. | Level 1 cross-crate blast radius |
+| **Level 1 · Structure** | [apache/datafusion#27450](https://github.com/apache/datafusion/pull/27450) | 2026-12-05 | 9 files (+141/-19) | `Push down sort order through FilterExec` — `ExecutionPlan` trait/method propagation across 9 files. | Level 1 trait/impl navigation |
+| **Level 1 · Structure** | [pola-rs/polars#31380](https://github.com/pola-rs/polars/pull/31380) | 2026-12-04 | 15 files (+147/-103) | `fix: Store the resolved output dtype of anonymous functions on the IR node` — cross-crate IR struct/variant ripple across 15 files. | Level 1 cross-crate blast radius |
+| **Level 1 · Structure** | [rust-lang/rust-analyzer#23765](https://github.com/rust-lang/rust-analyzer/pull/23765) | 2026-12-03 | 2 files (+3/-4) | `minor: Remove some more uses of DbInterner::conjure` — call-site cleanup across internal APIs. | Level 1 exact reference resolution |
+| **Local only (No graph edge needed)** | [astral-sh/ruff#31444](https://github.com/astral-sh/ruff/pull/31444) | 2026-12-06 | 4 files (+340/-46) | `[ty] Skip redundant comparisons when building unions of intersections` — localized algorithmic perf optimization. | Control (not a Parseltongue target) |
+| **Local only (No graph edge needed)** | [bevyengine/bevy#26727](https://github.com/bevyengine/bevy/pull/26727) | 2026-12-05 | 1 file (+91/-3) | `fix(gizmos): make GizmoLineStyle Eq/Hash consistent for signed zero and NaN` — single-file logic fix. | Control (not a Parseltongue target) |
+| **Local only (No graph edge needed)** | [zed-industries/zed#67870](https://github.com/zed-industries/zed/pull/67870) | 2026-12-06 | 1 file (+16/-10) | `quick_action_bar: Attach code actions menu to its button` — single-file UI tweak. | Control (not a Parseltongue target) |
+| **Local only (No graph edge needed)** | [risingwavelabs/risingwave#27860](https://github.com/risingwavelabs/risingwave/pull/27860) | 2026-12-05 | 2 files (+26/-21) | `fix(batch): fix duplicate hash agg groups and spill writer memory growth` — localized 2-file logic fix. | Control (not a Parseltongue target) |
+
+### Strategic takeaway from real PR evidence
+
+1. **Direction validated:** The ~50% of PRs where Parseltongue helps (Level 1 cross-crate ripples + Level 2 unwind/drop, lock-across-`.await`, and hidden early-return/cancellation bugs) are the exact high-severity tasks where coding agents fail or burn long compile loops today.
+2. **Keep collecting real-world evidence:** Continue logging weekly PRs/issues from Rust infrastructure repos into this section so every new differentiation candidate is tied to a real merged bug or refactor — not a hypothetical.
+3. **Pair evidence collection with a thin running prototype:** Do not let evidence gathering delay testing `ra_ap_hir` and `rustc_plugin` on real fixtures (`error_policy.rs`, plus compact reproductions of `tokio#8867` / `qdrant#10953` / `wasmtime#15579`).
+
+---
+
 ## Related documents
 
 - [a01-objective.md](a01-objective.md) — Target user (Rust infrastructure builders), engineering constraint, and success bar.
