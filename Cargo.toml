@@ -2,17 +2,8 @@
 members = [
     "crates/parseltongue-core-row-types",
     "crates/parseltongue-table-store-traits",
-    "crates/parseltongue-turso-store-adapter",
-    "crates/parseltongue-duckdb-analysis-adapter",
-    "crates/parseltongue-crate-graph-loader",
-    "crates/parseltongue-syntax-span-extractor",
-    "crates/parseltongue-stage-worker-scheduler",
-    "crates/parseltongue-cli-dispatcher-binary",
-    "crates/parseltongue-port-macro-expander",
-    "crates/parseltongue-macro-span-records",
-    "crates/parseltongue-graph-dataset-loader",
-    "crates/parseltongue-graph-query-commands",
     "crates/parseltongue-v2-rustc-adapter",
+    "crates/parseltongue-cli-dispatcher-binary",
 ]
 exclude = ["test-fixtures"]
 resolver = "3"
@@ -28,6 +19,3 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
-
-[patch.crates-io]
-ra_ap_span = { path = "crates/parseltongue-macro-span-records" }

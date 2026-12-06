@@ -39,24 +39,28 @@ fn load_jsonl(path: &Path) -> Vec<Value> {
 fn fixture3_level1_targets() -> Vec<RustcBuildTargetSpec> {
     vec![
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "lib".to_string(),
             target_name: None,
             build_config_label: "default:lib".to_string(),
         },
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "bin".to_string(),
             target_name: Some("mini-redis-cli".to_string()),
             build_config_label: "default:bin:mini-redis-cli".to_string(),
         },
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "bin".to_string(),
             target_name: Some("mini-redis-server".to_string()),
             build_config_label: "default:bin:mini-redis-server".to_string(),
         },
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec!["otel".to_string()],
             target_kind: "bin".to_string(),
             target_name: Some("mini-redis-server".to_string()),
@@ -68,18 +72,21 @@ fn fixture3_level1_targets() -> Vec<RustcBuildTargetSpec> {
 fn fixture3_try_targets() -> Vec<RustcBuildTargetSpec> {
     vec![
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "lib".to_string(),
             target_name: None,
             build_config_label: "default:lib".to_string(),
         },
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "bin".to_string(),
             target_name: Some("mini-redis-cli".to_string()),
             build_config_label: "default:bin:mini-redis-cli".to_string(),
         },
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "bin".to_string(),
             target_name: Some("mini-redis-server".to_string()),
@@ -91,12 +98,14 @@ fn fixture3_try_targets() -> Vec<RustcBuildTargetSpec> {
 fn fixture3_mir_targets() -> Vec<RustcBuildTargetSpec> {
     vec![
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "lib".to_string(),
             target_name: None,
             build_config_label: "default:lib".to_string(),
         },
         RustcBuildTargetSpec {
+            package_name: None,
             features: vec![],
             target_kind: "bin".to_string(),
             target_name: Some("mini-redis-server".to_string()),
