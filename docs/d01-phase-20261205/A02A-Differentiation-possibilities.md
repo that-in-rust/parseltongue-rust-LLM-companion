@@ -36,3 +36,27 @@ These are **new possibilities beyond items 01–12 in [a02-differentiation-point
 | Editable token-origin mapping through macros | Yes (`hir-expand` + `ide/expand_macro.rs`) | Weak (expansions lose easy edit-target ergonomics) |
 | Custom `Deref`, closure captures, `unsafe` spans, variance, basic `const` eval | Yes — fast, mature, works on live code | Authoritative confirmation per build |
 | Implicit `?` reverse impact (`04`), `dyn Trait` closed-world unsizing (`18`), MIR panic-unwind drop order (`20`), per-suspension `.await` live locals (`06`), `effective_visibilities` (`rustc_privacy/src/lib.rs:1780-1880`), authoritative `layout_of` (`07`) | Incomplete or unavailable | **Yes — `rustc` is the only authoritative source** |
+
+---
+
+## Entry 2026-12-06 (2) · Ecosystem precedent (Flowistry, `rustc_plugin`, `cargo-modules`) and the 3-level meta-pattern
+
+### What existing Rust tools actually built on
+
+| Tool | What it computes | Engine used | Lesson for Parseltongue |
+|---|---|---|---|
+| [Flowistry](https://github.com/willcrichton/flowistry) | Information flow, program slicing, control dependencies | **`rustc`** (`rustc_driver` + MIR + Polonius `BodyWithBorrowckFacts`) | Did not use `rust-analyzer`. Dataflow and control-dependency slicing require MIR and borrow-checker facts. |
+| [Aquascope](https://github.com/cognitive-engineering-lab/aquascope), Paralegal, Argus | Ownership/permissions, interprocedural policy, trait debugging | **`rustc`** (`rustc_plugin` + `rustc_utils`) | Same lab built [`rustc_plugin`](https://github.com/cognitive-engineering-lab/rustc_plugin) to wrap Cargo + `rustc_driver` cleanly (pinned to a nightly, actively maintained). |
+| [`cargo-modules`](https://github.com/regexident/cargo-modules/) & [`rust-analyzer-modules`](https://crates.io/crates/rust-analyzer-modules) | Module trees, item dependency graphs, orphan files | **`rust-analyzer`** (`ra_ap_hir` + `ra_ap_ide`) | Proves embedding `ra_ap_hir` works in production for structural/item dependency graphs (not control flow or dataflow). |
+| [`scip-rust`](https://github.com/scip-code/scip-rust) & [`source-mesh`](https://crates.io/crates/source-mesh) | Offline symbol/reference index & folder dependency graphs | **`rust-analyzer scip`** | Maintainers note SCIP support is limited (misses external deps unless vendored; no MIR or implicit edges). |
+| [Crabviz](https://github.com/chanhx/crabviz) | Interactive call graphs | **Live LSP** (`rust-analyzer` in VS Code) | Tied to an active IDE session; limited to standard LSP call hierarchy. |
+
+### The 3-level meta-pattern (plain English)
+
+The advantage is not "only control flow" or "only data flow." It is moving up three levels of what a programmer needs to know before editing Rust, and persisting the answers so an agent can query them without recompiling:
+
+1. **Level 1 · Structure ("What is connected to what?")** — which function a call hits (`Wrapper<u8>::new` vs. `Wrapper<u16>::new`), what a proc macro generated, what a custom `Deref` points to. Codebase Memory MCP guesses this from text; `rust-analyzer` (`ra_ap_hir`) solves it accurately.
+2. **Level 2 · Control flow ("What runs, in what order, including invisible steps Rust adds?")** — which error converter runs behind `?`, which `Drop` cleanup runs on return or panic unwind, whether a lock guard is still held across `.await`. Neither Codebase Memory MCP nor plain `rust-analyzer` editor references surface most of this; `rustc` (`rustc_plugin` + MIR) knows it.
+3. **Level 3 · Data flow ("If I change this value, what else is affected?")** — which sites write a field vs. read it, which values depend on an input, which callers' behavior changes when a conversion changes. Flowistry computes this on `rustc` MIR + borrowck facts, but only as a one-off compiler run rather than a persisted whole-repo graph.
+
+**Where Parseltongue wins:** persist **Level 1** (exact Rust structure from `rust-analyzer`) plus the highest-value **Level 2 & 3** facts (invisible execution paths and impact from `rustc_plugin`) into one durable graph an agent can query in milliseconds.
