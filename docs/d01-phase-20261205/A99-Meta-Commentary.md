@@ -1,14 +1,14 @@
 # A99 · Meta-Commentary: The 3-Level Model of Rust Code Navigation
 
-*A mental model for where Parseltongue beats Codebase Memory MCP, plain `rust-analyzer`, and one-off compiler tools like Flowistry.*
+*A strategy for testing where a saved Rust graph helps a systems programmer review a change.*
 
 ---
 
 ## The core insight
 
-The question is not *"should we do control flow or data flow?"* Every question a Rust systems programmer (or coding agent) asks before editing a large codebase sits on one of **three levels**. Most tools stop at Level 1 or compute Levels 2–3 on demand and throw the result away.
+A physical-plan maintainer reviewing a memory-accounting change needs to know which execution paths share a reservation and which test exercises each path. Start with the invariant the maintainer owns and the edit they intend. Structure, control flow and data flow describe the evidence a particular answer needs.
 
-**Parseltongue's bet:** persist **Level 1** (exact Rust structure) **plus the highest-value Level 2 and Level 3 facts** (invisible execution paths and value impact) into **one durable graph an agent can query in milliseconds without recompiling.**
+**Parseltongue’s bet** is that a reviewer can make a better decision from a saved build: follow an affected path to an editable source line, exclude a plausible lookalike, and identify the remaining test obligation. Start with structure (Level 1) and one implicit operation (Level 2). General value slicing (Level 3) stays deferred.
 
 ---
 
@@ -24,19 +24,19 @@ The question is not *"should we do control flow or data flow?"* Every question a
 
 ## Why the 3-level lens clarifies the competitive map
 
-- **Codebase Memory MCP** = *Guessed Level 1* (fast, polyglot, persistent, unreliable on deep Rust).
-- **Plain `rust-analyzer` (human LSP)** = *Exact Level 1* (mature, works on broken code, but ephemeral, cursor-centric, and blind to most of Level 2 & 3).
+- **Codebase Memory MCP 0.12.1** found all three `ScopeGuard::with_strategy` constructor links that Parseltongue missed. Inside the destructor, Parseltongue retained four call sites and MCP’s outbound method trace returned none. Both outcomes belong in the regression suite. [Measured comparison](../critique01/rust-graph-implementation-comparison.md)
+- **Plain rust-analyzer 1.90.0** separated both `Wrapper::new` definitions in forward and reverse LSP queries on the explicit single-crate fixture, including a redirected call in an unsaved buffer. MCP merged the definitions. Exact callers here are an editor parity test. [Paired implementation fixture](a02-differentiation-points.md#02-find-the-callers-of-this-implementation-not-everything-with-its-name)
 - **Flowistry / Aquascope / Paralegal** = *On-demand Level 2 & 3* (compiler-truth MIR + borrowck facts, but slow per-query and not a durable whole-repo navigation graph).
-- **Parseltongue (Agent LSP)** = *Persistent Level 1 + selective Level 2 & 3*, tagged by build configuration (`rev`, `target`, `features`), source span, and evidence source (`ra-hir` vs. `rustc`), with explicit typed uncertainty whenever a fact cannot be proven statically.
+- **Parseltongue today** serves saved search, callers and callees. The production loader asks `rustc` for cfg and sysroot information. The pinned compiler checks in Fixture 2 supply expected answers independently. A compiler-backed producer and live RA overlay are proposed. [Production loader](../../crates/parseltongue-crate-graph-loader/src/lib.rs) · [Fixture 2](../../test-fixtures/fixture-2/README.md)
 
 ---
 
 ## How this governs what we build (and in what order)
 
-1. **Never rebuild Level 1 by hand.** Use `rust-analyzer`'s semantic crates (`ra_ap_hir` / `ra_ap_ide`) to own Level 1 across clean and broken code, and persist the graph so multi-hop and cross-build queries (`01`, `02`, `03`, `05`, `07`, `13`–`16`) run in milliseconds.
+1. **Use existing Rust semantics.** Capture declarations from `rustc` for the indexed build. Use RA for live edits and editable macro origins. Measure both coverage and query latency through the published CLI.
 2. **Differentiate decisively at Level 2.** Start with **`04` (implicit `?` error-policy reverse impact)** — the first verified case where *both* Codebase Memory MCP and plain `rust-analyzer` `find_references` fail — then expand selectively to MIR drops (`01`/`20`), `.await` live locals (`06`), and closed-world `dyn Trait` unsizing (`18`) via `rustc_plugin`.
 3. **Add Level 3 surgically, one maintainer decision at a time.** Do not build a general-purpose whole-program dataflow engine upfront. Promote a Level 3 query (such as field writes `12`, `Send`/`Sync` breakage `17`, or variance `21`) only when it passes the [a02 delivery gates](a02-differentiation-points.md#delivery-and-promotion-gates) against both MCP and `rust-analyzer` + source search.
-4. **Degrade honestly when code does not compile.** When a build is red mid-edit, Level 1 *plus* the `rust-analyzer`-backed subset of Level 2 (normal-return `Drop` cleanup and implicit `?` error conversions) stay live per valid function body. Compiler-only Level 2/3 facts (`.await` suspension locals, panic-unwind drop order, closed-world `dyn Trait` vtables, borrowck dataflow) either cite the last green build (labelled `prior-build`) or report `unavailable` until the crate compiles again — never silently pretending a syntax guess is compiler-verified.
+4. **Report what survives an unbuilt edit.** Record the producer (`rustc` or RA), input revision or buffer digest, and freshness separately. When RA can justify only the `FromResidual` step at `?`, show that step and mark the concrete converter unknown. An older compiler answer keeps its build identity.
 
 ---
 
@@ -56,14 +56,14 @@ Direct inspection of `rust-analyzer` (`crates/hir-def/src/expr_store/lower.rs` a
 
 ### Operating model: always assume the workspace is broken mid-edit
 
-Because real systems engineers and coding agents spend most of a refactor in a red-build state, assume the workspace as a whole does **not** compile at query time:
+Support queries during a refactor even when the current workspace fails to compile. A diagnostic category alone cannot establish which compiler queries completed. Record coverage by crate, body and fact kind.
 
 | Part of the broken workspace | What `rustc` CAN give you | What `rustc` CANNOT give you | How Parseltongue handles it |
 |---|---|---|---|
-| **Untouched crates (~95%+ of repo)** | **Full Level 1 + Level 2** from the last green build (`Drop`, `async fn`, `.await` guards, unwinds, `?` → `From`, `dyn Trait` vtables) | Nothing fresh if a dirty upstream crate changed a trait/signature | Serve the last green `rustc` snapshot; flag edges affected by a dirty signature/impl as `stale / invalidated`. |
-| **Broken crate with only borrow-checker errors** | **Full Level 2 MIR** (`Drop`, `.await` live locals, `?` → `From`, `layout_of`) — borrowck runs *after* those | Monomorphization / `dyn Trait` vtables | Run `rustc` through MIR; mark vtable/codegen facts `prior-build` or `unavailable`. |
-| **Broken crate with a type error in 1 function** | Typeck + MIR for every *other* valid function in that crate | Reliable MIR for that 1 broken function, plus downstream crates waiting on it | Use `rust-analyzer` live for **Level 1**; tag that function's Level 2 facts `prior-build` or `unavailable`. |
-| **Broken crate with syntax / macro / import errors** | **Nothing** for that crate or crates downstream of it | Everything | **`rust-analyzer` carries live Level 1** across the broken files; Level 2 falls back honestly to `prior-build` / `unavailable` instead of faking it. |
+| **Untouched crate** | Facts captured in its last indexed build | Freshness after a dependency changes | Reuse a fact when its build inputs still match. Invalidate downstream claims affected by a changed signature or impl. |
+| **Borrow-check error** | Type or MIR facts collected before the failure | Guaranteed post-elaboration drops, coroutine layout or codegen | Publish only the stages the pinned compiler actually completed, with partial coverage. |
+| **Type error in one body** | Independently recovered facts for other bodies, where available | Complete crate-wide reverse lookup | Use the live overlay for supported sites. Include missing bodies in the query’s coverage. |
+| **Syntax, macro or import error** | Earlier indexed build and any independently completed units | Fresh facts requiring the missing input | Ask RA for recoverable live definitions. Label historical answers and report unresolved sites. |
 
 ### Engine responsibility: `rustc`-first base truth + `rust-analyzer` surgical overlay
 
@@ -71,14 +71,14 @@ If you are willing to invest in compiler integration, **make `rustc` the primary
 
 | Responsibility | Engine | Why |
 |---|---|---|
-| **Authoritative Level 1 + Level 2 base snapshot** (calls, generics, traits, proc macros, `#[cfg]`, `?` → `From`, move-aware `Drop` & unwinds, `async fn` `.await` guards, `layout_of`, `effective_visibilities`, closed-world `dyn Trait` vtables) | **`rustc`** (`rustc_plugin` / `RUSTC_WRAPPER` on green CI or local builds) | One ground-truth type/trait/MIR engine eliminates `rust-analyzer`-vs-`rustc` identity drift, aligns directly with `a01-objective.md`, and piggybacks on CI `cargo check` that teams already run. |
-| **Dirty / broken-file live overlay** (when syntax, imports, or types fail before `rustc` MIR) | **`rust-analyzer`** (`ra_ap_hir`, tagged `unbuilt`) | `rustc` stops on broken syntax/imports; `rust-analyzer` keeps Level 1 navigation alive on the 1–5% of files actively being edited. |
+| **Authoritative Level 1 + Level 2 base snapshot** | Pinned `rustc` callback on the actual crate invocation | Capture selected declarations from type checking, conditional cleanup from elaborated MIR, and suspension locals from coroutine analysis. Collect concrete instances and vtable evidence from a code-generating build. `cargo check` alone cannot establish which instances were generated, and a vtable site cannot establish the receiver of a particular request. [Drop elaboration](https://rustc-dev-guide.rust-lang.org/mir/drop-elaboration.html) · [Monomorphization](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) |
+| **Dirty / broken-file live overlay** | `rust-analyzer` (`ra_ap_hir`, tagged `unbuilt`) | Resolve what the current buffers and their crate configuration support. Missing imports, generated inputs or macro expansion may leave a site unknown. |
 | **Editable macro-origin token mapping** | **`rust-analyzer`** (`hir-expand` / `descend_into_macros`) | `rustc` spans inside heavy macros often collapse to call-site spans; `rust-analyzer` maps expanded tokens back to editable macro-argument bytes. |
 | **Cold / uncompiled repos & foreign `#[cfg]` targets** (e.g., inspecting Windows/ARM branches on Linux without cross-compiling) | **`rust-analyzer`** | Lets an agent navigate Level 1 before a full build or cross-toolchain is available. |
 
 **Two real heavy-lifting costs of `rustc`-first (plan for them upfront):**
 1. **Toolchain coupling (`rustc_private`):** Keep the `rustc` extractor thin (~1–2K LOC) behind Parseltongue's version-neutral graph schema so toolchain upgrades only touch one adapter crate, never the store or query CLI.
-2. **Cross-engine entity identity:** Key both `rustc` (`DefId`) and `rust-analyzer` (`hir` IDs) by `(crate_name, canonical_item_path, relative_file_path, byte_span)` so the live `rust-analyzer` overlay cleanly overrides or invalidates the `rustc` base snapshot.
+2. **Cross-engine entity identity.** Compiler and RA IDs belong to their own snapshots. Match a declaration using its crate/build identity, owner, source digest, range and expansion origin. An edit can shift a byte range or add an impl in another file. If the correspondence is ambiguous, leave it unmatched.
 
 ---
 
@@ -118,6 +118,16 @@ Independent adversarial review ([Ultra review session](https://app.devin.ai/sess
 4. **Strict go/no-go trial before expanding scope:** Time-box **Candidate `04` (reverse impact of an error conversion)** through the published CLI on `error_policy.rs` (return implicit `?` and explicit `map_err`, exclude `bypass`, query offline), then run the held-out pinned Parquet case (answer withheld: all 3 I/O sites, exclude explicit EOF branch) against Codebase Memory MCP + source and `rust-analyzer` + search on the same build. Fund the next query **only if** Parseltongue recovers a missed site or reaches the verified answer faster after accounting for index cost.
 
 ---
+
+## Testing the review decision
+
+**Can the CLI answer one change-impact question?** Freeze Candidate 04’s expected sites before indexing. In the three-reader fixture, changing only the converter from `Retry` to `Corrupt` changes the implicit reader and the explicit callback. The third reader constructs its own error. MCP found a usage edge for the explicit callback. RA navigated from `?` to `Try::branch`. Neither tested lookup returned the implicit site from the concrete converter. The product test starts at that converter and requires both affected sites, their different explanations, and the correct exclusion from an offline query. [Fixture and acceptance criteria](a02-differentiation-points.md#first-implementation-ticket-a-reproducible-04-acceptance-fixture)
+
+**Does the answer survive the patch?** Save the proposed edit, exact declaration, supporting sites, build and scope searched. “Only caller in these crates” can become false when another file adds a caller, even if every saved site is unchanged. On the next revision, re-query that scope. A comment that shifts the call should preserve the claim with an updated span. Adding a second caller should contradict it and show the new site. If a crate is missing, report incomplete coverage. This is a proposed regression for reverse lookup.
+
+**Would a maintainer use it again?** Use DataFusion #27994 to rehearse the review. The new tests exercised hash partitioning with `Int64` and `Utf8View`. A reviewer asked about range partitioning, dictionary or nested columns, and the all-rows-to-one-partition shortcut. On one pinned pre-fix file, MCP already found the shared helper and traced it back to `partition_iter`. A useful answer must distinguish the paths that call the helper from one that returns the batch whole, cite each line, and identify which case still needs a test. A source trace alone cannot establish peak heap usage or that a test executed a branch. This retrospective has no matched Parseltongue timing. [Upstream review](https://github.com/apache/datafusion/pull/27994#discussion_r4795477048) · [Pre-fix hash and range paths](https://github.com/apache/datafusion/blob/914c122b03fde281811747acfb7abad07753cc6d/datafusion/physical-plan/src/repartition/mod.rs#L1250-L1315)
+
+**Proposed adoption gate.** Recruit three subsystem maintainers with two previously unseen reviews each. Withhold the fix and test answer. Alternate tool order against their normal `rg` + RA workflow and MCP plus source. Record missed paths, false assurances, setup cost, time to a verified decision, and any change to the review or test. Expand the backlog only if at least two maintainers independently choose the tool again and name a case they would have missed or a test they changed. The fixture and retrospective train the evaluation and stay out of those six reviews.
 
 ## Related documents
 
