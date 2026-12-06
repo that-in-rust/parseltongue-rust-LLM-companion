@@ -1,0 +1,15 @@
+{
+  "fixture": "fixture-3",
+  "name": "tokio-rs/mini-redis",
+  "repository": "https://github.com/tokio-rs/mini-redis",
+  "commit_sha": "3d93b42bc363220f85af4fc9e1bebd35b588a4a3",
+  "commit_date": "2026-04-15 11:28:32 +0200",
+  "crate_version": "0.4.1",
+  "license": "MIT",
+  "source_dir": "test-fixtures/fixture-3/mini-redis",
+  "src_rust_file_count": 20,
+  "src_total_lines": 3635,
+  "cargo_toml_sha256": "6ab3fe0a05aed0f910c502887eb90cd157c6ae25a12350b629b18d72d4ecc5fc",
+  "src_tree_sha256": "ccc6091c3de11aae431857ad844847f0823a8e1d7ecd72ecaf69c452ad94b5fd",
+  "strategy_doc": "docs/d01-phase-20261205/A04-Fixture-3-Verification-Dataset-Strategy.md"
+}
