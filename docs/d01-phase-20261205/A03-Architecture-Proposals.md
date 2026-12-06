@@ -126,3 +126,54 @@ Aligned with [a01-objective.md](a01-objective.md) and [A99-Meta-Commentary.md](A
 1. **Spike 1 — Candidate `04` offline CLI gate:** Build the minimal `parseltongue-rustc-mir-collector` capturing implicit `?` (`Try::branch` → `FromResidual` → concrete `From::from`) and explicit `map_err` edges, persist into the existing store, and pass the frozen `error_policy.rs` + held-out Parquet acceptance test offline through the CLI.
 2. **Spike 2 — Indexed query reader + PR-review invariants:** Replace the full-table load-and-sort in `duckdb-dataset-row-reader.rs`, add generalized live-guard-at-call/`.await` (`36`) and panic-unwind `Drop` edges (`39`), and add the patch-survival regression.
 3. **Pilot gate (before expanding backlog):** Run the 3-maintainer × 2-unseen-review pilot defined in [A99-Meta-Commentary.md](A99-Meta-Commentary.md#testing-the-review-decision). Expand to the full `ra-hir-live-overlay` and remaining Level 1/2 backlog only if maintainers independently choose Parseltongue again.
+---
+
+## Proposal 2 · Hardened Out-of-Tree `rustc` Driver + External `rust-analyzer` Overlay + Indexed `v2` Adjacency Store
+
+*Derived directly from rubber-duck debugging Proposal 1 against the live Parseltongue codebase via `codebase-memory-mcp` and the frozen Fixture 3 (`tokio-rs/mini-redis`) oracle (2026-12-06).*
+
+### 2.1 What changed from Proposal 1 (6 concrete fixes)
+
+| # | Proposal 1 assumption | Flaw uncovered by `codebase-memory-mcp` / `rustc` | Proposal 2 fix |
+|---|---|---|---|
+| **1** | Swap `duckdb-dataset-row-reader.rs` for indexed lookups | `GraphQueryRowSourcePort::read_graph_query_rows` (`crates/parseltongue-table-store-traits/src/graph-query-row-source-port.rs:24-26`) forces returning `Vec<GraphQueryNodeRecord>` + `Vec<GraphQueryEdgeRecord>` (entire graph in RAM). DB indexes save **0 ms** until the trait changes. | Introduce a new indexed adjacency port (`GraphAdjacencyQueryPort`: `find_nodes`, `outgoing_edges(src, kinds)`, `incoming_edges(dst, kinds)`) and migrate `call-graph-walk-traversal` + `entity-search-ranking-rules` directly to it. |
+| **2** | Add `parseltongue-rustc-mir-collector` as a workspace crate | `rustc_private` requires nightly/bootstrap + dynamic linking against toolchain-specific `librustc_driver.so`. Putting it inside the main workspace breaks stable `cargo build --release` and cross-platform single-binary releases. | Isolate the compiler collector as an **out-of-tree standalone binary** (`parseltongue-rustc-driver`, invoked via `RUSTC_WRAPPER`), communicating via a versioned per-crate JSONL/binary stream into the stable CLI/store. |
+| **3** | Extract generic instantiations + L2 in one `cargo check` pass | `cargo check` (`--emit=metadata`) produces THIR + elaborated MIR (`?`, `Drop`, unwind, `MutexGuard`, `Unsize`), **not** cross-crate codegen monomorphization. | Extract concrete `GenericArgs` from `TypeckResults` at every call site during `cargo check` (distinguishing `Wrapper<u8>` vs. `Wrapper<u16>` without waiting for codegen). |
+| **4** | Extend existing `parseltongue-core-row-types` structs in-place | `HldEdgeResolutionValue` has **139** inbound refs, `StageTableStorePort` **82**, `CrateCompilationUnitKey` **54**; and `GraphQueryDatasetInfo` assumes a single `run_generation_digest_value` with no `build_config_key` or per-crate coverage. Mutating v1 types in-place causes a 48.6K-LOC ripple. | Freeze v1 row types untouched; add a **clean parallel `v2` schema module** (`v2_graph_records`) with `build_config_key`, `evidence_source`, and `DefPathHash` identity; delete v1 crates in one sweep after parity passes. |
+| **5** | Embed `ra_ap_hir` (~1K LOC) for dirty files only | `ra_ap_hir` cannot typecheck a single dirty file without loading `Cargo.toml`, sysroot, transitive deps, and matching `proc-macro-srv` into Salsa (heavy RAM + ABI coupling). | Drive the **user's installed `rust-analyzer` binary** over LSP/CLI (as proven in Fixture 3) for dirty-file Level 1 navigation, macro origins, and `inactive_code` `#[cfg]` diagnostics — zero `ra_ap_*` compile bloat or `proc-macro-srv` ABI drift. |
+| **6** | Target `itoa` + `error_policy.rs` + 3 external PRs first | Fixture 3 (`tokio-rs/mini-redis`, commit `3d93b42bc`) is now frozen with **2,902 L1 rows + 138 `?` rows + 344 MIR rows + 3 broken-overlay cases** and a 9/9 passing `check.py`. | Target **Fixture 3 (`mini-redis`)** directly for Slices 1–3, keeping Fixtures 1 & 2 (`itoa`) as leaf regression and `error_policy.rs` as the first PR-review smoke test. |
+
+---
+
+### 2.2 Proposal 2 Architecture
+
+```mermaid
+flowchart TB
+    subgraph Producers["Thin, Decoupled Producers (Zero v1 SQL/Syntax Coupling)"]
+        R["parseltongue-rustc-driver<br/>(out-of-tree RUSTC_WRAPPER)<br/>THIR + TypeckResults + Elaborated MIR"]
+        RA["External rust-analyzer binary<br/>(LSP / CLI overlay)<br/>Dirty files, macro origins, inactive #[cfg]"]
+    end
+
+    subgraph Store["Single Indexed v2 Graph Store (Typed Columns, Bulk Per-Crate Write)"]
+        S["v2_nodes + v2_edges + v2_build_coverage<br/>Indexes: (src, kind), (dst, kind), (file, byte_start)<br/>Parallel to frozen v1 tables"]
+    end
+
+    subgraph Query["Offline Query Layer (<10 ms, Zero Compiler Invocation)"]
+        P["GraphAdjacencyQueryPort<br/>find_nodes / outgoing_edges / incoming_edges"]
+        Q["entity-search · forward-callees · reverse-callers<br/>pr-diff · implicit-try · live-guards · unwind-audit"]
+    end
+
+    R -- "Per-crate versioned rows<br/>(evidence=rustc)" --> S
+    RA -- "Dirty/unbuilt overlay<br/>(evidence=ra-hir)" --> S
+    S --> P --> Q
+```
+
+---
+
+### 2.3 Delivery sequence (Fixture-3-First)
+
+1. **Slice 1 — Indexed `v2` store + Level 1 + `?` → `From` against Fixture 3:** Add parallel `v2_graph_records` + `GraphAdjacencyQueryPort` + out-of-tree `parseltongue-rustc-driver` matching `test-fixtures/fixture-3/expected-dataset/l1-calls-and-items.jsonl` (2,902 rows) and `l2-implicit-try.jsonl` (138 rows), plus `error_policy.rs` smoke test.
+2. **Slice 2 — Level 2 MIR invariants + `pr-diff` against Fixture 3:** Match `l2-drop-guards-vtables.jsonl` (344 rows: `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`, and all 4 `negative_guard_released_before_call` exclusions).
+3. **Slice 3 — External `rust-analyzer` broken-workspace overlay:** Match `broken-overlay-cases.json` (`B1` syntax, `B2` type `E0308`, `B3` borrowck `E0382`), verifying untouched crates retain `rustc` facts while broken bodies report `ra-hir` + `l2_status=unavailable`.
+4. **Retire `v1`:** Once Fixtures 1, 2, and 3 pass on `v2`, delete the 48.6K LOC v1 SQL/syntax crates in a single clean PR.
+
