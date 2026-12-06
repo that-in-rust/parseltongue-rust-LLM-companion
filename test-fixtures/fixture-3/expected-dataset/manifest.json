@@ -1,0 +1,74 @@
+{
+  "cargo_lock_sha256": "1077aac1cfaa59bc0c37b8c62c0d9b8c65a768b8de85c9741d4b389ed018a773",
+  "cargo_toml_sha256": "6ab3fe0a05aed0f910c502887eb90cd157c6ae25a12350b629b18d72d4ecc5fc",
+  "commit_sha": "3d93b42bc363220f85af4fc9e1bebd35b588a4a3",
+  "crate_version": "0.4.1",
+  "datasets": {
+    "broken-overlay-cases.json": {
+      "cases": 3,
+      "sha256": "45d1534071e630f12340170c9588660a29e1c3ce2c00c0524b1ba191fa06f716"
+    },
+    "l1-calls-and-items.jsonl": {
+      "rows": 2902,
+      "sha256": "18a7cc6653844c2f89388c72380103bb6af0444e1aa83efccc79819ee736fda5"
+    },
+    "l2-drop-guards-vtables.jsonl": {
+      "rows": 344,
+      "sha256": "4f0e9b51ed6ce21ec0ef1f6a206b9fc1544afae4f40545d6226640f104ddd6c2"
+    },
+    "l2-implicit-try.jsonl": {
+      "rows": 138,
+      "sha256": "9110631a7814a6a1485263f009e6209ceb544ebb5011d379ac62032db97056e8"
+    }
+  },
+  "fixture": "fixture-3",
+  "name": "tokio-rs/mini-redis",
+  "repository": "https://github.com/tokio-rs/mini-redis",
+  "rust_analyzer_crosscheck": {
+    "lsif_document_count": 144,
+    "lsif_edge_count": 14604,
+    "lsif_vertex_count": 11399,
+    "otel_inactive_regions": [
+      "at crate mini_redis_server, file src/bin/server.rs: WeakWarning RaLint(\"inactive_code\", WeakWarning) from LineCol { line: 14, col: 0 } to LineCol { line: 16, col: 26 }: code is inactive due to #[cfg] directives: feature = \"otel\" is disabled",
+      "at crate mini_redis_server, file src/bin/server.rs: WeakWarning RaLint(\"inactive_code\", WeakWarning) from LineCol { line: 17, col: 0 } to LineCol { line: 19, col: 42 }: code is inactive due to #[cfg] directives: feature = \"otel\" is disabled",
+      "at crate mini_redis_server, file src/bin/server.rs: WeakWarning RaLint(\"inactive_code\", WeakWarning) from LineCol { line: 20, col: 0 } to LineCol { line: 22, col: 45 }: code is inactive due to #[cfg] directives: feature = \"otel\" is disabled",
+      "at crate mini_redis_server, file src/bin/server.rs: WeakWarning RaLint(\"inactive_code\", WeakWarning) from LineCol { line: 23, col: 0 } to LineCol { line: 28, col: 2 }: code is inactive due to #[cfg] directives: feature = \"otel\" is disabled",
+      "at crate mini_redis_server, file src/bin/server.rs: WeakWarning RaLint(\"inactive_code\", WeakWarning) from LineCol { line: 58, col: 0 } to LineCol { line: 93, col: 1 }: code is inactive due to #[cfg] directives: feature = \"otel\" is disabled"
+    ],
+    "rust_analyzer_version": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)"
+  },
+  "rustc_version": [
+    "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "binary: rustc",
+    "commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a",
+    "commit-date: 2026-11-09",
+    "host: x86_64-unknown-linux-gnu",
+    "release: 1.100.0",
+    "LLVM version: 23.1.5"
+  ],
+  "src_file_sha256": {
+    "src/bin/cli.rs": "27d5ed3e86ecfb8284208de749904e1291a3b42b9f2b371b74048511ebce6d29",
+    "src/bin/server.rs": "7e051f965abdd3b0b43206f8a80eddf2989bd04b4d45ca958eb9d094b06cb1ca",
+    "src/clients/blocking_client.rs": "95a31548e230f7a4261d78040c4e4ff16259d083ca28cace6f3d741b8732c544",
+    "src/clients/buffered_client.rs": "b2c8ba3834a40d77dfea80a0e1432b39c5fc249eecb3f2de403859978f9d29d7",
+    "src/clients/client.rs": "cdf5436efd6cd5198e4b5feb89dc1a05803f1aca166ea27ae36850f9b01c58e2",
+    "src/clients/mod.rs": "3b764992c939bf3230578bd8a9f3332bde8f00e21d735ee6d1c5df5255f2b831",
+    "src/cmd/get.rs": "8741d49d5ce3fbc2bac77a65115a9d0d1d3201bd8359341ab9a08bdaa10c733b",
+    "src/cmd/mod.rs": "aa5cba95c4796e5ad8f3028c0ff43510a42b0eac8558078dd735682818d1b870",
+    "src/cmd/ping.rs": "933aa2989976c180294527fe308925af4247695c6d18bb3090134d5c5cd9da87",
+    "src/cmd/publish.rs": "590056de85569a0fc64260a97435e3504985f4bac7fef89cd7f260455beff6ca",
+    "src/cmd/set.rs": "9691d0287ef84096b0a2ca525a3f10db7b3f65af1116636d31d7814576e825cf",
+    "src/cmd/subscribe.rs": "0ce4157cf8919f025aebbc0a7a8f280ff241d338f1d92b2c608e401b09e2f10d",
+    "src/cmd/unknown.rs": "fc2eb2c620ee928d7a3761192c8e09e2b7995e1b6f1193ecd2ca1b0d82db6006",
+    "src/connection.rs": "27cbca440dd79d095b42801db49b2835b8175386c181c2b0f718f594da26fd03",
+    "src/db.rs": "f42f9dae74de01394de6c2471101c22cbfe27d5f0282ac9144620ec70adc02fd",
+    "src/frame.rs": "b0e00edf693935a3c1474e9b693cb257868cf4121c0f61014c10d1fd26c150d5",
+    "src/lib.rs": "693a6d114e8a41fe36c9c1e434a44284a03e9641797c2f5fd3568ab8c30da0d4",
+    "src/parse.rs": "de6f5fd03f2d56c965cd48adb2adb7efb3728c31bee60ce63fefd4a7c53e8caf",
+    "src/server.rs": "fa167b058427fa716a6874568f5989153d3ac5d0a261485b2f6bcf957f503d4e",
+    "src/shutdown.rs": "411dfa5201b37c5627077ec7b55e68b0dabfaaa4596198f71bb19c2b031d56c4"
+  },
+  "src_rust_file_count": 20,
+  "src_tree_sha256": "ccc6091c3de11aae431857ad844847f0823a8e1d7ecd72ecaf69c452ad94b5fd",
+  "target_triple": "x86_64-unknown-linux-gnu"
+}

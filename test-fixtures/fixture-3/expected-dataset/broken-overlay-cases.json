@@ -1,0 +1,45 @@
+{
+  "cases": [
+    {
+      "case_id": "B1-syntax-error-server",
+      "expected_broken_file_evidence": "ra-hir",
+      "expected_l2_status_in_broken_file": "unavailable",
+      "expected_untouched_module_evidence": "prior-build",
+      "fault_kind": "syntax_error",
+      "ra_diagnostic_count": 3,
+      "rustc_error_codes": [],
+      "rustc_exit_code": 101,
+      "target_file": "src/server.rs",
+      "untouched_modules_must_retain_rustc_facts": true
+    },
+    {
+      "case_id": "B2-type-error-cmd-get",
+      "expected_broken_file_evidence": "ra-hir",
+      "expected_l2_status_in_broken_file": "unavailable",
+      "expected_untouched_module_evidence": "prior-build",
+      "fault_kind": "type_error",
+      "ra_diagnostic_count": 1,
+      "rustc_error_codes": [
+        "E0308"
+      ],
+      "rustc_exit_code": 101,
+      "target_file": "src/cmd/get.rs",
+      "untouched_modules_must_retain_rustc_facts": true
+    },
+    {
+      "case_id": "B3-borrowck-error-db",
+      "expected_broken_file_evidence": "ra-hir",
+      "expected_l2_status_in_broken_file": "partial_or_unavailable",
+      "expected_untouched_module_evidence": "prior-build",
+      "fault_kind": "borrowck_error",
+      "ra_diagnostic_count": 0,
+      "rustc_error_codes": [
+        "E0382"
+      ],
+      "rustc_exit_code": 101,
+      "target_file": "src/db.rs",
+      "untouched_modules_must_retain_rustc_facts": true
+    }
+  ],
+  "fixture": "fixture-3"
+}
