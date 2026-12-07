@@ -8,13 +8,6 @@
 
 **Engineering constraint:** keep the external-binaries-first architecture (`rustc` + `rust-analyzer` + DuckDB only; no `rustc_private` linking, no custom SQL name resolver, no new database engines). Always assume the workspace may be broken mid-edit: clean crates must never lose compiler truth when a sibling crate fails to compile, and missing Level 2 facts on broken bodies must stay explicitly typed as `unavailable`.
 
-## Phase 2 core deliverables
-
-- **Always-broken CLI truthfulness (`D02-01`):** Wire the external `rust-analyzer` overlay directly into `parseltongue index` so broken crates emit `evidence_source = ra-hir` Level 1 shards with `L2 = unavailable` while clean sibling crates retain `rustc_mir` / `prior-build` shards.
-- **Workspace-scale indexing (`D02-02`, `D02-04`, `D02-07`):** Move from per-target `cargo rustc` loops to workspace-wide `RUSTC_WRAPPER` passthrough, eliminate target shard-key collisions, improve entity-key ergonomics, and harden on 3–5 large real-world Rust workspaces (proc-macros, `build.rs`/`OUT_DIR`, multi-feature matrices).
-- **Zero-friction agent interface (`D02-05`, `D02-03`):** Expose the exact same offline DuckDB graph via a thin `parseltongue mcp` stdio server (`0.12 ms` in-process queries, zero shell boilerplate) alongside the CLI, and add `parseltongue pr-diff` to surface newly introduced live guards, unwind cleanups, and `?` conversions between base and head.
-- **Async & macro precision (`D02-08`, `D02-09`):** Distinguish lock guards live across `.await` suspension points from sync calls, and attach editable macro-call / `build.rs` origins to generated code.
-
 **Explicitly deferred:** Level 3 general dataflow (field-write vs. `&mut` read-only slices, Polonius slicing, taint flow) remains deferred until Phase 2's Level 1 + Level 2 agent loop is rock solid on large multi-crate workspaces.
 
 **Test of success:** a coding agent working on an unfamiliar, multi-crate systems Rust repo (including while a crate is mid-edit and failing to compile) uses Parseltongue to answer cross-crate impact, error-propagation, and lock-guard questions with zero wrong-target hallucinations and measurably fewer missed control-flow bugs than `codebase-memory-mcp` or grep — verified against frozen expected datasets before any claim is written.
