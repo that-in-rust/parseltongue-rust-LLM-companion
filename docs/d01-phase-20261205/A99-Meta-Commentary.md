@@ -139,6 +139,17 @@ Independent adversarial review ([Ultra review session](https://app.devin.ai/sess
 4. **Fixture 3 locked to real open-source `tokio-rs/mini-redis` (`3d93b42bc`, 20 files / 3,635 LOC):** Rejected `itoa` as a Level 2 fixture (leaf `no_std` crate with zero `?` chains, `Drop`/unwind, `async`, lock guards, proc macros, or `dyn Trait`) and rejected synthetic dummy crates in favor of a small, popular, real Tokio crate. Vendored cleanly at `test-fixtures/fixture-3/mini-redis/` (`SOURCE.json` + `A04-Fixture-3-Verification-Dataset-Strategy.md`, commit `83b318d84`): covers 87 `?` sites + 6 `impl From`, `impl Drop for DbDropGuard` + explicit `drop(state)` negative tests, 7 `Mutex::lock()` sites, `dyn Stream`/`dyn Error`, `tokio::select!`/`#[derive(Parser)]`, default vs. `--features otel` diff, and 3 scripted broken-workspace fault overlays.
 5. **Level 1 + Level 2 differentiation coverage audit (`a02` + `A02A`):** Level 1 + Level 2 delivers **34 of 41 candidates (~83%)**, including **100% of the PR-review wedge (`36`–`41`)** and **100% of the structural & invisible-control-flow wins over Codebase Memory MCP (`01`–`11`, `13`–`21`, `28`–`35`)**. Only 7 Flowistry dataflow items (`12`, `22`–`27`) are deferred to Level 3, and they plug into the same `rustc` MIR collector later.
 
+---
+
+## Positioning shift: Complementary Rust compiler addendum (2026-12-07)
+
+Instead of positioning Parseltongue head-on as *"we beat Codebase Memory MCP,"* frame it as **an addendum: "we do what tree-sitter code graphs (like Codebase Memory MCP) structurally can't do."**
+
+- **Zero rip-and-replace friction:** Teams already using `codebase-memory-mcp`, `gitnexus`, or `rg` for multi-language repo overview keep their existing workflow and add Parseltongue specifically when coding agents touch deep Rust.
+- **Structurally undeniable credibility:** Avoids the *"but they support 64 languages without Cargo"* objection. Tree-sitter literally cannot compute `rustc` THIR/MIR facts (`?` → `FromResidual`, move-aware `Drop`, panic-unwind cleanup, live `MutexGuard` across calls/`.await`, proc-macro expansion, and `#[cfg]` build matrices).
+- **Protects engineering focus:** Removes any pressure to build commodity polyglot overview features and keeps 100% of effort on the compiler-grounded Rust control-flow moat.
+- **Category-first headlines:** Anchor top-level messaging on the category (*"the Rust compiler layer tree-sitter code graphs can't compute"*) and name `codebase-memory-mcp` as the concrete example so the positioning stays durable as individual MCP tools evolve.
+
 ## Related documents
 
 - [a01-objective.md](a01-objective.md) — Target user (Rust infrastructure builders), engineering constraint, and success bar.
