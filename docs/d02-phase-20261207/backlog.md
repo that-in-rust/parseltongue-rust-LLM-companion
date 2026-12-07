@@ -8,6 +8,14 @@
 
 ---
 
+## Priority 0 · Known Bugs to Explore & Fix
+
+| ID | Bug | Root Cause / Observation | Candidate Fix & Proof |
+|---|---|---|---|
+| **D02-00** | **Linux release binary fails to start on Ubuntu 22.04 (glibc / `libstdc++` version mismatch)** | Same downloaded `parseltongue-linux-x86_64` binary fails on Ubuntu 22.04's built-in system libraries (too old) because `.github/workflows/release.yml` builds on `ubuntu-latest` (Ubuntu 24.04 / glibc 2.39 + newer `libstdc++` via bundled `libduckdb-sys`); supplying newer shared libraries alongside makes it start and index `mini-redis`. | Pin Linux release build runner to `ubuntu-22.04` (or `manylinux_2_28` container / static `libstdc++` + `libgcc`); verify `ldd` symbol floor (`<= GLIBC_2.35`) and clean startup on stock Ubuntu 22.04 without bundled `.so` overrides. |
+
+---
+
 ## Priority 1 · Close the Live CLI Gaps from `v1.9.0` (High Leverage, Low Risk)
 
 | ID | Idea | Why It Matters | Concrete Proof / Acceptance Signal |
