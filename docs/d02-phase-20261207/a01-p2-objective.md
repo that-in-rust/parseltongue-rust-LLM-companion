@@ -8,6 +8,6 @@
 
 **Engineering constraint:** keep the external-binaries-first architecture (`rustc` + `rust-analyzer` + DuckDB only; no `rustc_private` linking, no custom SQL name resolver, no new database engines). Always assume the workspace may be broken mid-edit: clean crates must never lose compiler truth when a sibling crate fails to compile, and missing Level 2 facts on broken bodies must stay explicitly typed as `unavailable`.
 
-**Explicitly deferred:** Level 3 general dataflow (field-write vs. `&mut` read-only slices, Polonius slicing, taint flow) remains deferred until Phase 2's Level 1 + Level 2 agent loop is rock solid on large multi-crate workspaces.
+**Explicitly not doing in Phase 2:** Diff-related workflows (`pr-diff` / multi-snapshot diff engines) are out of scope — Phase 2 focuses on a simple, fast, repeatedly-queried CLI that coding agents converse with directly. Level 3 general dataflow (field-write vs. `&mut` read-only slices, Polonius slicing, taint flow) also remains deferred until Phase 2's Level 1 + Level 2 agent loop is rock solid on large multi-crate workspaces.
 
 **Test of success:** a coding agent working on an unfamiliar, multi-crate systems Rust repo (including while a crate is mid-edit and failing to compile) uses Parseltongue to answer cross-crate impact, error-propagation, and lock-guard questions with zero wrong-target hallucinations and measurably fewer missed control-flow bugs than `codebase-memory-mcp` or grep — verified against frozen expected datasets before any claim is written.
