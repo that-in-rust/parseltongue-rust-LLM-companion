@@ -22,7 +22,7 @@ Rust’s standard library documents both parts of the test: dropping a [MutexGua
 Requirements: Codebase Memory MCP (filmed: 0.12.1), Parseltongue (1.9.0), Cargo/rustc (1.90.0 for the recording), Python 3, Bash, `jq`, and standard Unix utilities. No external Rust crates. From the checkout:
 
 ```sh
-python3 docs/demo01/replay.py --pt /absolute/path/to/parseltongue
+python3 docs/history/demo01/replay.py --pt /absolute/path/to/parseltongue
 ```
 
 The published example is exactly `Cargo.toml`, `src/main.rs`, `src/worker.rs`. Builds and the deliberately broken copy are made in scratch, not there. The script prints its run directory; raw tool JSON, filters, generated `Cargo.lock`, build outputs and the control copy stay there. For Unix socket path limits, use `--parent /short/writable/directory`. Version changes can alter compiler owner names and spans; the replay fails if the expected evidence is missing. An empty answer is never counted as proof of a release.
@@ -32,7 +32,7 @@ The published example is exactly `Cargo.toml`, `src/main.rs`, `src/worker.rs`. B
 On macOS with Pillow, `ffmpeg` (H.264/AAC) and the Samantha `say` voice installed:
 
 ```sh
-python3 docs/demo01/render.py docs/demo01/receipt.json /short/writable/render-cache --out ./demo01.mp4
+python3 docs/history/demo01/render.py docs/history/demo01/receipt.json /short/writable/render-cache --out ./demo01.mp4
 ```
 
 Rendering reads `story.json` and the actual replay receipt. The MP4 has ten chapters, narration and burned-in captions. A WebVTT file is also emitted alongside it. The existing mini-redis [59-second technical cut](../demo/README.md) is a separate, more detailed example.

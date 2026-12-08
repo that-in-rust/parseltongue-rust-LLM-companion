@@ -1,6 +1,6 @@
 # Differentiation Benchmark: Parseltongue `v1.9.0` vs. `codebase-memory-mcp 0.12.1`
 
-**Benchmark Target:** `tokio-rs/mini-redis` (pinned commit [`3d93b42bc363220f85af4fc9e1bebd35b588a4a3`](test-fixtures/fixture-3/mini-redis), 20 Rust files, 3,635 LOC — Fixture 3).  
+**Benchmark Target:** `tokio-rs/mini-redis` (pinned commit [`3d93b42bc363220f85af4fc9e1bebd35b588a4a3`](../../test-fixtures/fixture-3/mini-redis), 20 Rust files, 3,635 LOC — Fixture 3).
 **Tools Compared:**
 - **Parseltongue `v1.9.0`** — External `rustc` THIR/MIR + external `rust-analyzer` overlay → indexed DuckDB (`1.3 MB`, `< 1 ms` offline queries).
 - **`codebase-memory-mcp 0.12.1`** — Tree-sitter + C-LSP heuristic multi-language code graph MCP.

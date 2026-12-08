@@ -36,7 +36,7 @@ Start with [Parseltongue Versus Codebase Memory](parseltongue-versus-codebase-me
 |---|---|
 | Ranked proposals from this critique | [rust-navigation-coverage-backlog.md](rust-navigation-coverage-backlog.md) |
 | Decided and deferred graph-producer work | [BACKLOG-deferred-work-open-decisions.md](../graph-producer/BACKLOG-deferred-work-open-decisions.md) |
-| Runnable fixtures and their guides | [test-fixtures](../../test-fixtures/README.md) |
+| Runnable fixtures and their guides | [test-fixtures](../../../test-fixtures/README.md) |
 | Undecided product proposals from before this critique | [roadmap-2026](../../roadmap-2026/) |
 
 The backlog proposals here have not been copied into the graph-producer backlog. That file records decisions for the pinned `itoa` phase.

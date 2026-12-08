@@ -35,8 +35,8 @@ The compiler reports both where the evidence leads and where it ends.
 
 | Fixture | Contents | What a pass establishes |
 |---|---|---|
-| [Fixture 1](../../test-fixtures/fixture-1/README.md) | The original pinned `itoa` source and the frozen expected graph, written and source-checked by its author. | Parseltongue's output equals the original answer key. |
-| [Fixture 2](../../test-fixtures/fixture-2/README.md) | The same source type-checked by `rustc`, a saved inventory of 234 calls, an eight-site comparison, and a script compiling `u64` and `i16` callers. | The compiler reproduces the inventory and agrees with Fixture 1 on the eight sites. |
+| [Fixture 1](../../../test-fixtures/fixture-1/README.md) | The original pinned `itoa` source and the frozen expected graph, written and source-checked by its author. | Parseltongue's output equals the original answer key. |
+| [Fixture 2](../../../test-fixtures/fixture-2/README.md) | The same source type-checked by `rustc`, a saved inventory of 234 calls, an eight-site comparison, and a script compiling `u64` and `i16` callers. | The compiler reproduces the inventory and agrees with Fixture 1 on the eight sites. |
 
 Fixture 2 parses `-Zunpretty=thir-flat` output, a diagnostic format pinned for the experiment. More compiler runs on unchanged `itoa` cannot expose the generic constructor gap, because `itoa` has no constructor of that shape.
 

@@ -27,7 +27,7 @@ def main():
     pt = str(Path(pt).resolve())
     cbm = 'codebase-memory-mcp'
     tools = [run([pt, '--version']), run([cbm, '--version']), run(['rustc', '-V'])]
-    repo = Path(__file__).resolve().parents[2]
+    repo = run(['git', '-C', str(Path(__file__).resolve().parent), 'rev-parse', '--show-toplevel'])
     work = Path(tempfile.mkdtemp(prefix='pt-demo-', dir=args.work_parent)).resolve()
     print('Run directory:', work, flush=True)
     # Extract only tracked data, even if someone built in the fixture directory.

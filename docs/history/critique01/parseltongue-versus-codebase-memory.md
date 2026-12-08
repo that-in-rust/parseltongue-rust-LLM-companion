@@ -50,7 +50,7 @@ u128 formatter --> div_rem_1e16  ------> mulhi
                          crosses this boundary
 ```
 
-The standard-library question was different. Across four `Buffer` methods, MCP's project-only outbound traces returned three of eight selected caller/target pairs. All five absent targets belonged to Rust's `core` library. Parseltongue's declarations profile included those external targets. That tells us what sources were covered by these two runs; it is not a 3/8 Rust accuracy score. [Eight sites and the compiler comparison](../../test-fixtures/fixture-2/README.md).
+The standard-library question was different. Across four `Buffer` methods, MCP's project-only outbound traces returned three of eight selected caller/target pairs. All five absent targets belonged to Rust's `core` library. Parseltongue's declarations profile included those external targets. That tells us what sources were covered by these two runs; it is not a 3/8 Rust accuracy score. [Eight sites and the compiler comparison](../../../test-fixtures/fixture-2/README.md).
 
 Clarity was a separate experiment, not another name for MCP. Moving `div_rem_1e16` inside the module and making `mulhi` private left Clarity's file-to-file diagram byte-identical; all 11 upstream integration tests passed before and after. The same two files still depended on each other, but a different function crossed the boundary. There was no after-edit Parseltongue remap in that experiment.
 
@@ -70,7 +70,7 @@ Stronger check:
               compare the same call
 ```
 
-Fixture 1 freezes a human-checked `itoa` graph: 173 nodes and 686 relationship sites, including 197 calls. Fixture 2 independently asks a pinned compiler for its typed calls; the compiler's representation includes operations implicit in source.[3] It records 234 calls and checks eight selected sites exactly against Fixture 1. Swapping two targets left the totals unchanged but failed that check. Neither the difference in totals nor eight agreements is a whole-graph error rate. On this Mac we checked the saved records; we did not regenerate the pinned Linux compiler run. [Fixture guide](../../test-fixtures/fixture-2/README.md) / [exact comparison](../../test-fixtures/fixture-2/check.py#L111-L124).
+Fixture 1 freezes a human-checked `itoa` graph: 173 nodes and 686 relationship sites, including 197 calls. Fixture 2 independently asks a pinned compiler for its typed calls; the compiler's representation includes operations implicit in source.[3] It records 234 calls and checks eight selected sites exactly against Fixture 1. Swapping two targets left the totals unchanged but failed that check. Neither the difference in totals nor eight agreements is a whole-graph error rate. On this Mac we checked the saved records; we did not regenerate the pinned Linux compiler run. [Fixture guide](../../../test-fixtures/fixture-2/README.md) / [exact comparison](../../../test-fixtures/fixture-2/check.py#L111-L124).
 
 ## The four-day bet: same name, different definition
 

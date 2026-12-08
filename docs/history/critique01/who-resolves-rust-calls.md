@@ -34,7 +34,7 @@ During indexing    cargo metadata --offline  --> packages and dependencies
 In Fixture 2       rustc type-checks itoa    --> independent test answers
 ```
 
-The production [workspace loader](../../crates/parseltongue-crate-graph-loader/src/lib.rs#L137-L170) runs those metadata commands. They do not type-check the project's function bodies. In contrast, [Fixture 2](../../test-fixtures/fixture-2/README.md#L14-L33) deliberately type-checks a pinned build and compares eight selected sites against saved graph facts. That makes rustc a **judge of those answers**, not their production author. Importing compiler-resolved definitions into the product is a [proposal](compiler-grounded-graph-direction.md#L58-L75), not the path above.
+The production [workspace loader](../../crates/parseltongue-crate-graph-loader/src/lib.rs#L137-L170) runs those metadata commands. They do not type-check the project's function bodies. In contrast, [Fixture 2](../../../test-fixtures/fixture-2/README.md#L14-L33) deliberately type-checks a pinned build and compares eight selected sites against saved graph facts. That makes rustc a **judge of those answers**, not their production author. Importing compiler-resolved definitions into the product is a [proposal](compiler-grounded-graph-direction.md#L58-L75), not the path above.
 
 ## Why the choice matters: one click in scopeguard
 

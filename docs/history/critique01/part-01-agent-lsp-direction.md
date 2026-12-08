@@ -12,7 +12,7 @@ We can decisively beat Codebase Memory MCP on deep, complex Rust (Linux kernel R
 
 - **We caught the core trap.** Building a custom Rust resolver on syntax crates and validating it against one frozen crate (`itoa`, 488 lines, one plain inherent `impl Buffer`) created false confidence. The first outside crate (`scopeguard`) broke it on a basic generic inherent constructor (`impl<T, F, S> ScopeGuard<T, F, S>`).
 - **We found the real differentiation signal.** Preserving unresolved sites with exact byte spans and typed reasons (`ScopeGuard::drop`) beat Codebase Memory's empty method-level callee trace.
-- **We verified computationally that `rustc` removes the guesswork.** [Fixture 2](../../test-fixtures/fixture-2/README.md) confirmed that `rustc` already names both the resolved declaration (`with_strategy`, `Strategy::should_run`, `FnOnce::call_once`) and the caller-specific concrete instances (`u64` vs. `i16`).
+- **We verified computationally that `rustc` removes the guesswork.** [Fixture 2](../../../test-fixtures/fixture-2/README.md) confirmed that `rustc` already names both the resolved declaration (`with_strategy`, `Strategy::should_run`, `FnOnce::call_once`) and the caller-specific concrete instances (`u64` vs. `i16`).
 
 ### Where our own analysis is still weak
 

@@ -109,7 +109,7 @@
 
 ## Explicitly Out of Scope (Archived from `roadmap-20261203.md`)
 
-These ideas were archived in [`docs/history/roadmap-2026/roadmap-20261203.md`](../history/roadmap-2026/roadmap-20261203.md) because they dilute the **Rust LSP for coding agents** moat:
+These ideas were archived in [`docs/history/roadmap-2026/roadmap-20261203.md`](../roadmap-2026/roadmap-20261203.md) because they dilute the **Rust LSP for coding agents** moat:
 - **Wrapping `codebase-memory-mcp` for Python/TS/Java:** Introduces name-matched heuristic edges that contradict our compiler-grounded promise.
 - **GPUI desktop viewer for humans:** `rust-analyzer` + IDEs already serve humans; our leverage is making coding agents compiler-accurate.
 - **Two-machine-only target cap:** Already superseded by standalone 4-platform `v1.9.0` CI releases.

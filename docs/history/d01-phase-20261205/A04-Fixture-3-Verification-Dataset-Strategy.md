@@ -1,6 +1,6 @@
 # A04 · Fixture 3 Verification Dataset Strategy (`tokio-rs/mini-redis`)
 
-Target-dataset-first blueprint for freezing **Fixture 3** before writing the `v2.0` `rustc`-first + `rust-analyzer` live-overlay producer. Follows the same oracle-backwards discipline established in [Fixture 1](../../test-fixtures/fixture-1/README.md) and [Fixture 2](../../test-fixtures/fixture-2/README.md), extended to every Level 1, Level 2, and always-broken requirement in [`a01-objective.md`](./a01-objective.md).
+Target-dataset-first blueprint for freezing **Fixture 3** before writing the `v2.0` `rustc`-first + `rust-analyzer` live-overlay producer. Follows the same oracle-backwards discipline established in [Fixture 1](../../../test-fixtures/fixture-1/README.md) and [Fixture 2](../../../test-fixtures/fixture-2/README.md), extended to every Level 1, Level 2, and always-broken requirement in [`a01-objective.md`](./a01-objective.md).
 
 ---
 

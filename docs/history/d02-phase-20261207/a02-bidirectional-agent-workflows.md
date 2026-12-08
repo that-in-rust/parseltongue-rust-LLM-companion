@@ -1,6 +1,6 @@
 # Phase 2 · Bidirectional Agent Workflows (5-Command Protocol Simulation)
 
-**Lineage:** Synthesizes our earlier work in [`docs/critique01/part-01-agent-lsp-direction.md`](../critique01/part-01-agent-lsp-direction.md), [`part-02-user-segment-and-journey.md`](../critique01/part-02-user-segment-and-journey.md), [`REVIEW-A-20261201-agent-journeys-api.md`](../history/query-cli/reviews/REVIEW-A-20261201-agent-journeys-api.md), and the *"Resolver builds, LLM steers"* thesis.
+**Lineage:** Synthesizes our earlier work in [`docs/critique01/part-01-agent-lsp-direction.md`](../critique01/part-01-agent-lsp-direction.md), [`part-02-user-segment-and-journey.md`](../critique01/part-02-user-segment-and-journey.md), [`REVIEW-A-20261201-agent-journeys-api.md`](../query-cli/reviews/REVIEW-A-20261201-agent-journeys-api.md), and the *"Resolver builds, LLM steers"* thesis.
 
 ---
 
