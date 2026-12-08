@@ -170,6 +170,41 @@ Inspected `NebulaTris/archproof` (a human-facing architecture diagram skill cove
 - **Interactive HTML viewers, 7 diagram types, Figma/brand themes:** `archproof` serves human onboarding; Parseltongue is a Rust LSP for coding agents.
 - **Lightweight regex/AST Python scaffolding:** Our moat remains compiler-grounded `rustc` THIR/MIR + `rust-analyzer`.
 
+---
+
+## Broken-repository reality & architecture contrast (`v1.9.0`, 2026-12-08)
+
+### How Parseltongue differs from Codebase Memory MCP
+
+```text
+CODEBASE MEMORY MCP (reads the text you typed)
+==============================================================================
+  Rust source (.rs) --> Tree-sitter + name matching --> SQLite graph
+    - Fast polyglot overview (64 languages, no Cargo/rustc)
+    - Guesses targets by name: db.get() -> BlockingClient.get (wrong)
+    - Blind to compiler-inserted calls: for -> into_iter/next, ?, Drop,
+      panic unwind, live MutexGuard across calls/.await, proc-macros, #[cfg]
+
+PARSELTONGUE (saves what rustc actually compiles and runs)
+==============================================================================
+  Rust workspace (Cargo.toml + .rs)
+        |
+        +--> [Clean crates]  --> external `rustc` (THIR + MIR)
+        |                        L1 exact calls + L2 (?, Drop, unwind,
+        |                        live MutexGuard, dyn Trait unsizing)
+        |
+        +--> [Broken crates] --> external `rust-analyzer` overlay (D02-01)
+        |                        L1 best-effort (`ra-hir`), L2 `unavailable`
+        v
+  DuckDB (`v2_edges` + `v2_build_coverage`, indexed) --> offline CLI (<1 ms)
+```
+
+### Honest status on broken repositories (typos, syntax, type, or borrowck errors)
+
+- **Shipped `v1.9.0` CLI:** Does **not** yet fall back on broken crates. When a target fails `rustc`, `parseltongue index` records it in `targets_failed` and extracts no edges for that target. Clean sibling targets still index, **but** P0 bug **`D02-00b`** currently causes a total failure on an existing `--output` path to exit `0` and overwrite the prior good DB with an empty snapshot.
+- **Already built (library-level, not yet wired into CLI):** `crates/parseltongue-v2-rustc-adapter/src/rust_analyzer_overlay.rs` is implemented and tested against syntax/typo (`B1`), type (`B2` / `E0308`), and borrowck (`B3` / `E0382`) faults.
+- **Phase 2 target (`D02-00b` + `D02-01`):** Never overwrite a valid snapshot on build failure (preserve last good shard labeled `stale` / `prior-build`), fall back to external `rust-analyzer` for Level 1 (`evidence = ra-hir`) on the broken crate, and explicitly type Level 2 as `unavailable`.
+
 ## Related documents
 
 - [a01-objective.md](a01-objective.md) — Target user (Rust infrastructure builders), engineering constraint, and success bar.
