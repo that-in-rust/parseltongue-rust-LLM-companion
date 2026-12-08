@@ -1,0 +1,178 @@
+WEBVTT
+
+00:00:00.400 --> 00:00:02.452
+Imagine a workshop with one key.
+
+00:00:02.452 --> 00:00:05.677
+A customer takes it, then realizes their order is invalid.
+
+00:00:05.677 --> 00:00:07.436
+Who gives the key back?
+
+00:00:07.936 --> 00:00:09.906
+Our Rust service has one worker slot.
+
+00:00:09.906 --> 00:00:13.601
+If a bad job ties it up, even a healthy job has to wait.
+
+00:00:16.400 --> 00:00:18.173
+Here is the entire example.
+
+00:00:18.173 --> 00:00:19.650
+Cargo describes the project.
+
+00:00:19.650 --> 00:00:21.128
+Main sends the jobs.
+
+00:00:21.128 --> 00:00:23.196
+Worker decides whether to accept them.
+
+00:00:23.196 --> 00:00:24.969
+No outside services, no dependencies.
+
+00:00:25.469 --> 00:00:27.058
+Both jobs use the same slot.
+
+00:00:27.058 --> 00:00:29.101
+The first is invalid; the second is valid.
+
+00:00:29.101 --> 00:00:31.145
+The question is not why the first fails.
+
+00:00:31.145 --> 00:00:32.507
+It is what happens next.
+
+00:00:33.400 --> 00:00:36.141
+Try lock means take the slot if it is free.
+
+00:00:36.141 --> 00:00:37.387
+The ticket holds it.
+
+00:00:37.387 --> 00:00:39.878
+If the job is invalid, the worker returns early.
+
+00:00:40.378 --> 00:00:43.963
+Notice what is missing: nowhere does this function say release the slot.
+
+00:00:43.963 --> 00:00:46.996
+Should a reviewer ask the author to add that line?
+
+00:00:51.400 --> 00:00:52.978
+Start with Codebase Memory.
+
+00:00:52.978 --> 00:00:56.766
+This command traces one step in both directions from the worker.
+
+00:00:56.766 --> 00:00:59.922
+It correctly finds the caller: main calls run job.
+
+00:01:00.422 --> 00:01:02.862
+Zero outgoing calls are recorded in this trace.
+
+00:01:02.862 --> 00:01:05.302
+That does not mean nothing happens on return.
+
+00:01:05.302 --> 00:01:07.200
+We have found where to look.
+
+00:01:07.200 --> 00:01:09.640
+Now we need a different kind of evidence.
+
+00:01:11.400 --> 00:01:14.811
+Parseltongue asks the Rust compiler what went into this build.
+
+00:01:14.811 --> 00:01:17.601
+It saves the answer in one local file.
+
+00:01:17.601 --> 00:01:20.702
+First check the report: one target succeeded, none failed.
+
+00:01:21.202 --> 00:01:24.088
+No editor or running server is needed for the next step.
+
+00:01:24.088 --> 00:01:26.493
+We can question that saved build on its own.
+
+00:01:27.400 --> 00:01:31.181
+This command reads the saved file with the compiler off its search path.
+
+00:01:31.181 --> 00:01:34.691
+We show just the rows about automatic cleanup of the lock guard.
+
+00:01:35.191 --> 00:01:37.586
+Implicit drop means the compiler scheduled cleanup.
+
+00:01:37.586 --> 00:01:40.280
+Mutex guard is the object holding the key.
+
+00:01:40.280 --> 00:01:43.872
+Line eleven points to the closing brace, not a handwritten unlock.
+
+00:01:43.872 --> 00:01:48.961
+The row tells us what to test; it is not a recording of the rejected job.
+
+00:01:50.400 --> 00:01:54.022
+If the bad job gives back the key, the good one should get in.
+
+00:01:54.022 --> 00:01:55.230
+Let’s run the program.
+
+00:01:55.730 --> 00:01:57.089
+First job: rejected.
+
+00:01:57.089 --> 00:01:58.447
+Next job: accepted.
+
+00:01:58.447 --> 00:02:01.505
+That answers the review question for this exit.
+
+00:02:01.505 --> 00:02:04.902
+The worker did not need an extra release instruction.
+
+00:02:06.400 --> 00:02:09.616
+How do we know the second job is a meaningful check?
+
+00:02:09.616 --> 00:02:12.832
+In a separate copy, add this one line just before rejection.
+
+00:02:13.332 --> 00:02:16.596
+Forget tells Rust not to run the ticket’s normal cleanup.
+
+00:02:16.596 --> 00:02:18.969
+The first job should still say rejected.
+
+00:02:18.969 --> 00:02:21.343
+Predict the second result before it appears.
+
+00:02:26.400 --> 00:02:28.155
+Run the changed copy.
+
+00:02:28.155 --> 00:02:29.559
+First job: rejected.
+
+00:02:29.559 --> 00:02:30.963
+Next job: busy.
+
+00:02:30.963 --> 00:02:32.367
+Same first result.
+
+00:02:32.367 --> 00:02:34.473
+Different capacity for job two.
+
+00:02:34.973 --> 00:02:42.491
+That is a useful regression test for a systems engineer: after an invalid request, can another request acquire the same slot?
+
+00:02:43.400 --> 00:02:45.721
+Use Codebase Memory to find the code.
+
+00:02:45.721 --> 00:02:48.042
+Ask Parseltongue about behavior that Rust inserted.
+
+00:02:48.042 --> 00:02:50.653
+Run a small test to see its consequence.
+
+00:02:51.153 --> 00:02:54.158
+One map, one compiler fact, one observable outcome.
+
+00:02:54.158 --> 00:02:59.502
+We verified this ordinary return in this build, not every failure mode or production workload.
