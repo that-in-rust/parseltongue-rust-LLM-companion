@@ -150,6 +150,26 @@ Instead of positioning Parseltongue head-on as *"we beat Codebase Memory MCP,"* 
 - **Protects engineering focus:** Removes any pressure to build commodity polyglot overview features and keeps 100% of effort on the compiler-grounded Rust control-flow moat.
 - **Category-first headlines:** Anchor top-level messaging on the category (*"the Rust compiler layer tree-sitter code graphs can't compute"*) and name `codebase-memory-mcp` as the concrete example so the positioning stays durable as individual MCP tools evolve.
 
+---
+
+## Learnings from `NebulaTris/archproof` (2026-12-08)
+
+Inspected `NebulaTris/archproof` (a human-facing architecture diagram skill covering Python/JS/TS/Go, not Rust). Six agent-packaging and trust patterns to adopt for Parseltongue, and two non-goals to skip:
+
+### Adopt
+
+1. **Multi-agent Skill + Plugin packaging (`npx skills add`, `.claude-plugin/`, `.codex-plugin/`, `install.sh`):** Ship Parseltongue as a native Agent Skill + plugin (`skills/parseltongue/SKILL.md` + plugin manifests + `install.sh`) so Claude Code, Codex, Cursor, Windsurf, Copilot, etc. pick up our CLI loop in one command.
+2. **Zero repo pollution (`~/.parseltongue/graphs/<workspace-hash>.duckdb`):** Store default graph state outside the user's repository (auto-resolved from `cwd`) rather than writing into the working tree, keeping `git status` and `.gitignore` 100% untouched.
+3. **Stable-code bidirectional error/gap contract:** Follow `validate.py`'s rule — every ambiguity, broken crate, or missing index emits a stable error code, exact location, what is wrong, and the copy-pasteable fix/next command (`{ result, evidence, gaps, next_actions }`).
+4. **Preflight `doctor` check:** Provide a lightweight `parseltongue doctor` (or `index --check`) verifying `rustc`, `cargo`, `rust-analyzer`, binary/glibc health, and writable graph cache with `✓/✗` fix hints so agents never fail silently.
+5. **`docs/verification.md` claim-by-claim audit table:** Pair `README.md` with a verification ledger tying every benchmark and platform claim to the exact command and frozen fixture that checked it, explicitly marking anything unverified.
+6. **Short `SKILL.md` with explicit `When to use / Not for` + `Compact path`:** Tell agents explicitly when to invoke Parseltongue (Rust callers, `?` propagation, lock guards, unwinds) and when *not* to (single-file edits, non-Rust files), reinforcing the complementary Rust-compiler addendum positioning.
+
+### Explicitly do not copy
+
+- **Interactive HTML viewers, 7 diagram types, Figma/brand themes:** `archproof` serves human onboarding; Parseltongue is a Rust LSP for coding agents.
+- **Lightweight regex/AST Python scaffolding:** Our moat remains compiler-grounded `rustc` THIR/MIR + `rust-analyzer`.
+
 ## Related documents
 
 - [a01-objective.md](a01-objective.md) — Target user (Rust infrastructure builders), engineering constraint, and success bar.
