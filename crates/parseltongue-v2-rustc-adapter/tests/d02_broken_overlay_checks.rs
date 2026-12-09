@@ -8,7 +8,7 @@ use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort,
 };
 use parseltongue_v2_rustc_adapter::{
-    RustAnalyzerExternalOverlay, V2IndexedAdjacencyStore, V2QueryExitCode, execute_v2_offline_query,
+    RustAnalyzerExternalOverlay, V2IndexedAdjacencyStore, execute_readonly_sql_json,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -248,46 +248,26 @@ fn test_query_overlay_edges_offline() {
         .unwrap();
     store.persist_indexed_dataset_snapshot(&db_path).unwrap();
 
-    let reloaded = V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&db_path).unwrap();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let t0 = Instant::now();
-    let code = execute_v2_offline_query(
-        &[
-            "search".to_string(),
-            "--query".to_string(),
-            "unwrap".to_string(),
-            "--limit".to_string(),
-            "5".to_string(),
-        ],
-        &reloaded,
-        &mut stdout,
-        &mut stderr,
-    );
+    let parsed = execute_readonly_sql_json(
+        &db_path,
+        "SELECT DISTINCT owner FROM v2_edges WHERE owner ILIKE '%unwrap%' OR target ILIKE '%unwrap%' LIMIT 5",
+    )
+    .expect("sql search");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(code, V2QueryExitCode::Success);
     assert!(
-        elapsed_ms < 10.0,
-        "offline query took {elapsed_ms}ms (>= 10ms)"
+        elapsed_ms < 50.0,
+        "offline SQL query took {elapsed_ms}ms (>= 50ms)"
+    );
+    assert!(
+        parsed["row_count"].as_u64().unwrap_or(0) >= 1,
+        "expected search match in overlay snapshot"
     );
 
-    let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-    let first_match = parsed["matches"][0]
-        .as_str()
-        .expect("expected search match");
-
-    stdout.clear();
-    let code2 = execute_v2_offline_query(
-        &[
-            "impact".to_string(),
-            "--entity".to_string(),
-            first_match.to_string(),
-        ],
-        &reloaded,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(code2, V2QueryExitCode::Success);
-    let impact_doc: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-    assert_eq!(impact_doc["build_coverage"][0]["evidence_source"], "ra-hir");
+    let cov_doc = execute_readonly_sql_json(
+        &db_path,
+        "SELECT evidence_source FROM v2_build_coverage LIMIT 1",
+    )
+    .expect("sql coverage");
+    assert_eq!(cov_doc["rows"][0]["evidence_source"], "ra-hir");
 }

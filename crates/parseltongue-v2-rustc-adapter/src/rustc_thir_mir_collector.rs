@@ -39,6 +39,8 @@ pub struct WorkspaceIndexReport {
 
 type DumpCacheKey = (Option<String>, Vec<String>, String, Option<String>);
 type DumpCacheMap = HashMap<DumpCacheKey, (String, String)>;
+type SourceLinesMap = HashMap<String, Vec<String>>;
+type CachedSourceLines = OnceLock<Result<SourceLinesMap, V2StoreQueryError>>;
 
 #[derive(Clone, Debug)]
 pub struct RustcThirMirCollector {
@@ -47,7 +49,7 @@ pub struct RustcThirMirCollector {
     dump_cache: Arc<Mutex<DumpCacheMap>>,
     metadata_cache: Arc<OnceLock<Result<serde_json::Value, V2StoreQueryError>>>,
     metadata_calls: Arc<AtomicUsize>,
-    source_lines_cache: Arc<OnceLock<Result<HashMap<String, Vec<String>>, V2StoreQueryError>>>,
+    source_lines_cache: Arc<CachedSourceLines>,
 }
 
 impl RustcThirMirCollector {

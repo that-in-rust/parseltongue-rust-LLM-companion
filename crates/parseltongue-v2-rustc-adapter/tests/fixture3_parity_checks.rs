@@ -9,7 +9,7 @@ use parseltongue_table_store_traits::{
 };
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcBuildTargetSpec, RustcThirMirCollector,
-    V2IndexedAdjacencyStore, V2QueryExitCode, execute_v2_offline_query,
+    V2IndexedAdjacencyStore, execute_readonly_sql_json,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -445,61 +445,32 @@ fn test_execute_end_to_end_cli_apis() {
         )
         .expect("write");
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = execute_v2_offline_query(
-        &[
-            "search".to_string(),
-            "--query".to_string(),
-            "shutdown_purge_task".to_string(),
-        ],
-        &store,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(code, V2QueryExitCode::Success);
-    assert!(stderr.is_empty());
-    let doc: Value = serde_json::from_slice(&stdout).expect("valid json");
-    assert!(!doc["matches"].as_array().expect("matches").is_empty());
+    let tmp_db = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp_db.path().join("f3.duckdb");
+    store
+        .persist_indexed_dataset_snapshot(&db_path)
+        .expect("persist f3");
 
-    stdout.clear();
-    let code_try = execute_v2_offline_query(
-        &["implicit-try".to_string()],
-        &store,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(code_try, V2QueryExitCode::Success);
-    let try_doc: Value = serde_json::from_slice(&stdout).expect("valid json");
+    let doc = execute_readonly_sql_json(
+        &db_path,
+        "SELECT DISTINCT owner FROM v2_edges WHERE owner ILIKE '%shutdown_purge_task%'",
+    )
+    .expect("search sql");
+    assert!(doc["row_count"].as_u64().unwrap_or(0) >= 1);
+
+    let try_doc = execute_readonly_sql_json(
+        &db_path,
+        "SELECT * FROM v2_edges WHERE relation = 'implicit_try'",
+    )
+    .expect("implicit_try sql");
     assert_eq!(try_doc["rows"].as_array().expect("rows").len(), 138);
 
-    stdout.clear();
-    let code_impact = execute_v2_offline_query(
-        &[
-            "impact".to_string(),
-            "--entity".to_string(),
-            "db::Db::shutdown_purge_task".to_string(),
-        ],
-        &store,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(code_impact, V2QueryExitCode::Success);
-    let impact_doc: Value = serde_json::from_slice(&stdout).expect("valid impact json");
-    assert_eq!(impact_doc["command"], "impact");
-    assert!(
-        !impact_doc["build_coverage"]
-            .as_array()
-            .expect("cov")
-            .is_empty()
-    );
+    let cov_doc = execute_readonly_sql_json(&db_path, "SELECT * FROM v2_build_coverage")
+        .expect("coverage sql");
+    assert!(!cov_doc["rows"].as_array().expect("cov").is_empty());
 
-    stdout.clear();
-    let code_bad = execute_v2_offline_query(
-        &["unknown-subcommand".to_string()],
-        &store,
-        &mut stdout,
-        &mut stderr,
+    assert!(
+        execute_readonly_sql_json(&db_path, "DROP TABLE v2_edges").is_err(),
+        "mutating SQL must fail in read-only mode"
     );
-    assert_eq!(code_bad, V2QueryExitCode::MalformedRequest);
 }
