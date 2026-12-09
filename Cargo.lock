@@ -799,7 +799,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "parseltongue-cli-dispatcher-binary"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "parseltongue-core-row-types",
  "parseltongue-table-store-traits",
@@ -810,11 +810,11 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-core-row-types"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "parseltongue-table-store-traits"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "parseltongue-core-row-types",
  "thiserror",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "parseltongue-v2-rustc-adapter"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "duckdb",
  "flate2",

@@ -226,7 +226,7 @@ pub fn resolve_vendor_binary(tool: VendorTool) -> Option<PathBuf> {
 }
 
 pub fn third_party_licenses_text() -> &'static str {
-    "Parseltongue v2.0.0 — Third-Party Licenses & Companion Attributions
+    "Parseltongue v2.0.1 — Third-Party Licenses & Companion Attributions
 
 1. Parseltongue
    License: MIT OR Apache-2.0
