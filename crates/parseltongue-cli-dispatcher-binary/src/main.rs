@@ -178,11 +178,6 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let target_dir = isolated_cargo_target_dir(&workspace_root);
     let start = Instant::now();
 
-    let (cbm_indexed, cbm_error) = run_cbm_index_step(&workspace_root);
-    if let Some(ref err) = cbm_error {
-        let _ = writeln!(io::stderr(), "warning: {err}");
-    }
-
     let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
     let discovery = match collector.discover_workspace_targets_detailed(&features) {
         Ok(d) => d,
@@ -218,92 +213,124 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let mut ra_fallback_error: Option<String> = None;
     let mut ra_overlaid_packages = std::collections::BTreeSet::new();
 
-    for spec in &targets {
-        let crate_name = spec.package_name.as_deref().unwrap_or("workspace");
-        let build_cfg = BuildConfigIdentityKey(spec.build_config_label.clone());
-        let l1 = collector.collect_level1_thir_calls(std::slice::from_ref(spec));
-        let l2_try = collector.collect_level2_implicit_try(std::slice::from_ref(spec));
-        let l2_mir = collector.collect_level2_mir_lifecycle(std::slice::from_ref(spec));
-        match (l1, l2_try, l2_mir) {
-            (Ok(r1), Ok(r2), Ok(r3)) => {
-                targets_succeeded += 1;
-                level1_calls += r1.len();
-                level2_implicit_try += r2.len();
-                level2_mir_lifecycle += r3.len();
-                let mut combined = r1;
-                combined.extend(r2);
-                combined.extend(r3);
-                let _ = store.replace_build_config_edges(&build_cfg, crate_name, combined);
-            }
-            (e1, e2, e3) => {
-                let err_detail = e1
-                    .err()
-                    .or_else(|| e2.err())
-                    .or_else(|| e3.err())
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown rustc collection error".to_string());
+    let (cbm_indexed, cbm_error) = std::thread::scope(|scope| {
+        let ws_ref = &workspace_root;
+        let cbm_handle = scope.spawn(move || {
+            let _ = writeln!(io::stderr(), "[cbm] indexing {}", ws_ref.display());
+            let res = run_cbm_index_step(ws_ref);
+            let _ = writeln!(io::stderr(), "[cbm] done (indexed={})", res.0);
+            res
+        });
 
-                let ra_result = cached_ra_overlay.get_or_insert_with(|| {
-                    let overlay = RustAnalyzerExternalOverlay::new();
-                    overlay
-                        .collect_broken_workspace_overlay_edges(
-                            &workspace_root,
-                            &BuildConfigIdentityKey("ra-overlay".to_string()),
-                        )
-                        .map_err(|e| e.to_string())
-                });
+        let total_targets = targets.len();
+        for (idx, spec) in targets.iter().enumerate() {
+            let _ = writeln!(
+                io::stderr(),
+                "[{}/{}] {}",
+                idx + 1,
+                total_targets,
+                spec.build_config_label
+            );
+            let crate_name = spec.package_name.as_deref().unwrap_or("workspace");
+            let build_cfg = BuildConfigIdentityKey(spec.build_config_label.clone());
+            let l1 = collector.collect_level1_thir_calls(std::slice::from_ref(spec));
+            let l2_try = collector.collect_level2_implicit_try(std::slice::from_ref(spec));
+            let l2_mir = collector.collect_level2_mir_lifecycle(std::slice::from_ref(spec));
+            match (l1, l2_try, l2_mir) {
+                (Ok(r1), Ok(r2), Ok(r3)) => {
+                    targets_succeeded += 1;
+                    level1_calls += r1.len();
+                    level2_implicit_try += r2.len();
+                    level2_mir_lifecycle += r3.len();
+                    let mut combined = r1;
+                    combined.extend(r2);
+                    combined.extend(r3);
+                    let _ = store.replace_build_config_edges(&build_cfg, crate_name, combined);
+                }
+                (e1, e2, e3) => {
+                    let err_detail = e1
+                        .err()
+                        .or_else(|| e2.err())
+                        .or_else(|| e3.err())
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown rustc collection error".to_string());
 
-                match ra_result {
-                    Ok(extracted) if !extracted.edges.is_empty() => {
-                        ra_version = Some(extracted.rust_analyzer_version.clone());
-                        ra_diagnostics_count = extracted.diagnostic_count;
-                        ra_sample_diagnostics = extracted.sample_diagnostics.clone();
-                        let pkg_edges: Vec<_> = extracted
-                            .edges
-                            .iter()
-                            .filter(|e| {
-                                e.owner.starts_with(&format!("{crate_name}::"))
-                                    || e.span
-                                        .relative_file_path
-                                        .contains(&format!("{crate_name}/"))
-                                    || targets.len() == 1
-                            })
-                            .cloned()
-                            .collect();
-                        let to_store = if pkg_edges.is_empty() {
-                            extracted.edges.clone()
-                        } else {
-                            pkg_edges
-                        };
-                        if ra_overlaid_packages.insert(crate_name.to_string()) {
-                            targets_ra_overlay += 1;
-                            level1_ra_overlay_edges += to_store.len();
-                            let ra_cfg = BuildConfigIdentityKey(format!(
-                                "ra-overlay:{}",
-                                spec.build_config_label
-                            ));
-                            let _ = store.replace_build_config_edges(&ra_cfg, crate_name, to_store);
+                    let ra_result = cached_ra_overlay.get_or_insert_with(|| {
+                        let overlay = RustAnalyzerExternalOverlay::new();
+                        overlay
+                            .collect_broken_workspace_overlay_edges(
+                                &workspace_root,
+                                &BuildConfigIdentityKey("ra-overlay".to_string()),
+                            )
+                            .map_err(|e| e.to_string())
+                    });
+
+                    match ra_result {
+                        Ok(extracted) if !extracted.edges.is_empty() => {
+                            ra_version = Some(extracted.rust_analyzer_version.clone());
+                            ra_diagnostics_count = extracted.diagnostic_count;
+                            ra_sample_diagnostics = extracted.sample_diagnostics.clone();
+                            let pkg_edges: Vec<_> = extracted
+                                .edges
+                                .iter()
+                                .filter(|e| {
+                                    e.owner.starts_with(&format!("{crate_name}::"))
+                                        || e.span
+                                            .relative_file_path
+                                            .contains(&format!("{crate_name}/"))
+                                        || targets.len() == 1
+                                })
+                                .cloned()
+                                .collect();
+                            let to_store = if pkg_edges.is_empty() {
+                                extracted.edges.clone()
+                            } else {
+                                pkg_edges
+                            };
+                            if ra_overlaid_packages.insert(crate_name.to_string()) {
+                                targets_ra_overlay += 1;
+                                level1_ra_overlay_edges += to_store.len();
+                                let ra_cfg = BuildConfigIdentityKey(format!(
+                                    "ra-overlay:{}",
+                                    spec.build_config_label
+                                ));
+                                let _ =
+                                    store.replace_build_config_edges(&ra_cfg, crate_name, to_store);
+                            }
                         }
-                    }
-                    Ok(_) => {
-                        let msg =
-                            "rust-analyzer overlay produced 0 edges for broken target".to_string();
-                        ra_fallback_error = Some(msg);
-                        if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
-                            targets_prior_preserved += 1;
+                        Ok(_) => {
+                            let msg = "rust-analyzer overlay produced 0 edges for broken target"
+                                .to_string();
+                            ra_fallback_error = Some(msg);
+                            if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
+                                targets_prior_preserved += 1;
+                            }
+                            targets_failed
+                                .push(format!("{}: {err_detail}", spec.build_config_label));
                         }
-                        targets_failed.push(format!("{}: {err_detail}", spec.build_config_label));
-                    }
-                    Err(ra_err) => {
-                        ra_fallback_error = Some(ra_err.clone());
-                        if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
-                            targets_prior_preserved += 1;
+                        Err(ra_err) => {
+                            ra_fallback_error = Some(ra_err.clone());
+                            if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
+                                targets_prior_preserved += 1;
+                            }
+                            targets_failed
+                                .push(format!("{}: {err_detail}", spec.build_config_label));
                         }
-                        targets_failed.push(format!("{}: {err_detail}", spec.build_config_label));
                     }
                 }
             }
         }
+
+        cbm_handle.join().unwrap_or_else(|_| {
+            (
+                false,
+                Some("codebase-memory-mcp thread panicked".to_string()),
+            )
+        })
+    });
+
+    if let Some(ref err) = cbm_error {
+        let _ = writeln!(io::stderr(), "warning: {err}");
     }
 
     if let Some(ref ra_err) = ra_fallback_error {

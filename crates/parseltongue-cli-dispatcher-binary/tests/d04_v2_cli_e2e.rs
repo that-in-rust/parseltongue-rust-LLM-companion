@@ -125,6 +125,13 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
         "stderr: {}",
         String::from_utf8_lossy(&idx.stderr)
     );
+    let idx_stderr = String::from_utf8_lossy(&idx.stderr);
+    assert!(
+        idx_stderr.contains("[cbm]") && idx_stderr.contains("[1/"),
+        "REQ-RUST-214.1: expected stderr progress lines, got: {idx_stderr}"
+    );
+    let _idx_json: Value = serde_json::from_slice(&idx.stdout)
+        .expect("REQ-RUST-214.1: stdout must remain strict JSON");
     assert!(ws.join(".parseltongue/graph.duckdb").is_file());
     assert_eq!(
         fs::read_to_string(ws.join(".parseltongue/.gitignore")).unwrap(),

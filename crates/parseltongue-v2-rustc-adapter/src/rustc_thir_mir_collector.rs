@@ -6,7 +6,8 @@ use parseltongue_table_store_traits::V2StoreQueryError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RustcBuildTargetSpec {
@@ -44,6 +45,9 @@ pub struct RustcThirMirCollector {
     pub workspace_root: PathBuf,
     pub cargo_target_dir: PathBuf,
     dump_cache: Arc<Mutex<DumpCacheMap>>,
+    metadata_cache: Arc<OnceLock<Result<serde_json::Value, V2StoreQueryError>>>,
+    metadata_calls: Arc<AtomicUsize>,
+    source_lines_cache: Arc<OnceLock<Result<HashMap<String, Vec<String>>, V2StoreQueryError>>>,
 }
 
 impl RustcThirMirCollector {
@@ -52,7 +56,14 @@ impl RustcThirMirCollector {
             workspace_root: workspace_root.as_ref().to_path_buf(),
             cargo_target_dir: cargo_target_dir.as_ref().to_path_buf(),
             dump_cache: Arc::new(Mutex::new(HashMap::new())),
+            metadata_cache: Arc::new(OnceLock::new()),
+            metadata_calls: Arc::new(AtomicUsize::new(0)),
+            source_lines_cache: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn metadata_invocations(&self) -> usize {
+        self.metadata_calls.load(Ordering::Relaxed)
     }
 
     pub fn build_rustc_wrapper_passthrough_command(
@@ -159,74 +170,85 @@ impl RustcThirMirCollector {
     }
 
     fn load_workspace_metadata(&self) -> Result<serde_json::Value, V2StoreQueryError> {
-        let out = Command::new("cargo")
-            .arg("metadata")
-            .arg("--manifest-path")
-            .arg(self.workspace_root.join("Cargo.toml"))
-            .arg("--no-deps")
-            .arg("--format-version")
-            .arg("1")
-            .output()
-            .map_err(|e| V2StoreQueryError::ProducerCommandFailure {
-                detail: format!("failed running cargo metadata: {e}"),
-            })?;
-        if !out.status.success() {
-            return Err(V2StoreQueryError::ProducerCommandFailure {
-                detail: format!(
-                    "cargo metadata failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-            });
-        }
-        serde_json::from_slice(&out.stdout).map_err(|e| V2StoreQueryError::ParseFailure {
-            detail: format!("invalid cargo metadata json: {e}"),
-        })
+        self.metadata_cache
+            .get_or_init(|| {
+                self.metadata_calls.fetch_add(1, Ordering::Relaxed);
+                let out = Command::new("cargo")
+                    .arg("metadata")
+                    .arg("--manifest-path")
+                    .arg(self.workspace_root.join("Cargo.toml"))
+                    .arg("--no-deps")
+                    .arg("--format-version")
+                    .arg("1")
+                    .output()
+                    .map_err(|e| V2StoreQueryError::ProducerCommandFailure {
+                        detail: format!("failed running cargo metadata: {e}"),
+                    })?;
+                if !out.status.success() {
+                    return Err(V2StoreQueryError::ProducerCommandFailure {
+                        detail: format!(
+                            "cargo metadata failed: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        ),
+                    });
+                }
+                serde_json::from_slice(&out.stdout).map_err(|e| V2StoreQueryError::ParseFailure {
+                    detail: format!("invalid cargo metadata json: {e}"),
+                })
+            })
+            .clone()
     }
 
     fn load_source_lines(&self) -> Result<HashMap<String, Vec<String>>, V2StoreQueryError> {
-        let mut out = HashMap::new();
-        let canonical_root = self
-            .workspace_root
-            .canonicalize()
-            .unwrap_or_else(|_| self.workspace_root.clone());
+        self.source_lines_cache
+            .get_or_init(|| {
+                let mut out = HashMap::new();
+                let canonical_root = self
+                    .workspace_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.workspace_root.clone());
 
-        let mut base_root = canonical_root.clone();
-        let mut source_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for subdir in ["src", "crates"] {
-            let dir = canonical_root.join(subdir);
-            if dir.is_dir() {
-                source_dirs.insert(dir);
-            }
-        }
-        if let Ok(meta) = self.load_workspace_metadata() {
-            if let Some(ws_str) = meta
-                .get("workspace_root")
-                .and_then(serde_json::Value::as_str)
-            {
-                let ws_path = PathBuf::from(ws_str);
-                base_root = ws_path.canonicalize().unwrap_or(ws_path);
-            }
-            if let Some(packages) = meta.get("packages").and_then(serde_json::Value::as_array) {
-                for pkg in packages {
-                    if let Some(manifest_str) =
-                        pkg.get("manifest_path").and_then(serde_json::Value::as_str)
-                        && let Some(pkg_dir) = Path::new(manifest_str).parent()
+                let mut base_root = canonical_root.clone();
+                let mut source_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+                for subdir in ["src", "crates"] {
+                    let dir = canonical_root.join(subdir);
+                    if dir.is_dir() {
+                        source_dirs.insert(dir);
+                    }
+                }
+                if let Ok(meta) = self.load_workspace_metadata() {
+                    if let Some(ws_str) = meta
+                        .get("workspace_root")
+                        .and_then(serde_json::Value::as_str)
                     {
-                        let src_dir = pkg_dir.join("src");
-                        if src_dir.is_dir() {
-                            source_dirs.insert(src_dir.canonicalize().unwrap_or(src_dir));
+                        let ws_path = PathBuf::from(ws_str);
+                        base_root = ws_path.canonicalize().unwrap_or(ws_path);
+                    }
+                    if let Some(packages) =
+                        meta.get("packages").and_then(serde_json::Value::as_array)
+                    {
+                        for pkg in packages {
+                            if let Some(manifest_str) =
+                                pkg.get("manifest_path").and_then(serde_json::Value::as_str)
+                                && let Some(pkg_dir) = Path::new(manifest_str).parent()
+                            {
+                                let src_dir = pkg_dir.join("src");
+                                if src_dir.is_dir() {
+                                    source_dirs.insert(src_dir.canonicalize().unwrap_or(src_dir));
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        for dir in source_dirs {
-            if dir.starts_with(&base_root) {
-                collect_rs_files(&base_root, &dir, &mut out)?;
-            }
-        }
-        Ok(out)
+                for dir in source_dirs {
+                    if dir.starts_with(&base_root) {
+                        collect_rs_files(&base_root, &dir, &mut out)?;
+                    }
+                }
+                Ok(out)
+            })
+            .clone()
     }
 
     pub fn discover_workspace_targets_detailed(

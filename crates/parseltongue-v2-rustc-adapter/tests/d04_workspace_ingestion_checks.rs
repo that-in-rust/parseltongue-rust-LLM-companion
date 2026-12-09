@@ -192,6 +192,17 @@ fn test_discover_filtered_features_targets() {
     let _l1 = collector
         .collect_level1_thir_calls(&discovery.targets)
         .expect("REQ-RUST-201.1: all discovered targets must compile cleanly");
+    let _l2 = collector
+        .collect_level2_implicit_try(&discovery.targets)
+        .expect("collect l2 try");
+    let _l2m = collector
+        .collect_level2_mir_lifecycle(&discovery.targets)
+        .expect("collect l2 mir");
+    assert_eq!(
+        collector.metadata_invocations(),
+        1,
+        "REQ-RUST-213.1: cargo metadata must be cached and invoked only once"
+    );
 }
 
 #[test]
