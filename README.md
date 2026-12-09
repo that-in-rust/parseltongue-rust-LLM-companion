@@ -32,14 +32,15 @@ Result:
 
 ## What `rustc` MIR catches that text graphs cannot see
 
-On [`tokio`](https://github.com/tokio-rs/tokio) (`feddb7f`, `--features full`), `parseltongue index /tmp/tokio-bench --features full` indexes **7/7 targets** (0 failed, 2 feature-gated bins skipped) and extracts **21,038 compiler-proven edges** in 39.2 s (including full Codebase Memory MCP indexing):
-- `16,985` direct calls (`direct_fn_def`) + `7` indirect/other calls
-- `345` implicit `?` `FromResidual::from_residual` conversions (`implicit_try`)
-- `671` calls executed while holding a lock guard (`live_guard_at_call`)
-- `1,572` panic unwind cleanup drops (`unwind_cleanup`) + `684` normal `implicit_drop`
-- `576` `dyn Trait` vtable coercions (`vtable_unsize`)
+Measured with the standalone single binary (`codebase-memory-mcp v0.12.1` + `rust-analyzer 2026-12-07` + DuckDB embedded, zero external companions):
 
-See [`docs/d04-phase-20261209/QUERY-REFERENCE.md`](docs/d04-phase-20261209/QUERY-REFERENCE.md) for CI-tested DuckDB SQL queries (including cycle-safe `WITH RECURSIVE` multi-hop callers).
+| Repository | Targets | Time | Total Edges | L1 Calls | `implicit_try` | MIR Lifecycle |
+| --- | --- | --- | --- | --- | --- | --- |
+| [`tokio`](https://github.com/tokio-rs/tokio) (`feddb7f`, `--features full`) | 7 / 7 (0 failed) | 37.9 s cold / **12.8 s warm** | **21,038** | 16,992 | 345 | 3,701 |
+| [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`3e85c6c`) | 10 / 10 (0 failed) | 28.7 s cold | **15,190** | 11,459 | 507 | 3,224 |
+| [`serde`](https://github.com/serde-rs/serde) (`0233d41`) | 3 / 3 (0 failed) | 12.6 s cold | **32,078** | 7,674 | 0 | 24,404 |
+
+See [`docs/journal/2026-12-09-v2.0.0-field-validation.md`](docs/journal/2026-12-09-v2.0.0-field-validation.md) for full relation breakdowns and [`docs/d04-phase-20261209/QUERY-REFERENCE.md`](docs/d04-phase-20261209/QUERY-REFERENCE.md) for CI-tested DuckDB SQL queries (including cycle-safe `WITH RECURSIVE` multi-hop callers).
 
 ## Broken-code resilience
 
