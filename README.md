@@ -8,10 +8,14 @@ Use Codebase Memory MCP to find the code. Use Parseltongue to see which calls Ru
 
 One file contains both alert routes. Codebase Memory finds `page` and `log_only`. Parseltongue shows which call was compiled: the default build takes `log_only` on line 7; the `live` build takes `page` on line 5. Run each build to check: one prints `LOG ONLY`, the other `PAGE`. Neither sends a real alert.
 
+## Broken codebases
+
+On `main`, when a crate fails `rustc` (syntax/typo, type error `E0308`, or borrowck `E0382`), `parseltongue index` falls back to external `rust-analyzer` for Level 1 calls (`evidence_source = ra-hir`) and marks Level 2 control flow `unavailable`. Clean sibling crates in the same workspace keep their `rustc` shards. If all targets fail and no overlay edges can be recovered, `parseltongue index` exits `1` and preserves the prior DuckDB snapshot tagged `prior-build` instead of overwriting it. ([Executable spec and verification results](docs/history/d02-phase-20261207/a03-d02-broken-overlay-executable-specs.md))
+
 ## Try it
 
-Get the [v1.9.0 binary](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v1.9.0) or build it with `cargo build --release --bin parseltongue`. The [walkthrough](docs/d03-phase-20261208/a01-p3-objective.md) includes the architecture diagrams, exact commands, and expected output for both tools.
+Build from `main` with `cargo build --release --bin parseltongue` (recommended for broken-codebase fallback and non-destructive snapshots) or get the earlier [v1.9.0 binary](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v1.9.0). The [walkthrough](docs/d03-phase-20261208/a01-p3-objective.md) includes the architecture diagrams, exact commands, and expected output for both tools.
 
-Index to a fresh file and check which targets succeeded. A failed build in v1.9.0 can overwrite a good snapshot even when the command exits zero. An empty result is not proof that no call exists.
+Check `targets_succeeded`, `targets_ra_overlay`, and `level2_status` in the index output. An empty result is not proof that no call exists (and the older `v1.9.0` release binary can overwrite a snapshot on a failed build).
 
 [Documentation](docs/README.md) · [Earlier demos, benchmarks, and phases](docs/history/README.md)
