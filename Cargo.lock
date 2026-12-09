@@ -805,6 +805,7 @@ dependencies = [
  "parseltongue-table-store-traits",
  "parseltongue-v2-rustc-adapter",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, SemanticRelationKind, V2BrokenOverlayCaseRecord, V2BuildCoverageRecord,
-    V2RaCrosscheckSummary, V2SemanticEdgeRecord,
+    V2RaCrosscheckSummary, V2RaOverlayExtractionResult, V2SemanticEdgeRecord,
 };
 use std::path::Path;
 use thiserror::Error;
@@ -46,6 +46,8 @@ pub trait V2AdjacencyQueryPort: Send + Sync {
 
     fn query_build_coverage_summary(&self)
     -> Result<Vec<V2BuildCoverageRecord>, V2StoreQueryError>;
+
+    fn total_edge_count(&self) -> usize;
 }
 
 pub trait V2AdjacencyWritePort: Send + Sync {
@@ -55,6 +57,12 @@ pub trait V2AdjacencyWritePort: Send + Sync {
         crate_name: &str,
         edges: Vec<V2SemanticEdgeRecord>,
     ) -> Result<usize, V2StoreQueryError>;
+
+    fn mark_shard_as_prior_build(
+        &mut self,
+        build_config: &BuildConfigIdentityKey,
+        crate_name: &str,
+    ) -> bool;
 
     fn persist_indexed_dataset_snapshot(&self, output_path: &Path)
     -> Result<(), V2StoreQueryError>;
@@ -71,4 +79,10 @@ pub trait V2OverlayDiagnosticPort: Send + Sync {
         workspace_root: &Path,
         cargo_target_dir: &Path,
     ) -> Result<Vec<V2BrokenOverlayCaseRecord>, V2StoreQueryError>;
+
+    fn collect_broken_workspace_overlay_edges(
+        &self,
+        workspace_root: &Path,
+        build_config: &BuildConfigIdentityKey,
+    ) -> Result<V2RaOverlayExtractionResult, V2StoreQueryError>;
 }

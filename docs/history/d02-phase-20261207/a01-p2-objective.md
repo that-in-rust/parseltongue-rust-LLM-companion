@@ -10,4 +10,6 @@
 
 **Explicitly not doing in Phase 2:** Diff-related workflows (`pr-diff` / multi-snapshot diff engines) are out of scope — Phase 2 focuses on a simple, fast, repeatedly-queried CLI that coding agents converse with directly. Level 3 general dataflow (field-write vs. `&mut` read-only slices, Polonius slicing, taint flow) also remains deferred until Phase 2's Level 1 + Level 2 agent loop is rock solid on large multi-crate workspaces.
 
+**Locked D02 scope:** Wire the external `rust-analyzer` broken-codebase overlay (`D02-01`) and non-destructive snapshot preservation (`D02-00b`) into `parseltongue index`, and prove the compiled CLI binary end-to-end on broken Rust workspaces (syntax/typo, type error, borrowck error, and mixed clean+broken targets). Executable specification: [`a03-d02-broken-overlay-executable-specs.md`](a03-d02-broken-overlay-executable-specs.md).
+
 **Test of success:** a coding agent working on an unfamiliar, multi-crate systems Rust repo (including while a crate is mid-edit and failing to compile) uses Parseltongue to answer cross-crate impact, error-propagation, and lock-guard questions with zero wrong-target hallucinations and measurably fewer missed control-flow bugs than `codebase-memory-mcp` or grep — verified against frozen expected datasets before any claim is written.

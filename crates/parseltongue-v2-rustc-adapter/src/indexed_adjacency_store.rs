@@ -219,6 +219,25 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
         Ok(count)
     }
 
+    fn mark_shard_as_prior_build(
+        &mut self,
+        build_config: &BuildConfigIdentityKey,
+        crate_name: &str,
+    ) -> bool {
+        let key = (build_config.0.clone(), crate_name.to_string());
+        let Some(shard) = self.shards.get_mut(&key) else {
+            return false;
+        };
+        if shard.is_empty() {
+            return false;
+        }
+        for edge in shard.iter_mut() {
+            edge.evidence_source = EvidenceProvenanceKind::PriorBuildSnapshot;
+        }
+        self.rebuild_indexes();
+        true
+    }
+
     fn persist_indexed_dataset_snapshot(
         &self,
         output_path: &Path,
@@ -459,5 +478,9 @@ impl V2AdjacencyQueryPort for V2IndexedAdjacencyStore {
             })
             .collect();
         Ok(summary)
+    }
+
+    fn total_edge_count(&self) -> usize {
+        self.edges.len()
     }
 }

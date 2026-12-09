@@ -113,3 +113,11 @@ pub struct V2RaCrosscheckSummary {
     pub lsif_document_count: usize,
     pub otel_inactive_regions: Vec<String>,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2RaOverlayExtractionResult {
+    pub edges: Vec<V2SemanticEdgeRecord>,
+    pub diagnostic_count: usize,
+    pub sample_diagnostics: Vec<String>,
+    pub rust_analyzer_version: String,
+}
