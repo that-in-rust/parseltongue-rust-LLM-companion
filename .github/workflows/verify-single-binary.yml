@@ -46,6 +46,12 @@ jobs:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-build-verify-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
       - name: Fetch pinned companion binaries
         shell: bash
         run: |
@@ -74,9 +80,11 @@ jobs:
           ls -lh "$BIN"
           ISO=$(mktemp -d)
           cp -r docs/fixtures/pager "$ISO/pager"
+          RUSTUP_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
           VER=$(HOME="$ISO" XDG_CACHE_HOME="$ISO/.cache" "$BIN" --version)
           echo "$VER"
           echo "$VER" | grep -q "codebase-memory-mcp: embedded, rust-analyzer: embedded"
-          HOME="$ISO" XDG_CACHE_HOME="$ISO/.cache" "$BIN" index "$ISO/pager"
+          HOME="$ISO" XDG_CACHE_HOME="$ISO/.cache" RUSTUP_HOME="$RUSTUP_DIR" CARGO_HOME="$CARGO_DIR" "$BIN" index "$ISO/pager"
           HOME="$ISO" XDG_CACHE_HOME="$ISO/.cache" "$BIN" sql "SELECT owner_short, target_short, relation FROM v2_edges" "$ISO/pager"
           HOME="$ISO" XDG_CACHE_HOME="$ISO/.cache" "$BIN" cbm list_projects
