@@ -18,29 +18,28 @@ pub fn extract_short_symbol_name(full: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let without_trailing_generics = strip_trailing_generics(trimmed);
+    let without_call_args = strip_trailing_balanced(trimmed, b'(', b')').trim_end();
+    let without_trailing_generics = strip_trailing_balanced(without_call_args, b'<', b'>');
     let cleaned = without_trailing_generics
         .strip_suffix("::")
         .unwrap_or(without_trailing_generics);
     split_last_top_level_segment(cleaned).to_string()
 }
 
-fn strip_trailing_generics(s: &str) -> &str {
+fn strip_trailing_balanced(s: &str, open: u8, close: u8) -> &str {
     let bytes = s.as_bytes();
-    if bytes.last() != Some(&b'>') {
+    if bytes.last() != Some(&close) {
         return s;
     }
     let mut depth = 0usize;
     for (idx, &b) in bytes.iter().enumerate().rev() {
-        match b {
-            b'>' => depth += 1,
-            b'<' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return &s[..idx];
-                }
+        if b == close {
+            depth += 1;
+        } else if b == open {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return &s[..idx];
             }
-            _ => {}
         }
     }
     s

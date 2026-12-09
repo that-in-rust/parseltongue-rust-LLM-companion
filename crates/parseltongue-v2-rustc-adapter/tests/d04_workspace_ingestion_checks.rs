@@ -195,6 +195,26 @@ fn test_discover_filtered_features_targets() {
 }
 
 #[test]
+fn test_strip_call_arguments_short_name() {
+    use parseltongue_v2_rustc_adapter::extract_short_symbol_name;
+
+    assert_eq!(
+        extract_short_symbol_name("FromResidual::from_residual(copy _72)"),
+        "from_residual"
+    );
+    assert_eq!(
+        extract_short_symbol_name(
+            "<core::result::Result<T, E> as core::ops::FromResidual>::from_residual(move _3)"
+        ),
+        "from_residual"
+    );
+    assert_eq!(
+        extract_short_symbol_name("unbalanced::fn_name(arg"),
+        "fn_name(arg"
+    );
+}
+
+#[test]
 fn test_extract_short_symbol_names() {
     use parseltongue_v2_rustc_adapter::extract_short_symbol_name;
 

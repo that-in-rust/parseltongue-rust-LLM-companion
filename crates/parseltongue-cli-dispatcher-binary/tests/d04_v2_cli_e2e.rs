@@ -70,6 +70,34 @@ fn test_dispatch_v2_minimal_cli() {
 }
 
 #[test]
+fn test_report_honest_companion_provenance() {
+    let out = Command::new(parseltongue_bin())
+        .arg("--version")
+        .env("PARSELTongue_CBM_BIN", "")
+        .env("PARSELTongue_RA_BIN", "")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "REQ-RUST-211.1: must print CARGO_PKG_VERSION, got: {text}"
+    );
+    assert!(
+        !text.contains("bundled companions"),
+        "REQ-RUST-211.1: must not claim bundled when companions are missing/external, got: {text}"
+    );
+    assert!(
+        text.contains("codebase-memory-mcp: missing"),
+        "REQ-RUST-211.1: must report missing CBM when overridden empty, got: {text}"
+    );
+    assert!(
+        text.contains("rust-analyzer: missing"),
+        "REQ-RUST-211.1: must report missing RA when overridden empty, got: {text}"
+    );
+}
+
+#[test]
 fn test_print_vendored_thirdparty_licenses() {
     let out = Command::new(parseltongue_bin())
         .arg("--licenses")

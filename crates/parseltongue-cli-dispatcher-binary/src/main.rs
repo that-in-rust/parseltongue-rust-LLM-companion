@@ -11,7 +11,7 @@ use parseltongue_table_store_traits::{
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
     execute_readonly_sql_json, inspect_database_schema_summary, resolve_vendor_binary,
-    third_party_licenses_text,
+    resolve_vendor_binary_detailed, third_party_licenses_text,
 };
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
@@ -43,11 +43,13 @@ Exit codes: 0 ok | 1 unrecovered build/tool failure | 2 malformed CLI/SQL | 3 no
 }
 
 fn version_text() -> String {
+    let cbm = resolve_vendor_binary_detailed(VendorTool::CodebaseMemoryMcp)
+        .map_or_else(|| "missing".to_string(), |r| r.format_provenance_label());
+    let ra = resolve_vendor_binary_detailed(VendorTool::RustAnalyzer)
+        .map_or_else(|| "missing".to_string(), |r| r.format_provenance_label());
     format!(
-        "parseltongue {} (bundled companions: codebase-memory-mcp {}, rust-analyzer {})\n",
+        "parseltongue {} (codebase-memory-mcp: {cbm}, rust-analyzer: {ra})\n",
         env!("CARGO_PKG_VERSION"),
-        VendorTool::CodebaseMemoryMcp.pinned_version(),
-        VendorTool::RustAnalyzer.pinned_version()
     )
 }
 

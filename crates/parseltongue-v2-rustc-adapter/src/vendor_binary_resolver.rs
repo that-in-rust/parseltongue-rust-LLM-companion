@@ -51,26 +51,56 @@ fn is_executable_working(bin: &PathBuf, probe_arg: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Resolve a companion binary in deterministic order:
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VendorBinarySource {
+    Embedded,
+    VendorCache,
+    LocalBin,
+    SystemPath,
+    EnvOverride,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedVendorBinary {
+    pub path: PathBuf,
+    pub source: VendorBinarySource,
+}
+
+impl ResolvedVendorBinary {
+    pub fn format_provenance_label(&self) -> String {
+        match self.source {
+            VendorBinarySource::Embedded => "embedded".to_string(),
+            VendorBinarySource::VendorCache => format!("cache:{}", self.path.display()),
+            VendorBinarySource::LocalBin
+            | VendorBinarySource::SystemPath
+            | VendorBinarySource::EnvOverride => format!("external:{}", self.path.display()),
+        }
+    }
+}
+
+/// Resolve a companion binary with typed provenance in deterministic order:
 /// 1. Explicit env override (`PARSELTongue_CBM_BIN` / `PARSELTongue_RA_BIN`)
 /// 2. Cached vendored binary (`~/.cache/parseltongue/vendor/<version>/<tool>`)
 /// 3. User-local install (`~/.local/bin/<tool>`)
 /// 4. `PATH` lookup (`<tool>`)
-pub fn resolve_vendor_binary(tool: VendorTool) -> Option<PathBuf> {
-    let probe = match tool {
-        VendorTool::CodebaseMemoryMcp => "--version",
-        VendorTool::RustAnalyzer => "--version",
-    };
+pub fn resolve_vendor_binary_detailed(tool: VendorTool) -> Option<ResolvedVendorBinary> {
+    let probe = "--version";
 
     if let Some(override_path) = std::env::var_os(tool.env_override_key()) {
         let p = PathBuf::from(override_path);
-        return (!p.as_os_str().is_empty()).then_some(p);
+        return (!p.as_os_str().is_empty()).then_some(ResolvedVendorBinary {
+            path: p,
+            source: VendorBinarySource::EnvOverride,
+        });
     }
 
     if let Some(cache_dir) = cache_vendor_dir() {
         let cached = cache_dir.join(tool.binary_name());
         if cached.is_file() && is_executable_working(&cached, probe) {
-            return Some(cached);
+            return Some(ResolvedVendorBinary {
+                path: cached,
+                source: VendorBinarySource::VendorCache,
+            });
         }
     }
 
@@ -80,16 +110,26 @@ pub fn resolve_vendor_binary(tool: VendorTool) -> Option<PathBuf> {
             .join("bin")
             .join(tool.binary_name());
         if local_bin.is_file() && is_executable_working(&local_bin, probe) {
-            return Some(local_bin);
+            return Some(ResolvedVendorBinary {
+                path: local_bin,
+                source: VendorBinarySource::LocalBin,
+            });
         }
     }
 
     let path_bin = PathBuf::from(tool.binary_name());
     if is_executable_working(&path_bin, probe) {
-        return Some(path_bin);
+        return Some(ResolvedVendorBinary {
+            path: path_bin,
+            source: VendorBinarySource::SystemPath,
+        });
     }
 
     None
+}
+
+pub fn resolve_vendor_binary(tool: VendorTool) -> Option<PathBuf> {
+    resolve_vendor_binary_detailed(tool).map(|r| r.path)
 }
 
 pub fn third_party_licenses_text() -> &'static str {
