@@ -18,6 +18,12 @@ pub struct RustcBuildTargetSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceTargetDiscovery {
+    pub targets: Vec<RustcBuildTargetSpec>,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceIndexReport {
     pub workspace_root: String,
     pub output_db_path: String,
@@ -152,21 +158,7 @@ impl RustcThirMirCollector {
         })
     }
 
-    fn load_source_lines(&self) -> Result<HashMap<String, Vec<String>>, V2StoreQueryError> {
-        let mut out = HashMap::new();
-        for subdir in ["src", "crates"] {
-            let dir = self.workspace_root.join(subdir);
-            if dir.is_dir() {
-                collect_rs_files(&self.workspace_root, &dir, &mut out)?;
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn discover_workspace_targets(
-        &self,
-        features: &[String],
-    ) -> Result<Vec<RustcBuildTargetSpec>, V2StoreQueryError> {
+    fn load_workspace_metadata(&self) -> Result<serde_json::Value, V2StoreQueryError> {
         let out = Command::new("cargo")
             .arg("metadata")
             .arg("--manifest-path")
@@ -186,23 +178,86 @@ impl RustcThirMirCollector {
                 ),
             });
         }
-        let meta: serde_json::Value =
-            serde_json::from_slice(&out.stdout).map_err(|e| V2StoreQueryError::ParseFailure {
-                detail: format!("invalid cargo metadata json: {e}"),
-            })?;
-        let mut specs = Vec::new();
-        let feat_prefix = if features.is_empty() {
-            "default".to_string()
-        } else {
-            features.join("+")
-        };
+        serde_json::from_slice(&out.stdout).map_err(|e| V2StoreQueryError::ParseFailure {
+            detail: format!("invalid cargo metadata json: {e}"),
+        })
+    }
+
+    fn load_source_lines(&self) -> Result<HashMap<String, Vec<String>>, V2StoreQueryError> {
+        let mut out = HashMap::new();
+        let canonical_root = self
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace_root.clone());
+
+        let mut base_root = canonical_root.clone();
+        let mut source_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for subdir in ["src", "crates"] {
+            let dir = canonical_root.join(subdir);
+            if dir.is_dir() {
+                source_dirs.insert(dir);
+            }
+        }
+        if let Ok(meta) = self.load_workspace_metadata() {
+            if let Some(ws_str) = meta
+                .get("workspace_root")
+                .and_then(serde_json::Value::as_str)
+            {
+                let ws_path = PathBuf::from(ws_str);
+                base_root = ws_path.canonicalize().unwrap_or(ws_path);
+            }
+            if let Some(packages) = meta.get("packages").and_then(serde_json::Value::as_array) {
+                for pkg in packages {
+                    if let Some(manifest_str) =
+                        pkg.get("manifest_path").and_then(serde_json::Value::as_str)
+                        && let Some(pkg_dir) = Path::new(manifest_str).parent()
+                    {
+                        let src_dir = pkg_dir.join("src");
+                        if src_dir.is_dir() {
+                            source_dirs.insert(src_dir.canonicalize().unwrap_or(src_dir));
+                        }
+                    }
+                }
+            }
+        }
+
+        for dir in source_dirs {
+            if dir.starts_with(&base_root) {
+                collect_rs_files(&base_root, &dir, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn discover_workspace_targets_detailed(
+        &self,
+        features: &[String],
+    ) -> Result<WorkspaceTargetDiscovery, V2StoreQueryError> {
+        let meta = self.load_workspace_metadata()?;
+        let mut targets = Vec::new();
+        let mut skipped = Vec::new();
         if let Some(packages) = meta.get("packages").and_then(serde_json::Value::as_array) {
             for pkg in packages {
                 let Some(pkg_name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
-                if let Some(targets) = pkg.get("targets").and_then(serde_json::Value::as_array) {
-                    for target in targets {
+                let declared_features = extract_package_feature_map(pkg);
+                let pkg_features: Vec<String> = features
+                    .iter()
+                    .filter(|f| declared_features.contains_key(f.as_str()))
+                    .cloned()
+                    .collect();
+                let effective_enabled =
+                    expand_effective_features(&declared_features, &pkg_features);
+                let feat_prefix = if pkg_features.is_empty() {
+                    "default".to_string()
+                } else {
+                    pkg_features.join("+")
+                };
+
+                if let Some(pkg_targets) = pkg.get("targets").and_then(serde_json::Value::as_array)
+                {
+                    for target in pkg_targets {
                         let Some(kinds) = target.get("kind").and_then(serde_json::Value::as_array)
                         else {
                             continue;
@@ -218,18 +273,35 @@ impl RustcThirMirCollector {
                             .get("name")
                             .and_then(serde_json::Value::as_str)
                             .map(String::from);
+
                         if is_lib {
-                            specs.push(RustcBuildTargetSpec {
+                            targets.push(RustcBuildTargetSpec {
                                 package_name: Some(pkg_name.to_string()),
-                                features: features.to_vec(),
+                                features: pkg_features.clone(),
                                 target_kind: "lib".to_string(),
                                 target_name: None,
                                 build_config_label: format!("{feat_prefix}:{pkg_name}:lib"),
                             });
                         } else if is_bin && let Some(bin_name) = tname {
-                            specs.push(RustcBuildTargetSpec {
+                            let missing_required: Vec<String> = target
+                                .get("required-features")
+                                .and_then(serde_json::Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(serde_json::Value::as_str)
+                                .filter(|req| !effective_enabled.contains(*req))
+                                .map(String::from)
+                                .collect();
+                            if !missing_required.is_empty() {
+                                skipped.push(format!(
+                                    "{pkg_name}:bin:{bin_name} (requires features: {})",
+                                    missing_required.join(", ")
+                                ));
+                                continue;
+                            }
+                            targets.push(RustcBuildTargetSpec {
                                 package_name: Some(pkg_name.to_string()),
-                                features: features.to_vec(),
+                                features: pkg_features.clone(),
                                 target_kind: "bin".to_string(),
                                 target_name: Some(bin_name.clone()),
                                 build_config_label: format!(
@@ -241,7 +313,14 @@ impl RustcThirMirCollector {
                 }
             }
         }
-        Ok(specs)
+        Ok(WorkspaceTargetDiscovery { targets, skipped })
+    }
+
+    pub fn discover_workspace_targets(
+        &self,
+        features: &[String],
+    ) -> Result<Vec<RustcBuildTargetSpec>, V2StoreQueryError> {
+        Ok(self.discover_workspace_targets_detailed(features)?.targets)
     }
 
     pub fn collect_level1_thir_calls(
@@ -293,8 +372,56 @@ impl RustcThirMirCollector {
     }
 }
 
-fn is_workspace_source_path(path: &str) -> bool {
-    path.starts_with("src/") || path.starts_with("crates/")
+fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<String>> {
+    pkg.get("features")
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| {
+                    let deps = v
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(String::from)
+                        .collect();
+                    (k.clone(), deps)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn expand_effective_features(
+    declared: &HashMap<String, Vec<String>>,
+    requested: &[String],
+) -> BTreeSet<String> {
+    let mut enabled: BTreeSet<String> = requested.iter().cloned().collect();
+    if declared.contains_key("default") {
+        enabled.insert("default".to_string());
+    }
+    let mut queue: Vec<String> = enabled.iter().cloned().collect();
+    while let Some(feat) = queue.pop() {
+        if let Some(children) = declared.get(&feat) {
+            for child in children {
+                let name = child.split('/').next().unwrap_or(child);
+                if declared.contains_key(name) && enabled.insert(name.to_string()) {
+                    queue.push(name.to_string());
+                }
+            }
+        }
+    }
+    enabled
+}
+
+fn is_workspace_source_path(path: &str, src_lines: &HashMap<String, Vec<String>>) -> bool {
+    if src_lines.contains_key(path) {
+        return true;
+    }
+    !path.starts_with('/')
+        && !path.starts_with("registry/")
+        && !path.starts_with("library/")
+        && (path.starts_with("src/") || path.starts_with("crates/"))
 }
 
 fn collect_rs_files(
@@ -600,7 +727,7 @@ fn parse_mir_implicit_try(
                 continue;
             };
             let span = normalize_span(&file_raw, lc, src_lines);
-            if !is_workspace_source_path(&span.relative_file_path) {
+            if !is_workspace_source_path(&span.relative_file_path, src_lines) {
                 continue;
             }
             let after_eq = line.split_once('=').map_or(line, |(_, r)| r);
@@ -693,7 +820,7 @@ fn parse_mir_lifecycle_facts(
                         && let Some((ref file_raw, lc)) = span_pair
                     {
                         let span = normalize_span(file_raw, lc, src_lines);
-                        if is_workspace_source_path(&span.relative_file_path) {
+                        if is_workspace_source_path(&span.relative_file_path, src_lines) {
                             let loc = format!("_{digits}");
                             let target_type = locals_map
                                 .get(&loc)
@@ -725,7 +852,7 @@ fn parse_mir_lifecycle_facts(
                         && let Some((ref file_raw, lc)) = span_pair
                     {
                         let span = normalize_span(file_raw, lc, src_lines);
-                        if is_workspace_source_path(&span.relative_file_path) {
+                        if is_workspace_source_path(&span.relative_file_path, src_lines) {
                             let target_type = trimmed
                                 .split_once(" as ")
                                 .and_then(|(_, r)| r.split_once(" (PointerCoercion(Unsize"))
@@ -767,7 +894,7 @@ fn parse_mir_lifecycle_facts(
                         }
                         if let Some((ref file_raw, lc)) = span_pair {
                             let span = normalize_span(file_raw, lc, src_lines);
-                            if is_workspace_source_path(&span.relative_file_path) {
+                            if is_workspace_source_path(&span.relative_file_path, src_lines) {
                                 if guard_live {
                                     rows.push(V2SemanticEdgeRecord {
                                         build_config: BuildConfigIdentityKey(

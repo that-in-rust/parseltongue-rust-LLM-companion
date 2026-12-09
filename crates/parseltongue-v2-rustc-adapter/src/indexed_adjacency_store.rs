@@ -262,7 +262,9 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                 build_config VARCHAR NOT NULL,
                 relation VARCHAR NOT NULL,
                 owner VARCHAR NOT NULL,
+                owner_short VARCHAR NOT NULL,
                 target VARCHAR NOT NULL,
+                target_short VARCHAR NOT NULL,
                 file_path VARCHAR NOT NULL,
                 line_start BIGINT NOT NULL,
                 col_start BIGINT NOT NULL,
@@ -302,6 +304,10 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                         detail: format!("failed encoding guard_types: {e}"),
                     }
                 })?;
+                let owner_short =
+                    crate::readonly_sql_runner::extract_short_symbol_name(&edge.owner);
+                let target_short =
+                    crate::readonly_sql_runner::extract_short_symbol_name(&edge.target);
                 let byte_start = edge.span.byte_range.map(|r| r[0] as i64);
                 let byte_end = edge.span.byte_range.map(|r| r[1] as i64);
                 let syntax_ctx = edge.syntax_context.map(i64::from);
@@ -311,7 +317,9 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                         edge.build_config.as_str(),
                         edge.relation.as_str(),
                         edge.owner,
+                        owner_short,
                         edge.target,
+                        target_short,
                         edge.span.relative_file_path,
                         i64::from(edge.span.line_columns[0]),
                         i64::from(edge.span.line_columns[1]),
@@ -355,7 +363,9 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
 
         conn.execute_batch(
             "CREATE INDEX idx_v2_edges_owner_rel ON v2_edges (owner, relation);
-             CREATE INDEX idx_v2_edges_target_rel ON v2_edges (target, relation);",
+             CREATE INDEX idx_v2_edges_target_rel ON v2_edges (target, relation);
+             CREATE INDEX idx_v2_edges_owner_short ON v2_edges (owner_short);
+             CREATE INDEX idx_v2_edges_target_short ON v2_edges (target_short);",
         )
         .map_err(|e| V2StoreQueryError::IoFailure {
             detail: format!("failed creating DuckDB adjacency indexes: {e}"),

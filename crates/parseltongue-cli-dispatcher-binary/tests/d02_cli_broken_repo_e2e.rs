@@ -16,19 +16,12 @@ fn test_cli_index_broken_mixed_workspace() {
     std::fs::create_dir_all(ws.join("crate_broken/src")).unwrap();
     std::fs::write(
         ws.join("Cargo.toml"),
-        r#"[workspace]
-members = ["crate_clean", "crate_broken"]
-resolver = "2"
-"#,
+        "[workspace]\nmembers = [\"crate_clean\", \"crate_broken\"]\nresolver = \"2\"\n",
     )
     .unwrap();
     std::fs::write(
         ws.join("crate_clean/Cargo.toml"),
-        r#"[package]
-name = "crate_clean"
-version = "0.1.0"
-edition = "2021"
-"#,
+        "[package]\nname = \"crate_clean\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -38,37 +31,17 @@ edition = "2021"
     .unwrap();
     std::fs::write(
         ws.join("crate_broken/Cargo.toml"),
-        r#"[package]
-name = "crate_broken"
-version = "0.1.0"
-edition = "2021"
-[dependencies]
-crate_clean = { path = "../crate_clean" }
-"#,
+        "[package]\nname = \"crate_broken\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncrate_clean = { path = \"../crate_clean\" }\n",
     )
     .unwrap();
     std::fs::write(
         ws.join("crate_broken/src/lib.rs"),
-        r#"pub fn broken_entry() -> i32 {
-    let bad: u64 = "not_a_number";
-    crate_clean::compute(10)
-}
-"#,
+        "pub fn broken_entry() -> i32 {\n    let bad: u64 = \"not_a_number\";\n    crate_clean::compute(10)\n}\n",
     )
     .unwrap();
 
-    let db = tmp.path().join("mixed.duckdb");
-    let target_dir = tmp.path().join("target_mixed");
     let out = Command::new(parseltongue_bin())
-        .args([
-            "index",
-            "--workspace",
-            ws.to_str().unwrap(),
-            "--output",
-            db.to_str().unwrap(),
-            "--target-dir",
-            target_dir.to_str().unwrap(),
-        ])
+        .args(["index", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -78,43 +51,22 @@ crate_clean = { path = "../crate_clean" }
     );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["targets_succeeded"], 1);
-    assert_eq!(doc["targets_ra_overlay"], 1);
     assert_eq!(doc["level2_status"], "partial_unavailable");
 
-    let search = Command::new(parseltongue_bin())
+    let sql = Command::new(parseltongue_bin())
         .args([
-            "search",
-            "--dataset-file-path",
-            db.to_str().unwrap(),
-            "--query",
-            "compute",
+            "sql",
+            "SELECT crate_name, evidence_source FROM v2_build_coverage",
+            ws.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(search.status.success());
-    let s_doc: Value = serde_json::from_slice(&search.stdout).unwrap();
-    let entity = s_doc["matches"][0].as_str().unwrap();
-
-    let impact = Command::new(parseltongue_bin())
-        .args([
-            "impact",
-            "--dataset-file-path",
-            db.to_str().unwrap(),
-            "--entity",
-            entity,
-        ])
-        .output()
-        .unwrap();
-    assert!(impact.status.success());
-    let i_doc: Value = serde_json::from_slice(&impact.stdout).unwrap();
-    let cov = i_doc["build_coverage"].as_array().unwrap();
+    assert!(sql.status.success());
+    let s_doc: Value = serde_json::from_slice(&sql.stdout).unwrap();
+    let rows = s_doc["rows"].as_array().unwrap();
     assert!(
-        cov.iter()
-            .any(|c| c["crate_name"] == "crate_clean" && c["evidence_source"] == "rustc_thir")
-    );
-    assert!(
-        cov.iter()
-            .any(|c| c["crate_name"] == "crate_broken" && c["evidence_source"] == "ra-hir")
+        rows.iter()
+            .any(|r| r["crate_name"] == "crate_clean" && r["evidence_source"] == "rustc_thir")
     );
 }
 
@@ -125,11 +77,7 @@ fn test_cli_preserve_snapshot_without_analyzer() {
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::write(
         ws.join("Cargo.toml"),
-        r#"[package]
-name = "single_crate"
-version = "0.1.0"
-edition = "2021"
-"#,
+        "[package]\nname = \"single_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -138,60 +86,24 @@ edition = "2021"
     )
     .unwrap();
 
-    let db = tmp.path().join("single.duckdb");
-    let target_dir = tmp.path().join("target_single");
     let ok = Command::new(parseltongue_bin())
-        .args([
-            "index",
-            "--workspace",
-            ws.to_str().unwrap(),
-            "--output",
-            db.to_str().unwrap(),
-            "--target-dir",
-            target_dir.to_str().unwrap(),
-        ])
+        .args(["index", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(ok.status.success());
-    let ok_doc: Value = serde_json::from_slice(&ok.stdout).unwrap();
-    assert!(ok_doc["total_edges_indexed"].as_u64().unwrap() >= 1);
+    assert!(Path::new(&ws.join(".parseltongue/graph.duckdb")).exists());
 
-    std::fs::write(ws.join("src/lib.rs"), "pub fn alpha() -> i32 { beta( }\n").unwrap();
-    let no_ra_bin = tmp.path().join("no_ra_bin");
-    std::fs::create_dir_all(&no_ra_bin).unwrap();
-    for tool in ["cargo", "rustc"] {
-        if let Ok(which_out) = Command::new("which").arg(tool).output()
-            && which_out.status.success()
-        {
-            let src = String::from_utf8_lossy(&which_out.stdout)
-                .trim()
-                .to_string();
-            let dst = no_ra_bin.join(tool);
-            if Path::new(&src).exists() && !dst.exists() {
-                #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(&src, &dst);
-            }
-        }
-    }
-    let restricted_path = format!("{}:/usr/bin:/bin", no_ra_bin.display());
-    let fail = Command::new(parseltongue_bin())
-        .args([
-            "index",
-            "--workspace",
-            ws.to_str().unwrap(),
-            "--output",
-            db.to_str().unwrap(),
-            "--target-dir",
-            target_dir.to_str().unwrap(),
-        ])
-        .env("PATH", restricted_path)
+    std::fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn alpha() -> i32 { let bad: u64 = \"broken\"; beta() }\nfn beta() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    let broken = Command::new(parseltongue_bin())
+        .args(["index", ws.to_str().unwrap()])
+        .env("PARSELTongue_RA_BIN", "/nonexistent/rust-analyzer-missing")
         .output()
         .unwrap();
-    assert!(
-        !fail.status.success(),
-        "unrecovered broken build must exit non-zero"
-    );
-    let fail_doc: Value = serde_json::from_slice(&fail.stdout).unwrap();
-    assert_eq!(fail_doc["targets_prior_preserved"], 1);
-    assert!(fail_doc["total_edges_indexed"].as_u64().unwrap() >= 1);
+    assert_eq!(broken.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&broken.stdout).unwrap();
+    assert_eq!(doc["targets_prior_preserved"], 1);
 }

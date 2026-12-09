@@ -6,86 +6,192 @@
 
 use parseltongue_core_row_types::{BuildConfigIdentityKey, V2RaOverlayExtractionResult};
 use parseltongue_table_store_traits::{
-    V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort,
+    V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
 };
 use parseltongue_v2_rustc_adapter::{
-    RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore,
-    execute_v2_offline_query,
+    RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
+    execute_readonly_sql_json, inspect_database_schema_summary, resolve_vendor_binary,
+    third_party_licenses_text,
 };
 use serde_json::json;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-fn usage_text() -> &'static str {
-    "Parseltongue v1.9.0 — Compiler-Grounded Rust Code Graph (Level 1 + Level 2 + RA Broken Overlay)
+fn usage_text() -> String {
+    format!(
+        "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
 Usage:
-  parseltongue index --workspace <DIR> --output <GRAPH.duckdb> [--features <F1,F2>] [--target-dir <DIR>]
-  parseltongue <QUERY> --dataset-file-path <GRAPH.duckdb> [OPTIONS]
+  parseltongue index [DIR] [--features F1,F2]   Index via CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
+  parseltongue cbm <ARGS...>                    Forward arguments verbatim to vendored codebase-memory-mcp cli
+  parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
+  parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
 
-Queries (offline, <10 ms, zero compiler startup):
-  search         --dataset-file-path <DB> --query <TEXT> [--limit N]
-  callees        --dataset-file-path <DB> --entity <KEY>
-  callers        --dataset-file-path <DB> --entity <KEY> [--hops N]
-  impact         --dataset-file-path <DB> --entity <KEY>
-  implicit-try   --dataset-file-path <DB>
-  live-guards    --dataset-file-path <DB>
-  unwind-cleanup --dataset-file-path <DB>
-  vtable-unsize  --dataset-file-path <DB>
+Flags:
+  --help, -h       Show this help
+  --version, -V    Show Parseltongue and companion tool versions
+  --licenses       Show third-party license attributions
 
-Exit codes: 0 ok | 1 internal/unrecovered build failure | 2 malformed | 3 not found | 4 dataset error
-"
+Exit codes: 0 ok | 1 unrecovered build/tool failure | 2 malformed CLI/SQL | 3 not found | 4 DB/IO error
+",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+fn version_text() -> String {
+    format!(
+        "parseltongue {} (bundled companions: codebase-memory-mcp {}, rust-analyzer {})\n",
+        env!("CARGO_PKG_VERSION"),
+        VendorTool::CodebaseMemoryMcp.pinned_version(),
+        VendorTool::RustAnalyzer.pinned_version()
+    )
+}
+
+fn default_db_path(dir: &Path) -> PathBuf {
+    dir.join(".parseltongue").join("graph.duckdb")
+}
+
+fn isolated_cargo_target_dir(workspace_root: &Path) -> PathBuf {
+    let canonical = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut hasher = DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    let digest = hasher.finish();
+    std::env::var_os("HOME")
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("parseltongue")
+                .join("target")
+                .join(format!("{digest:016x}"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("parseltongue-target-{digest:016x}")))
+}
+
+fn ensure_parseltongue_gitignore(dir: &Path) -> io::Result<()> {
+    let pt_dir = dir.join(".parseltongue");
+    std::fs::create_dir_all(&pt_dir)?;
+    let gitignore = pt_dir.join(".gitignore");
+    if !gitignore.exists() {
+        std::fs::write(gitignore, "*\n")?;
+    }
+    Ok(())
+}
+
+fn run_cbm_index_step(workspace_root: &Path) -> (bool, Option<String>) {
+    let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
+        return (
+            false,
+            Some("codebase-memory-mcp binary not found in vendor cache or PATH".to_string()),
+        );
+    };
+    let abs_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let output = Command::new(&cbm_bin)
+        .args(["cli", "index_repository", "--repo-path"])
+        .arg(&abs_root)
+        .args(["--mode", "full"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => (true, None),
+        Ok(out) => (
+            false,
+            Some(format!(
+                "codebase-memory-mcp index_repository failed (exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        ),
+        Err(err) => (
+            false,
+            Some(format!("failed launching codebase-memory-mcp: {err}")),
+        ),
+    }
+}
+
+fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut features: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--features" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --features".to_string());
+                };
+                features.extend(
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty())
+                        .map(String::from),
+                );
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option for index: {arg}"));
+            }
+            positional => {
+                if dir.is_some() {
+                    return Err(format!("unexpected extra argument for index: {positional}"));
+                }
+                dir = Some(PathBuf::from(positional));
+                i += 1;
+            }
+        }
+    }
+    Ok((dir.unwrap_or_else(|| PathBuf::from(".")), features))
 }
 
 fn run_index_command(args: &[String]) -> ExitCode {
-    let Some(ws_str) =
-        flag_value(args, "--workspace").or_else(|| flag_value(args, "--workspace-root-path-value"))
-    else {
-        let _ = writeln!(io::stderr(), "missing --workspace <DIR>");
-        return ExitCode::from(2);
+    let (workspace_root, features) = match parse_index_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\n{}", usage_text());
+            return ExitCode::from(2);
+        }
     };
-    let Some(out_str) = flag_value(args, "--output")
-        .or_else(|| flag_value(args, "--store-path"))
-        .or_else(|| flag_value(args, "--dataset-output-file-path"))
-    else {
-        let _ = writeln!(io::stderr(), "missing --output <GRAPH.duckdb>");
-        return ExitCode::from(2);
-    };
-    let features: Vec<String> = flag_value(args, "--features")
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let workspace_root = PathBuf::from(ws_str);
-    let output_path = PathBuf::from(out_str);
-    let target_dir = flag_value(args, "--target-dir").map_or_else(
-        || std::env::temp_dir().join("parseltongue-v19-target"),
-        PathBuf::from,
-    );
+    if !workspace_root.exists() {
+        let _ = writeln!(
+            io::stderr(),
+            "workspace directory not found: {}",
+            workspace_root.display()
+        );
+        return ExitCode::from(3);
+    }
+    if let Err(err) = ensure_parseltongue_gitignore(&workspace_root) {
+        let _ = writeln!(
+            io::stderr(),
+            "failed creating .parseltongue directory: {err}"
+        );
+        return ExitCode::from(4);
+    }
 
+    let output_path = default_db_path(&workspace_root);
+    let target_dir = isolated_cargo_target_dir(&workspace_root);
     let start = Instant::now();
+
+    let (cbm_indexed, cbm_error) = run_cbm_index_step(&workspace_root);
+    if let Some(ref err) = cbm_error {
+        let _ = writeln!(io::stderr(), "warning: {err}");
+    }
+
     let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
-    let targets = match collector.discover_workspace_targets(&features) {
-        Ok(t) => t,
+    let discovery = match collector.discover_workspace_targets_detailed(&features) {
+        Ok(d) => d,
         Err(err) => {
             let _ = writeln!(io::stderr(), "{err}");
             return ExitCode::from(1);
         }
     };
+    let targets = discovery.targets;
+    let targets_skipped = discovery.skipped;
 
-    // D02-00b: Load existing snapshot first so a failed target never erases prior compiler facts.
     let had_existing_snapshot = output_path.exists();
     let mut store = if had_existing_snapshot {
         V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&output_path)
@@ -103,11 +209,11 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let mut level2_implicit_try = 0usize;
     let mut level2_mir_lifecycle = 0usize;
 
-    // Cache one rust-analyzer LSIF + diagnostics run per broken workspace invocation.
     let mut cached_ra_overlay: Option<Result<V2RaOverlayExtractionResult, String>> = None;
     let mut ra_diagnostics_count = 0usize;
     let mut ra_sample_diagnostics: Vec<String> = Vec::new();
     let mut ra_version: Option<String> = None;
+    let mut ra_fallback_error: Option<String> = None;
     let mut ra_overlaid_packages = std::collections::BTreeSet::new();
 
     for spec in &targets {
@@ -118,170 +224,273 @@ fn run_index_command(args: &[String]) -> ExitCode {
         let l2_mir = collector.collect_level2_mir_lifecycle(std::slice::from_ref(spec));
         match (l1, l2_try, l2_mir) {
             (Ok(r1), Ok(r2), Ok(r3)) => {
+                targets_succeeded += 1;
                 level1_calls += r1.len();
                 level2_implicit_try += r2.len();
                 level2_mir_lifecycle += r3.len();
-                let mut combined = Vec::with_capacity(r1.len() + r2.len() + r3.len());
-                combined.extend(r1);
+                let mut combined = r1;
                 combined.extend(r2);
                 combined.extend(r3);
-                if let Err(err) = store.replace_build_config_edges(&build_cfg, crate_name, combined)
-                {
-                    targets_failed.push(format!("{}: {err}", spec.build_config_label));
-                } else {
-                    targets_succeeded += 1;
-                }
+                let _ = store.replace_build_config_edges(&build_cfg, crate_name, combined);
             }
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                targets_failed.push(format!("{}: {e}", spec.build_config_label));
+            (e1, e2, e3) => {
+                let err_detail = e1
+                    .err()
+                    .or_else(|| e2.err())
+                    .or_else(|| e3.err())
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown rustc collection error".to_string());
 
                 let ra_result = cached_ra_overlay.get_or_insert_with(|| {
-                    RustAnalyzerExternalOverlay::new()
-                        .collect_broken_workspace_overlay_edges(&workspace_root, &build_cfg)
-                        .map_err(|err| err.to_string())
+                    let overlay = RustAnalyzerExternalOverlay::new();
+                    overlay
+                        .collect_broken_workspace_overlay_edges(
+                            &workspace_root,
+                            &BuildConfigIdentityKey("ra-overlay".to_string()),
+                        )
+                        .map_err(|e| e.to_string())
                 });
 
                 match ra_result {
                     Ok(extracted) if !extracted.edges.is_empty() => {
-                        ra_diagnostics_count = extracted.diagnostic_count;
-                        ra_sample_diagnostics.clone_from(&extracted.sample_diagnostics);
                         ra_version = Some(extracted.rust_analyzer_version.clone());
-
-                        if !ra_overlaid_packages.insert(crate_name.to_string()) {
-                            // Workspace LSIF already captured this failing package via an earlier target.
-                            targets_ra_overlay += 1;
-                            continue;
-                        }
-
-                        let pkg_prefix = format!("{crate_name}/");
-                        let has_pkg_scoped = extracted
-                            .edges
-                            .iter()
-                            .any(|e| e.span.relative_file_path.starts_with(&pkg_prefix));
-                        let mut target_edges: Vec<_> = extracted
+                        ra_diagnostics_count = extracted.diagnostic_count;
+                        ra_sample_diagnostics = extracted.sample_diagnostics.clone();
+                        let pkg_edges: Vec<_> = extracted
                             .edges
                             .iter()
                             .filter(|e| {
-                                !has_pkg_scoped
-                                    || e.span.relative_file_path.starts_with(&pkg_prefix)
+                                e.owner.starts_with(&format!("{crate_name}::"))
+                                    || e.span
+                                        .relative_file_path
+                                        .contains(&format!("{crate_name}/"))
+                                    || targets.len() == 1
                             })
                             .cloned()
                             .collect();
-                        for edge in &mut target_edges {
-                            edge.build_config = build_cfg.clone();
-                        }
-                        match store.replace_build_config_edges(&build_cfg, crate_name, target_edges)
-                        {
-                            Ok(count) => {
-                                targets_ra_overlay += 1;
-                                level1_ra_overlay_edges += count;
-                            }
-                            Err(_) => {
-                                if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
-                                    targets_prior_preserved += 1;
-                                }
-                            }
+                        let to_store = if pkg_edges.is_empty() {
+                            extracted.edges.clone()
+                        } else {
+                            pkg_edges
+                        };
+                        if ra_overlaid_packages.insert(crate_name.to_string()) {
+                            targets_ra_overlay += 1;
+                            level1_ra_overlay_edges += to_store.len();
+                            let ra_cfg = BuildConfigIdentityKey(format!(
+                                "ra-overlay:{}",
+                                spec.build_config_label
+                            ));
+                            let _ = store.replace_build_config_edges(&ra_cfg, crate_name, to_store);
                         }
                     }
-                    _ => {
-                        // D02-00b: Never wipe a prior good shard when both rustc and RA yield nothing.
+                    Ok(_) => {
+                        let msg =
+                            "rust-analyzer overlay produced 0 edges for broken target".to_string();
+                        ra_fallback_error = Some(msg);
                         if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
                             targets_prior_preserved += 1;
                         }
+                        targets_failed.push(format!("{}: {err_detail}", spec.build_config_label));
+                    }
+                    Err(ra_err) => {
+                        ra_fallback_error = Some(ra_err.clone());
+                        if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
+                            targets_prior_preserved += 1;
+                        }
+                        targets_failed.push(format!("{}: {err_detail}", spec.build_config_label));
                     }
                 }
             }
         }
     }
 
-    let unrecovered_total_failure = targets_succeeded == 0 && targets_ra_overlay == 0;
-    let should_persist = if unrecovered_total_failure {
-        // Only persist if we preserved prior shards (updating their provenance to prior-build);
-        // never overwrite an existing DB with an empty snapshot.
-        targets_prior_preserved > 0 && store.total_edge_count() > 0
-    } else {
-        true
-    };
+    if let Some(ref ra_err) = ra_fallback_error {
+        let _ = writeln!(
+            io::stderr(),
+            "rust-analyzer fallback failed: {ra_err}\nInstall rust-analyzer (`rustup component add rust-analyzer`) or set PARSELTongue_RA_BIN."
+        );
+    }
 
-    if should_persist && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path) {
+    let should_persist = targets_succeeded > 0 || targets_ra_overlay > 0 || !had_existing_snapshot;
+    if should_persist
+        && (targets_succeeded > 0 || targets_ra_overlay > 0 || targets_prior_preserved > 0)
+        && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path)
+    {
         let _ = writeln!(io::stderr(), "{err}");
         return ExitCode::from(4);
     }
 
-    let level2_status = if targets_failed.is_empty() {
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let level2_status = if targets_ra_overlay == 0 && targets_failed.is_empty() {
         "complete"
     } else if targets_succeeded > 0 {
         "partial_unavailable"
     } else {
         "unavailable"
     };
-
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let doc = json!({
-        "command": "index",
+    let coverage = store.query_build_coverage_summary().unwrap_or_default();
+    let payload = json!({
         "workspace_root": workspace_root.display().to_string(),
         "output_db_path": output_path.display().to_string(),
-        "elapsed_ms": elapsed_ms,
+        "cbm_indexed": cbm_indexed,
+        "cbm_error": cbm_error,
         "targets_discovered": targets.len(),
+        "targets_skipped": targets_skipped,
         "targets_succeeded": targets_succeeded,
         "targets_ra_overlay": targets_ra_overlay,
         "targets_prior_preserved": targets_prior_preserved,
         "targets_failed": targets_failed,
-        "total_edges_indexed": store.total_edge_count(),
         "level1_calls": level1_calls,
         "level1_ra_overlay_edges": level1_ra_overlay_edges,
         "level2_implicit_try": level2_implicit_try,
         "level2_mir_lifecycle": level2_mir_lifecycle,
         "level2_status": level2_status,
         "rust_analyzer_version": ra_version,
+        "ra_fallback_error": ra_fallback_error,
         "ra_diagnostics_count": ra_diagnostics_count,
         "ra_sample_diagnostics": ra_sample_diagnostics,
+        "build_coverage": coverage.iter().map(|c| json!({
+            "build_config": c.build_config.as_str(),
+            "crate_name": c.crate_name,
+            "edge_count": c.edge_count,
+            "evidence_source": c.evidence_source.as_str(),
+        })).collect::<Vec<_>>(),
+        "elapsed_ms": elapsed_ms,
     });
-    let _ = writeln!(io::stdout(), "{doc}");
+    let _ = writeln!(io::stdout(), "{payload}");
 
-    if unrecovered_total_failure {
+    if targets_succeeded == 0 && targets_ra_overlay == 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
 }
 
+fn run_cbm_command(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        let _ = writeln!(
+            io::stderr(),
+            "missing arguments for `parseltongue cbm <ARGS...>`"
+        );
+        return ExitCode::from(2);
+    }
+    let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
+        let _ = writeln!(
+            io::stderr(),
+            "codebase-memory-mcp binary not found in vendor cache or PATH"
+        );
+        return ExitCode::from(1);
+    };
+    let status = Command::new(&cbm_bin)
+        .arg("cli")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(s) => {
+            let code = s.code().unwrap_or(1);
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "failed executing codebase-memory-mcp: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn map_store_error_exit_code(err: &V2StoreQueryError) -> ExitCode {
+    match err {
+        V2StoreQueryError::DatasetNotFound { .. } => ExitCode::from(3),
+        V2StoreQueryError::ParseFailure { .. } | V2StoreQueryError::InvalidRequest { .. } => {
+            ExitCode::from(2)
+        }
+        V2StoreQueryError::IoFailure { .. } | V2StoreQueryError::ProducerCommandFailure { .. } => {
+            ExitCode::from(4)
+        }
+    }
+}
+
+fn run_schema_command(args: &[String]) -> ExitCode {
+    if args.len() > 1 {
+        let _ = writeln!(io::stderr(), "usage: parseltongue schema [DIR]");
+        return ExitCode::from(2);
+    }
+    let dir = args
+        .first()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let db_path = default_db_path(&dir);
+    match inspect_database_schema_summary(&db_path) {
+        Ok(text) => {
+            let _ = write!(io::stdout(), "{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            map_store_error_exit_code(&err)
+        }
+    }
+}
+
+fn run_sql_command(args: &[String]) -> ExitCode {
+    let Some(query) = args.first() else {
+        let _ = writeln!(
+            io::stderr(),
+            "missing SQL query: parseltongue sql \"<QUERY>\" [DIR]"
+        );
+        return ExitCode::from(2);
+    };
+    if args.len() > 2 {
+        let _ = writeln!(io::stderr(), "usage: parseltongue sql \"<QUERY>\" [DIR]");
+        return ExitCode::from(2);
+    }
+    let dir = args
+        .get(1)
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let db_path = default_db_path(&dir);
+    match execute_readonly_sql_json(&db_path, query) {
+        Ok(json_val) => {
+            let _ = writeln!(io::stdout(), "{json_val}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            map_store_error_exit_code(&err)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        let _ = write!(io::stdout(), "{}", usage_text());
-        return ExitCode::SUCCESS;
-    };
-    if matches!(cmd, "-h" | "--help" | "help") {
-        let _ = write!(io::stdout(), "{}", usage_text());
-        return ExitCode::SUCCESS;
-    }
-    if matches!(cmd, "-V" | "--version") {
-        let _ = writeln!(io::stdout(), "parseltongue {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    if cmd == "index" {
-        return run_index_command(&args[1..]);
-    }
-
-    let Some(db_str) = flag_value(&args[1..], "--dataset-file-path")
-        .or_else(|| flag_value(&args[1..], "--store-path"))
-    else {
-        let _ = writeln!(io::stderr(), "missing --dataset-file-path <GRAPH.duckdb>");
+        let _ = write!(io::stderr(), "{}", usage_text());
         return ExitCode::from(2);
     };
-
-    let store = match V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&PathBuf::from(db_str))
-    {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            return ExitCode::from(4);
+    match cmd {
+        "--help" | "-h" | "help" => {
+            let _ = write!(io::stdout(), "{}", usage_text());
+            ExitCode::SUCCESS
         }
-    };
-
-    let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
-    let code = execute_v2_offline_query(&args, &store, &mut stdout, &mut stderr);
-    ExitCode::from(code as u8)
+        "--version" | "-V" => {
+            let _ = write!(io::stdout(), "{}", version_text());
+            ExitCode::SUCCESS
+        }
+        "--licenses" => {
+            let _ = write!(io::stdout(), "{}", third_party_licenses_text());
+            ExitCode::SUCCESS
+        }
+        "index" => run_index_command(&args[1..]),
+        "cbm" => run_cbm_command(&args[1..]),
+        "schema" => run_schema_command(&args[1..]),
+        "sql" => run_sql_command(&args[1..]),
+        other => {
+            let _ = writeln!(
+                io::stderr(),
+                "unknown subcommand `{other}`\n\n{}",
+                usage_text()
+            );
+            ExitCode::from(2)
+        }
+    }
 }

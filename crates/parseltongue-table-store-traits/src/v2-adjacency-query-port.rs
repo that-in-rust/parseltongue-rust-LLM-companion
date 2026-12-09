@@ -17,6 +17,8 @@ pub enum V2StoreQueryError {
     ParseFailure { detail: String },
     #[error("v2 invalid request: {detail}")]
     InvalidRequest { detail: String },
+    #[error("v2 dataset not found: {detail}")]
+    DatasetNotFound { detail: String },
 }
 
 pub trait V2AdjacencyQueryPort: Send + Sync {

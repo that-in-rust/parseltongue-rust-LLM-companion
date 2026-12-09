@@ -18,6 +18,15 @@ impl RustAnalyzerExternalOverlay {
     }
 }
 
+fn rust_analyzer_command() -> Command {
+    match crate::vendor_binary_resolver::resolve_vendor_binary(
+        crate::vendor_binary_resolver::VendorTool::RustAnalyzer,
+    ) {
+        Some(path) => Command::new(path),
+        None => Command::new("rust-analyzer"),
+    }
+}
+
 struct FaultSpec {
     case_id: &'static str,
     fault_kind: &'static str,
@@ -102,7 +111,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
         &self,
         workspace_root: &Path,
     ) -> Result<V2RaCrosscheckSummary, V2StoreQueryError> {
-        let ver_out = Command::new("rust-analyzer")
+        let ver_out = rust_analyzer_command()
             .arg("--version")
             .output()
             .map_err(|e| V2StoreQueryError::ProducerCommandFailure {
@@ -110,7 +119,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
             })?;
         let rust_analyzer_version = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
 
-        let lsif_out = Command::new("rust-analyzer")
+        let lsif_out = rust_analyzer_command()
             .arg("lsif")
             .arg(workspace_root)
             .arg("--exclude-vendored-libraries")
@@ -144,7 +153,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
             }
         }
 
-        let diag_out = Command::new("rust-analyzer")
+        let diag_out = rust_analyzer_command()
             .arg("diagnostics")
             .arg(workspace_root)
             .output()
@@ -216,7 +225,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
             let rustc_exit_code = rc.status.code().unwrap_or(1);
             let rustc_error_codes = extract_rustc_error_codes(&String::from_utf8_lossy(&rc.stderr));
 
-            let ra = Command::new("rust-analyzer")
+            let ra = rust_analyzer_command()
                 .arg("diagnostics")
                 .arg(&work)
                 .output()
@@ -259,7 +268,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
         workspace_root: &Path,
         build_config: &BuildConfigIdentityKey,
     ) -> Result<V2RaOverlayExtractionResult, V2StoreQueryError> {
-        let ver_out = Command::new("rust-analyzer")
+        let ver_out = rust_analyzer_command()
             .arg("--version")
             .output()
             .map_err(|e| V2StoreQueryError::ProducerCommandFailure {
@@ -267,7 +276,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
             })?;
         let rust_analyzer_version = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
 
-        let lsif_out = Command::new("rust-analyzer")
+        let lsif_out = rust_analyzer_command()
             .arg("lsif")
             .arg(workspace_root)
             .arg("--exclude-vendored-libraries")
@@ -288,7 +297,7 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
         let lsif_text = String::from_utf8_lossy(&lsif_out.stdout);
         let edges = parse_lsif_callable_overlay_edges(&lsif_text, workspace_root, build_config)?;
 
-        let diag_out = Command::new("rust-analyzer")
+        let diag_out = rust_analyzer_command()
             .arg("diagnostics")
             .arg(workspace_root)
             .output()
