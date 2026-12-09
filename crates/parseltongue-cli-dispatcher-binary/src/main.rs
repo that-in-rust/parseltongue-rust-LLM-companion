@@ -10,8 +10,8 @@ use parseltongue_table_store_traits::{
 };
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
-    execute_readonly_sql_json, inspect_database_schema_summary, resolve_vendor_binary,
-    resolve_vendor_binary_detailed, third_party_licenses_text,
+    execute_readonly_sql_json, filter_workspace_only_edges, inspect_database_schema_summary,
+    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
 };
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
@@ -238,6 +238,7 @@ fn run_index_command(args: &[String]) -> ExitCode {
             let l2_mir = collector.collect_level2_mir_lifecycle(std::slice::from_ref(spec));
             match (l1, l2_try, l2_mir) {
                 (Ok(r1), Ok(r2), Ok(r3)) => {
+                    let r1 = filter_workspace_only_edges(r1);
                     targets_succeeded += 1;
                     level1_calls += r1.len();
                     level2_implicit_try += r2.len();
@@ -294,8 +295,12 @@ fn run_index_command(args: &[String]) -> ExitCode {
                                     "ra-overlay:{}",
                                     spec.build_config_label
                                 ));
+                                let mut aligned = to_store;
+                                for edge in &mut aligned {
+                                    edge.build_config = ra_cfg.clone();
+                                }
                                 let _ =
-                                    store.replace_build_config_edges(&ra_cfg, crate_name, to_store);
+                                    store.replace_build_config_edges(&ra_cfg, crate_name, aligned);
                             }
                         }
                         Ok(_) => {

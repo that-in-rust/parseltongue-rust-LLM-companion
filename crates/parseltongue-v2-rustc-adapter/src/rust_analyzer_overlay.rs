@@ -606,6 +606,10 @@ pub fn parse_lsif_callable_overlay_edges(
                 continue;
             };
             let file_defs = fn_defs_by_file.get(rel_path);
+            let file_content = std::fs::read_to_string(workspace_root.join(rel_path)).ok();
+            let file_lines: Option<Vec<String>> = file_content
+                .as_deref()
+                .map(|c| c.split_inclusive('\n').map(String::from).collect());
             for &rid in range_ids {
                 let Some(&lc) = ranges.get(&rid) else {
                     continue;
@@ -616,6 +620,9 @@ pub fn parse_lsif_callable_overlay_edges(
                         idx.checked_sub(1).and_then(|i| defs.get(i))
                     })
                     .map_or_else(|| format!("{rel_path}::<module>"), |(_, name)| name.clone());
+                let byte_range = file_lines
+                    .as_deref()
+                    .and_then(|lines| compute_utf8_byte_range(lines, lc));
 
                 deduped.insert(V2SemanticEdgeRecord {
                     build_config: build_config.clone(),
@@ -625,7 +632,7 @@ pub fn parse_lsif_callable_overlay_edges(
                     span: V2SourceSpanRange {
                         relative_file_path: rel_path.clone(),
                         line_columns: lc,
-                        byte_range: None,
+                        byte_range,
                     },
                     evidence_source: EvidenceProvenanceKind::RustAnalyzerHir,
                     from_hir_call: Some(true),
@@ -641,4 +648,29 @@ pub fn parse_lsif_callable_overlay_edges(
     }
 
     Ok(deduped.into_iter().collect())
+}
+
+fn compute_utf8_byte_range(lines: &[String], lc: [u32; 4]) -> Option<[u64; 2]> {
+    let start_line = usize::try_from(lc[0]).ok()?.checked_sub(1)?;
+    let start_col = usize::try_from(lc[1]).ok()?.checked_sub(1)?;
+    let end_line = usize::try_from(lc[2]).ok()?.checked_sub(1)?;
+    let end_col = usize::try_from(lc[3]).ok()?.checked_sub(1)?;
+    if start_line >= lines.len() || end_line >= lines.len() {
+        return None;
+    }
+    let start_prefix: usize = lines.get(..start_line)?.iter().map(String::len).sum();
+    let end_prefix: usize = lines.get(..end_line)?.iter().map(String::len).sum();
+    let start_line_str = lines.get(start_line)?;
+    let end_line_str = lines.get(end_line)?;
+    let start_off = start_line_str
+        .char_indices()
+        .nth(start_col)
+        .map_or(start_line_str.len(), |(idx, _)| idx);
+    let end_off = end_line_str
+        .char_indices()
+        .nth(end_col)
+        .map_or(end_line_str.len(), |(idx, _)| idx);
+    let byte_start = u64::try_from(start_prefix.checked_add(start_off)?).ok()?;
+    let byte_end = u64::try_from(end_prefix.checked_add(end_off)?).ok()?;
+    (byte_end >= byte_start).then_some([byte_start, byte_end])
 }

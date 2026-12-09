@@ -122,7 +122,8 @@ impl RustcThirMirCollector {
             .arg("--manifest-path")
             .arg(self.workspace_root.join("Cargo.toml"));
         if let Some(pkg) = &spec.package_name {
-            cmd.arg("-p").arg(pkg);
+            let pkg_spec = self.resolve_cargo_package_spec(pkg);
+            cmd.arg("-p").arg(pkg_spec);
         }
         if !spec.features.is_empty() {
             cmd.arg("--features").arg(spec.features.join(","));
@@ -239,6 +240,24 @@ impl RustcThirMirCollector {
                                     source_dirs.insert(src_dir.canonicalize().unwrap_or(src_dir));
                                 }
                             }
+                            if let Some(targets) =
+                                pkg.get("targets").and_then(serde_json::Value::as_array)
+                            {
+                                for target in targets {
+                                    if let Some(src_path_str) =
+                                        target.get("src_path").and_then(serde_json::Value::as_str)
+                                        && let Some(parent) = Path::new(src_path_str).parent()
+                                        && parent.is_dir()
+                                    {
+                                        let canon = parent
+                                            .canonicalize()
+                                            .unwrap_or_else(|_| parent.to_path_buf());
+                                        if canon.starts_with(&base_root) {
+                                            source_dirs.insert(canon);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -251,6 +270,21 @@ impl RustcThirMirCollector {
                 Ok(out)
             })
             .clone()
+    }
+
+    pub fn resolve_cargo_package_spec(&self, pkg_name: &str) -> String {
+        if let Ok(meta) = self.load_workspace_metadata()
+            && let Some(packages) = meta.get("packages").and_then(serde_json::Value::as_array)
+        {
+            for pkg in packages {
+                if pkg.get("name").and_then(serde_json::Value::as_str) == Some(pkg_name)
+                    && let Some(id) = pkg.get("id").and_then(serde_json::Value::as_str)
+                {
+                    return id.to_string();
+                }
+            }
+        }
+        pkg_name.to_string()
     }
 
     pub fn discover_workspace_targets_detailed(
@@ -438,7 +472,26 @@ fn expand_effective_features(
     enabled
 }
 
+pub fn is_sysroot_macro_path(path: &str) -> bool {
+    path.starts_with("library/std/")
+        || path.starts_with("library/core/")
+        || path.starts_with("library/alloc/")
+        || path.starts_with("/rustc/")
+        || path.starts_with("registry/")
+        || path.contains("/lib/rustlib/src/rust/library/")
+}
+
+pub fn filter_workspace_only_edges(edges: Vec<V2SemanticEdgeRecord>) -> Vec<V2SemanticEdgeRecord> {
+    edges
+        .into_iter()
+        .filter(|e| !is_sysroot_macro_path(&e.span.relative_file_path))
+        .collect()
+}
+
 fn is_workspace_source_path(path: &str, src_lines: &HashMap<String, Vec<String>>) -> bool {
+    if is_sysroot_macro_path(path) {
+        return false;
+    }
     if src_lines.contains_key(path) {
         return true;
     }
@@ -641,6 +694,8 @@ fn parse_thir_calls(
                 detail: format!("missing from_hir_call in THIR Call under {owner}"),
             })?;
 
+            let detail_label = is_sysroot_macro_path(&span.relative_file_path)
+                .then(|| "sysroot_macro".to_string());
             rows.push(V2SemanticEdgeRecord {
                 build_config: BuildConfigIdentityKey(build_config.to_string()),
                 relation,
@@ -650,7 +705,7 @@ fn parse_thir_calls(
                 evidence_source: EvidenceProvenanceKind::RustcThir,
                 from_hir_call: Some(hir),
                 syntax_context: syntax_ctx,
-                detail_label: None,
+                detail_label,
                 secondary_type: None,
                 basic_block: None,
                 local_slot: None,

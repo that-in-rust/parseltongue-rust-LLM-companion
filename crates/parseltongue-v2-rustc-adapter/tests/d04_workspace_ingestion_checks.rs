@@ -354,3 +354,158 @@ fn test_execute_reference_markdown_queries() {
         );
     }
 }
+
+#[test]
+fn test_exclude_sysroot_macro_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("macro_ws");
+    fs::create_dir_all(ws.join("src")).expect("mkdir");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"macro_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("cargo toml");
+    fs::write(
+        ws.join("src/main.rs"),
+        "fn helper() { println!(\"hi {}\", 42); }\nfn main() { helper(); }\n",
+    )
+    .expect("main.rs");
+
+    let target_dir = tmp.path().join("target");
+    let collector = RustcThirMirCollector::new(&ws, &target_dir);
+    let targets = collector.discover_workspace_targets(&[]).expect("discover");
+    let l1 = collector.collect_level1_thir_calls(&targets).expect("l1");
+    let filtered = parseltongue_v2_rustc_adapter::filter_workspace_only_edges(l1);
+
+    assert!(
+        filtered
+            .iter()
+            .any(|e| e.span.relative_file_path == "src/main.rs"),
+        "expected workspace call in src/main.rs"
+    );
+    let leaked: Vec<_> = filtered
+        .iter()
+        .filter(|e| {
+            e.span.relative_file_path.starts_with("library/")
+                || e.span.relative_file_path.starts_with("/rustc/")
+        })
+        .map(|e| e.span.relative_file_path.clone())
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "REQ-RUST-220.1: sysroot macro paths must not leak into v2_edges, found: {leaked:?}"
+    );
+}
+
+#[test]
+fn test_populate_non_src_target_bytes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("custom_root_ws");
+    fs::create_dir_all(ws.join("custom_bin")).expect("mkdir");
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[package]
+name = "custom_root_ws"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "custom_app"
+path = "custom_bin/app.rs"
+"#,
+    )
+    .expect("cargo toml");
+    fs::write(
+        ws.join("custom_bin/app.rs"),
+        "fn ping() -> usize { 7 }\nfn main() { let _ = ping(); }\n",
+    )
+    .expect("app.rs");
+
+    let target_dir = tmp.path().join("target");
+    let collector = RustcThirMirCollector::new(&ws, &target_dir);
+    let targets = collector.discover_workspace_targets(&[]).expect("discover");
+    let l1 = collector.collect_level1_thir_calls(&targets).expect("l1");
+    let app_edges: Vec<_> = l1
+        .iter()
+        .filter(|e| e.span.relative_file_path == "custom_bin/app.rs")
+        .collect();
+    assert!(
+        !app_edges.is_empty(),
+        "REQ-RUST-221.1: expected edges in custom_bin/app.rs"
+    );
+    assert!(
+        app_edges.iter().all(|e| e.span.byte_range.is_some()),
+        "REQ-RUST-221.1: all edges in custom_bin/app.rs must have populated byte_range, got: {app_edges:#?}"
+    );
+}
+
+#[test]
+fn test_populate_overlay_byte_ranges() {
+    use parseltongue_core_row_types::BuildConfigIdentityKey;
+    use parseltongue_table_store_traits::V2OverlayDiagnosticPort;
+    use parseltongue_v2_rustc_adapter::RustAnalyzerExternalOverlay;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("broken_ra_ws");
+    fs::create_dir_all(ws.join("src")).expect("mkdir");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"broken_ra_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("cargo toml");
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn leaf(x: usize) -> usize { x + 1 }\npub fn caller(s: String) -> usize { drop(s); let _ = leaf(1); s.len() }\n",
+    )
+    .expect("lib.rs");
+
+    let overlay = RustAnalyzerExternalOverlay::new();
+    let res = overlay
+        .collect_broken_workspace_overlay_edges(
+            &ws,
+            &BuildConfigIdentityKey("ra-overlay".to_string()),
+        )
+        .expect("ra overlay");
+    assert!(!res.edges.is_empty(), "expected ra-hir edges");
+    assert!(
+        res.edges.iter().any(|e| e.span.byte_range.is_some()),
+        "REQ-RUST-222.1: ra-hir overlay edges must populate byte_range, got: {:#?}",
+        res.edges
+    );
+}
+
+#[test]
+fn test_exclude_registry_std_detect_paths() {
+    use parseltongue_v2_rustc_adapter::is_sysroot_macro_path;
+
+    assert!(is_sysroot_macro_path("library/std/src/macros.rs"));
+    assert!(is_sysroot_macro_path(
+        "/home/ubuntu/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/std_detect/src/detect/macros.rs"
+    ));
+    assert!(is_sysroot_macro_path("registry/log-0.4.35/src/macros.rs"));
+    assert!(!is_sysroot_macro_path("src/lib.rs"));
+    assert!(!is_sysroot_macro_path("crates/core/src/main.rs"));
+}
+
+#[test]
+fn test_disambiguate_cargo_package_spec() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("pkg_spec_ws");
+    fs::create_dir_all(ws.join("src")).expect("mkdir");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"pkg_spec_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("cargo toml");
+    fs::write(ws.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("lib.rs");
+
+    let target_dir = tmp.path().join("target");
+    let collector = RustcThirMirCollector::new(&ws, &target_dir);
+    let targets = collector.discover_workspace_targets(&[]).expect("discover");
+    assert_eq!(targets.len(), 1);
+    let pkg_spec = collector.resolve_cargo_package_spec("pkg_spec_ws");
+    assert!(
+        pkg_spec.contains("path+file://") || pkg_spec.contains('#') || pkg_spec.contains('@'),
+        "REQ-RUST-224.1: discovered package spec must be unambiguous Cargo PackageId, got: {pkg_spec}"
+    );
+}
