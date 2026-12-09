@@ -1,21 +1,56 @@
-# Parseltongue
+# Parseltongue v2.0.0
 
-Most code-graph tools (like Codebase Memory MCP) read the text you typed. Parseltongue asks the Rust compiler what it actually built, and saves that answer to a local DuckDB file so coding agents can query it offline.
+Most code-graph tools (like [Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp)) read the text you typed. Parseltongue pairs with Codebase Memory MCP and asks the Rust compiler (`rustc` THIR + MIR) what it actually built, saving compiler-proven facts into a local DuckDB file so coding agents can query them with SQL.
+
+## The entire CLI (4 verbs)
+
+```sh
+parseltongue index [DIR] [--features F1,F2]   # Index via CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
+parseltongue cbm <ARGS...>                    # Forward queries verbatim to Codebase Memory MCP CLI
+parseltongue schema [DIR]                     # Print DuckDB tables, columns, and distinct enum values
+parseltongue sql "<QUERY>" [DIR]              # Run read-only SQL against <DIR>/.parseltongue/graph.duckdb
+```
+
+Flags: `--help`, `--version`, `--licenses`.
 
 ## 60-second example: does this build page anyone?
 
-[Watch the 63-second video](docs/d03-phase-20261208/pager-demo.mp4) · [Run it yourself](docs/d03-phase-20261208/a01-p3-objective.md#run-the-demo-by-hand) · [See the code](docs/d03-phase-20261208/pager/src/main.rs)
+Fixture: [`docs/fixtures/pager/src/main.rs`](docs/fixtures/pager/src/main.rs) has two `#[cfg]` alert paths: `log_only` (default) and `page` (`--features live`).
 
-One file has two alert paths: `log_only` and `page`. A text-based tool sees both. Parseltongue shows which one is actually compiled into your build: the default build only compiles `log_only`; the `live` build compiles `page`.
+```sh
+parseltongue index docs/fixtures/pager
+parseltongue index docs/fixtures/pager --features live
 
-## What if the code doesn't compile yet?
+parseltongue sql \
+  "SELECT build_config, owner_short, target_short, relation FROM v2_edges WHERE owner_short = 'alert'" \
+  docs/fixtures/pager
+```
 
-- **Code compiles:** Parseltongue saves exact compiler-proven calls and hidden control flow.
-- **Code has typos or compile errors:** Parseltongue falls back to `rust-analyzer` for best-effort call lookup and clearly labels that deeper checks are unavailable until the build passes.
-- **Everything fails:** Parseltongue exits with an error and keeps your last good snapshot instead of wiping it.
+Result:
+- `default:pager:bin:pager`: `alert -> log_only`
+- `live:pager:bin:pager`: `alert -> page`
 
-## Try it
+## What `rustc` MIR catches that text graphs cannot see
 
-Download the [v1.9.1 binary](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v1.9.1) or build it with `cargo build --release --bin parseltongue`.
+On [`tokio`](https://github.com/tokio-rs/tokio) (`feddb7f`, `--features full`), `parseltongue index /tmp/tokio-bench --features full` indexes **7/7 targets** (0 failed, 2 feature-gated bins skipped) and extracts **21,038 compiler-proven edges** in 39.2 s (including full Codebase Memory MCP indexing):
+- `16,985` direct calls (`direct_fn_def`) + `7` indirect/other calls
+- `345` implicit `?` `FromResidual::from_residual` conversions (`implicit_try`)
+- `671` calls executed while holding a lock guard (`live_guard_at_call`)
+- `1,572` panic unwind cleanup drops (`unwind_cleanup`) + `684` normal `implicit_drop`
+- `576` `dyn Trait` vtable coercions (`vtable_unsize`)
 
-[Documentation](docs/README.md) · [Demos, benchmarks, and history](docs/history/README.md)
+See [`docs/d04-phase-20261209/QUERY-REFERENCE.md`](docs/d04-phase-20261209/QUERY-REFERENCE.md) for CI-tested DuckDB SQL queries (including cycle-safe `WITH RECURSIVE` multi-hop callers).
+
+## Broken-code resilience
+
+- **Code compiles:** saves exact `rustc` THIR + MIR facts (`rustc_thir`, `rustc_mir`).
+- **Code has syntax/type errors:** falls back to `rust-analyzer` (`ra-hir`) and marks Level-2 MIR unavailable until the build passes.
+- **Both fail:** surfaces an explicit `ra_fallback_error` + stderr diagnostic, preserves your last good snapshot (`prior-build`), and exits `1`.
+
+## Build from source
+
+```sh
+cargo build --release --bin parseltongue
+```
+
+[D04 Executable Specification](docs/d04-phase-20261209/D04-MASTER-SPEC.md) · [SQL Query Reference](docs/d04-phase-20261209/QUERY-REFERENCE.md) · [Backlog](docs/d04-phase-20261209/BACKLOG.md)
