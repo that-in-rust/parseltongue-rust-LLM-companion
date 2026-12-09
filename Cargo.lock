@@ -825,6 +825,7 @@ name = "parseltongue-v2-rustc-adapter"
 version = "2.0.0"
 dependencies = [
  "duckdb",
+ "flate2",
  "parseltongue-core-row-types",
  "parseltongue-table-store-traits",
  "serde_json",

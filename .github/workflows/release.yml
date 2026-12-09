@@ -1,4 +1,4 @@
-name: Release Multi-Platform Binaries
+name: Release Multi-Platform Single Binaries
 
 on:
   push:
@@ -7,19 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to upload binaries to (e.g. v1.8.0)'
+        description: 'Release tag to upload binaries to (e.g. v2.0.0)'
         required: true
         type: string
 
 env:
   CARGO_TERM_COLOR: always
+  CBM_VERSION: v0.12.1
+  RA_VERSION: 2026-12-07
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
-    name: Build ${{ matrix.platform }} binary
+    name: Build ${{ matrix.platform }} single binary
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -30,24 +32,36 @@ jobs:
             platform: macos-arm64
             binary_name: parseltongue
             asset_name: parseltongue-macos-arm64
+            cbm_asset: codebase-memory-mcp-darwin-arm64.tar.gz
+            ra_asset: rust-analyzer-aarch64-apple-darwin.gz
+            smoke_test: true
 
           - os: macos-latest
             target: x86_64-apple-darwin
             platform: macos-x86_64
             binary_name: parseltongue
             asset_name: parseltongue-macos-x86_64
+            cbm_asset: codebase-memory-mcp-darwin-amd64.tar.gz
+            ra_asset: rust-analyzer-x86_64-apple-darwin.gz
+            smoke_test: false
 
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
             binary_name: parseltongue
             asset_name: parseltongue-linux-x86_64
+            cbm_asset: codebase-memory-mcp-linux-amd64-portable.tar.gz
+            ra_asset: rust-analyzer-x86_64-unknown-linux-gnu.gz
+            smoke_test: true
 
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
             binary_name: parseltongue.exe
             asset_name: parseltongue-windows-x86_64.exe
+            cbm_asset: codebase-memory-mcp-windows-amd64.zip
+            ra_asset: rust-analyzer-x86_64-pc-windows-msvc.zip
+            smoke_test: true
 
     steps:
       - name: Checkout code
@@ -70,19 +84,82 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build release binary
-        run: cargo build --release --bin parseltongue --target ${{ matrix.target }}
+      - name: Fetch pinned companion binaries (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vendor-stage/cbm vendor-stage/ra
+          curl -fsSL "https://github.com/DeusData/codebase-memory-mcp/releases/download/${CBM_VERSION}/${{ matrix.cbm_asset }}" -o vendor-stage/cbm.tar.gz
+          tar -xzf vendor-stage/cbm.tar.gz -C vendor-stage/cbm
+          CBM_BIN=$(find vendor-stage/cbm -type f -name 'codebase-memory-mcp' | head -n 1)
+          test -f "$CBM_BIN"
+          chmod +x "$CBM_BIN"
+
+          curl -fsSL "https://github.com/rust-lang/rust-analyzer/releases/download/${RA_VERSION}/${{ matrix.ra_asset }}" -o vendor-stage/ra.gz
+          gunzip -c vendor-stage/ra.gz > vendor-stage/ra/rust-analyzer
+          chmod +x vendor-stage/ra/rust-analyzer
+
+          echo "PARSELTongue_BUNDLE_CBM_PATH=$(pwd)/${CBM_BIN}" >> "$GITHUB_ENV"
+          echo "PARSELTongue_BUNDLE_RA_PATH=$(pwd)/vendor-stage/ra/rust-analyzer" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned companion binaries (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path vendor-stage/cbm, vendor-stage/ra | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/DeusData/codebase-memory-mcp/releases/download/$env:CBM_VERSION/${{ matrix.cbm_asset }}" -OutFile vendor-stage/cbm.zip
+          Expand-Archive -Path vendor-stage/cbm.zip -DestinationPath vendor-stage/cbm -Force
+          $cbmBin = (Get-ChildItem -Path vendor-stage/cbm -Recurse -Filter "codebase-memory-mcp.exe" | Select-Object -First 1).FullName
+          if (-not $cbmBin) { throw "codebase-memory-mcp.exe not found in archive" }
+
+          Invoke-WebRequest -Uri "https://github.com/rust-lang/rust-analyzer/releases/download/$env:RA_VERSION/${{ matrix.ra_asset }}" -OutFile vendor-stage/ra.zip
+          Expand-Archive -Path vendor-stage/ra.zip -DestinationPath vendor-stage/ra -Force
+          $raBin = (Get-ChildItem -Path vendor-stage/ra -Recurse -Filter "rust-analyzer.exe" | Select-Object -First 1).FullName
+          if (-not $raBin) { throw "rust-analyzer.exe not found in archive" }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "PARSELTongue_BUNDLE_CBM_PATH=$cbmBin"
+          Add-Content -Path $env:GITHUB_ENV -Value "PARSELTongue_BUNDLE_RA_PATH=$raBin"
+
+      - name: Build single self-contained release binary
+        run: cargo build --release --features bundle-vendor-bins --bin parseltongue --target ${{ matrix.target }}
 
       - name: Strip binary (Linux/macOS)
         if: matrix.os != 'windows-latest'
         run: strip target/${{ matrix.target }}/release/${{ matrix.binary_name }}
+
+      - name: Smoke-test standalone single binary (Unix)
+        if: matrix.os != 'windows-latest' && matrix.smoke_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+          TMP_HOME=$(mktemp -d)
+          OUT=$(HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" --version)
+          echo "$OUT"
+          echo "$OUT" | grep -q "codebase-memory-mcp: embedded, rust-analyzer: embedded"
+          HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" cbm list_projects
+
+      - name: Smoke-test standalone single binary (Windows)
+        if: matrix.os == 'windows-latest' && matrix.smoke_test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+          $out = & $bin --version
+          Write-Host $out
+          if ($out -notmatch "codebase-memory-mcp: embedded, rust-analyzer: embedded") {
+            throw "Expected embedded companions in --version output, got: $out"
+          }
+          & $bin cbm list_projects
 
       - name: Stage release asset
         shell: bash
         run: |
           cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} target/${{ matrix.target }}/release/${{ matrix.asset_name }}
 
-      - name: Upload binary to release
+      - name: Upload single binary to release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}

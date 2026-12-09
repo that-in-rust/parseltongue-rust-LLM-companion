@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+bundle-vendor-bins = ["parseltongue-v2-rustc-adapter/bundle-vendor-bins"]
+
 [[bin]]
 name = "parseltongue"
 path = "src/main.rs"
