@@ -44,7 +44,7 @@ On first use, `parseltongue` extracts the embedded `codebase-memory-mcp` and `ru
 ```
 
 **Why this works:**
-- **Codebase Memory MCP queries stay 100% Codebase Memory MCP:** `parseltongue cbm ...` and `parseltongue mcp` forward directly to the bundled `codebase-memory-mcp` without modifying a single line of upstream code.
+- **Codebase Memory MCP queries stay 100% Codebase Memory MCP:** `codebase-memory-mcp` runs in two native modes — **MCP stdio server** (no args: JSON-RPC over stdin/stdout for Claude Code, Cursor, Devin, Codex) and **CLI mode** (`codebase-memory-mcp cli <tool> --flags...` for all 17 tools). `parseltongue mcp` spawns the bundled binary with inherited stdin/stdout/stderr and exit code; `parseltongue cbm <ARGS...>` forwards `<ARGS...>` verbatim to `<bundled-cbm> cli <ARGS...>` with inherited stdio and exit code. Zero JSON translation, zero schema drift, guaranteed byte-identical output (verified by an integration test comparing `parseltongue cbm ...` against calling `codebase-memory-mcp` directly).
 - **Parseltongue exists for ingestion + compiler truth:** `parseltongue index` runs CBM + `rustc` THIR/MIR (with bundled `rust-analyzer` fallback) and writes `.parseltongue/graph.duckdb`.
 - **LLMs query DuckDB directly:** `parseltongue sql "<SQL>"` uses our already-bundled `libduckdb` (eliminating external `duckdb` CLI installs and DuckDB storage-version mismatches), backed by `parseltongue schema` and a CI-tested `QUERY-REFERENCE.md` (with `owner_short`/`target_short` columns and a cycle-safe `WITH RECURSIVE` template).
 
