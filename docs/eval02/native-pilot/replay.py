@@ -52,6 +52,12 @@ def main():
     ap.add_argument("name", choices=TASKS)
     ap.add_argument("arm", choices=list("ABC"))
     ap.add_argument(
+        "--mode",
+        choices=["inventory", "assigned"],
+        default="inventory",
+        help="Select the original or directed repair patches",
+    )
+    ap.add_argument(
         "--parquet", type=Path, help="Use an existing copy of the pinned dataset"
     )
     a = ap.parse_args()
@@ -89,11 +95,14 @@ def main():
         expected = run(a.name, src, test_patch, str(reference), root / "expected")
         if expected["suite"].get("exit") != 0:
             raise RuntimeError("reference did not pass on this host")
+        patch_dir = (
+            HERE / "assigned" / "patches" if a.mode == "assigned" else HERE / "patches"
+        )
         result = run(
             a.name,
             src,
             test_patch,
-            str(HERE / "patches" / f"{a.name}-{a.arm}.patch"),
+            str(patch_dir / f"{a.name}-{a.arm}.patch"),
             root / "candidate",
         )
         passed = resolved(result["suite"], expected["suite"])

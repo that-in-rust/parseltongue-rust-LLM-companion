@@ -10,6 +10,7 @@ import tarfile
 import time
 from pathlib import Path
 
+from guided import AssignedNavigation
 from native import CBM, CHAIN, run_box
 
 COMMON = """Solve the supplied public Rust issue. Inspect, edit and test the checkout and submit your best fix.
@@ -104,6 +105,7 @@ class Session:
             product=self.a.pt if product else None,
             seconds=seconds,
         )
+        self.last_stdout = out
         # Callback for recording operational failure and latency independently of model actions.
         self.subcalls.append(
             {
@@ -331,16 +333,44 @@ def interact(a, adapter):
         {"role": "system", "content": card},
         {"role": "user", "content": a.issue.read_text()},
     ]
+    guided = AssignedNavigation(s) if a.mode == "assigned" else None
+    first, onboarding = guided.first_turn() if guided else ("", {})
+    if guided:
+        head[0]["content"] += "\n" + guided.instructions()
     status = "budget"
     events = []
     while count < 50 and time.monotonic() - start < 1800:
+        recent = history[-10:]
+        if guided and guided.guide:
+            # The newest tool result remains intact; the agent can reread the guide at any time.
+            recent = [
+                dict(
+                    m,
+                    content=m["content"].replace(
+                        guided.guide.strip(), "[Previously delivered Parseltongue SOP]"
+                    ),
+                )
+                if i < len(recent) - 1 and m["role"] == "user"
+                else m
+                for i, m in enumerate(recent)
+            ]
+        reminder = (
+            (
+                " Required navigation still outstanding: "
+                + ", ".join(guided.missing())
+                + "."
+            )
+            if guided and guided.missing()
+            else ""
+        )
         msgs = (
             head
-            + history[-10:]
+            + ([{"role": "user", "content": first}] if first and count == 0 else [])
+            + recent
             + [
                 {
                     "role": "user",
-                    "content": f"Turn {count + 1}, cumulative tokens used {used}. Choose one action.",
+                    "content": f"Turn {count + 1}, cumulative tokens used {used}. Choose one action.{reminder}",
                 }
             ]
         )
@@ -365,7 +395,7 @@ def interact(a, adapter):
         ok = False
         try:
             obj = json.loads(content)
-            result = s.action(obj)
+            result = guided.action(obj) if guided else s.action(obj)
             ok = True
         except (ValueError, KeyError, TypeError, OSError, IndexError) as e:
             result = "Tool error: " + str(e)[:320]
@@ -398,6 +428,9 @@ def interact(a, adapter):
     rec = {
         "arm": a.arm,
         "model": MODEL,
+        "mode": a.mode,
+        "onboarding": onboarding,
+        "navigation_evidence": guided.evidence if guided else {},
         "finish": status,
         "calls": count,
         "tokens": used,
@@ -413,6 +446,12 @@ if __name__ == "__main__":
     for key in ("work", "base", "issue", "grep", "pt"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--arm", choices=["A", "B", "C"], required=True)
+    parser.add_argument(
+        "--mode",
+        choices=["inventory", "assigned"],
+        default="inventory",
+        help="Use assigned for the directed replication; inventory reproduces the original prompts.",
+    )
     a = parser.parse_args()
     from agent.auxiliary_client import _build_codex_client
 
