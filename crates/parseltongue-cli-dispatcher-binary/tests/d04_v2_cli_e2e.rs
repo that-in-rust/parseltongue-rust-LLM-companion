@@ -3,11 +3,22 @@
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn parseltongue_bin() -> &'static str {
     env!("CARGO_BIN_EXE_parseltongue")
+}
+
+const SOP_COMMAND: &str = "parseltongue sop";
+const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
+
+fn assert_sop_hint(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(SOP_COMMAND),
+        "missing SOP reference in stderr: {stderr}"
+    );
 }
 
 fn create_minimal_crate(root: &Path) {
@@ -31,6 +42,7 @@ fn test_dispatch_v2_minimal_cli() {
         .output()
         .unwrap();
     assert!(ver.status.success());
+    assert_sop_hint(&ver);
     let ver_str = String::from_utf8_lossy(&ver.stdout);
     assert!(
         ver_str.contains(env!("CARGO_PKG_VERSION")),
@@ -42,8 +54,9 @@ fn test_dispatch_v2_minimal_cli() {
         .output()
         .unwrap();
     assert!(help.status.success());
+    assert_sop_hint(&help);
     let help_str = String::from_utf8_lossy(&help.stdout);
-    for verb in ["index", "cbm", "schema", "sql"] {
+    for verb in ["index", "cbm", "schema", "sql", "sop"] {
         assert!(help_str.contains(verb), "missing verb {verb} in --help");
     }
 
@@ -61,11 +74,54 @@ fn test_dispatch_v2_minimal_cli() {
             .arg(legacy)
             .output()
             .unwrap();
+        assert_sop_hint(&out);
         assert_eq!(
             out.status.code(),
             Some(2),
             "REQ-RUST-205.1: removed legacy verb `{legacy}` must exit 2"
         );
+    }
+}
+
+#[test]
+fn test_sop_available_offline_and_full_mode_preserves_stdout() {
+    let empty = TempDir::new().unwrap();
+    let run = |arg: &str, full: bool| {
+        let mut command = Command::new(parseltongue_bin());
+        command
+            .current_dir(empty.path())
+            .env("PATH", "")
+            .env_remove("PARSELTONGUE_SOP");
+        if full {
+            command.env("PARSELTONGUE_SOP", "full");
+        }
+        let output = command.arg(arg).output().unwrap();
+        assert!(output.status.success());
+        assert_sop_hint(&output);
+        output
+    };
+    for full in [false, true] {
+        let guide = run("sop", full);
+        assert_eq!(guide.stdout, SOP.as_bytes());
+        assert!(!String::from_utf8_lossy(&guide.stderr).contains(SOP));
+    }
+    let compact = run("--help", false);
+    let full = run("--help", true);
+    assert_eq!(compact.stdout, full.stdout);
+    assert!(!String::from_utf8_lossy(&compact.stderr).contains(SOP));
+    assert!(String::from_utf8_lossy(&full.stderr).contains(SOP));
+}
+
+#[test]
+fn test_missing_command_and_invalid_sop_arguments() {
+    for args in [vec![], vec!["sop", "unexpected"]] {
+        let out = Command::new(parseltongue_bin())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_sop_hint(&out);
     }
 }
 
@@ -106,6 +162,7 @@ fn test_print_vendored_thirdparty_licenses() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("DeusData"), "must credit DeusData");
+    assert_sop_hint(&out);
     assert!(text.contains("MIT"), "must include MIT license notice");
     assert!(text.contains("rust-analyzer"), "must credit rust-analyzer");
 }
@@ -130,8 +187,10 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
         idx_stderr.contains("[cbm]") && idx_stderr.contains("[1/"),
         "REQ-RUST-214.1: expected stderr progress lines, got: {idx_stderr}"
     );
-    let _idx_json: Value = serde_json::from_slice(&idx.stdout)
+    assert_sop_hint(&idx);
+    let idx_json: Value = serde_json::from_slice(&idx.stdout)
         .expect("REQ-RUST-214.1: stdout must remain strict JSON");
+    assert_eq!(idx_json["agent_sop"], SOP_COMMAND);
     assert!(ws.join(".parseltongue/graph.duckdb").is_file());
     assert_eq!(
         fs::read_to_string(ws.join(".parseltongue/.gitignore")).unwrap(),
@@ -144,6 +203,7 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
         .output()
         .unwrap();
     assert!(schema.status.success());
+    assert_sop_hint(&schema);
     let schema_str = String::from_utf8_lossy(&schema.stdout);
     assert!(schema_str.contains("owner_short"));
     assert!(schema_str.contains("target_short"));
@@ -164,6 +224,8 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
         String::from_utf8_lossy(&sql.stderr)
     );
     let doc: Value = serde_json::from_slice(&sql.stdout).unwrap();
+    assert_sop_hint(&sql);
+    assert_eq!(doc["agent_sop"], SOP_COMMAND);
     assert!(doc["row_count"].as_u64().unwrap_or(0) >= 1);
     assert_eq!(doc["rows"][0]["target_short"], "page");
 
@@ -172,6 +234,7 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
         .args(["sql", "DROP TABLE v2_edges", ws.to_str().unwrap()])
         .output()
         .unwrap();
+    assert_sop_hint(&drop_out);
     assert!(
         !drop_out.status.success(),
         "REQ-RUST-204.1: mutating SQL must be rejected"
@@ -209,6 +272,8 @@ fn test_report_missing_analyzer_error() {
         "REQ-RUST-202.1: zero succeeded targets must exit 1"
     );
     let doc: Value = serde_json::from_slice(&broken.stdout).unwrap();
+    assert_eq!(doc["agent_sop"], SOP_COMMAND);
+    assert_sop_hint(&broken);
     assert!(
         doc["ra_fallback_error"].is_string(),
         "REQ-RUST-202.1: ra_fallback_error must be non-null when RA fails, got: {doc}"
@@ -237,4 +302,25 @@ fn test_forward_cbm_arguments_verbatim() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!out.stdout.is_empty());
+    assert_sop_hint(&out);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sop_preserves_cbm_stdout_and_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let companion = tmp.path().join("cbm");
+    fs::write(&companion, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 19\n").unwrap();
+    fs::set_permissions(&companion, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = Command::new(parseltongue_bin())
+        .env("PARSELTongue_CBM_BIN", &companion)
+        .env("PARSELTONGUE_SOP", "full")
+        .args(["cbm", "two words", "--example"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(19));
+    assert_eq!(out.stdout, b"cli\ntwo words\n--example\n");
+    assert_sop_hint(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains(SOP));
 }

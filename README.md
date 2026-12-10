@@ -116,16 +116,19 @@ Code state                 Parseltongue behavior (never panics, never corrupts D
 
 ---
 
-## The Entire CLI (4 Verbs)
+## CLI commands
 
 ```sh
 parseltongue index [DIR] [--features F1,F2]   # Concurrent CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
 parseltongue cbm <ARGS...>                    # Verbatim passthrough to embedded Codebase Memory MCP CLI
 parseltongue schema [DIR]                     # Print DuckDB tables, columns, and distinct enum values
 parseltongue sql "<QUERY>" [DIR]              # Run read-only SQL against <DIR>/.parseltongue/graph.duckdb
+parseltongue sop                              # Read the built-in agent operating guide, even offline
 ```
 
 Meta flags: `--help`, `--version` (truthful provenance: `embedded`, `cache:<path>`, `external:<path>`, or `missing`), `--licenses`.
+
+The [Parseltongue agent SOP](docs/parseltongue-sop/SOP.md) walks through choosing a command, checking build coverage, and verifying a finding. Every invocation points to `parseltongue sop` on stderr. The `index` and `sql` JSON responses also carry the command in `agent_sop`. Set `PARSELTONGUE_SOP=full` to receive the guide on stderr with each response. The `sop` command itself prints the guide once on stdout.
 
 ### 60-Second Quickstart
 
