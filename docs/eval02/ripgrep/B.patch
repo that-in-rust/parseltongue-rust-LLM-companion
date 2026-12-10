@@ -1,0 +1,84 @@
+diff --git a/crates/printer/src/util.rs b/crates/printer/src/util.rs
+index 434deec7ca4f31c129bffe4647372890e5b65138..76bc5fa3bfa2fbf5ae47ca6de6fca321414589cc 100644
+--- a/crates/printer/src/util.rs
++++ b/crates/printer/src/util.rs
+@@ -82,26 +82,32 @@ impl<M: Matcher> Replacer<M> {
+             dst.clear();
+             matches.clear();
+ 
++            // The matcher can inspect look-ahead bytes, but only the matching
++            // lines belong in the replacement output.
++            let end = range.end.min(subject.len());
++            let mut last = range.start;
+             matcher
+-                .replace_with_captures_at(
+-                    subject,
+-                    range.start,
+-                    caps,
+-                    dst,
+-                    |caps, dst| {
+-                        let start = dst.len();
+-                        caps.interpolate(
+-                            |name| matcher.capture_index(name),
+-                            subject,
+-                            replacement,
+-                            dst,
+-                        );
+-                        let end = dst.len();
+-                        matches.push(Match::new(start, end));
+-                        true
+-                    },
+-                )
++                .captures_iter_at(subject, range.start, caps, |caps| {
++                    let m = caps.get(0).unwrap();
++                    if m.end() > end
++                        || (m.start() == end && end < subject.len())
++                    {
++                        return false;
++                    }
++                    dst.extend_from_slice(&subject[last..m.start()]);
++                    last = m.end();
++                    let start = dst.len();
++                    caps.interpolate(
++                        |name| matcher.capture_index(name),
++                        subject,
++                        replacement,
++                        dst,
++                    );
++                    matches.push(Match::new(start, dst.len()));
++                    true
++                })
+                 .map_err(io::Error::error_message)?;
++            dst.extend_from_slice(&subject[last..end]);
+         }
+         Ok(())
+     }
+diff --git a/tests/multiline.rs b/tests/multiline.rs
+index d084c96bad36d744ef7219cd28089eeecf7d34f9..cc9e183ac1598deb18fb6b97e3ad6f58750be58b 100644
+--- a/tests/multiline.rs
++++ b/tests/multiline.rs
+@@ -17,6 +17,24 @@ rgtest!(overlap2, |dir: Dir, mut cmd: TestCommand| {
+     eqnice!("2:abc\n3:defabc\n4:defxxx\n", cmd.stdout());
+ });
+ 
++// Replacing a multiline match should preserve the rest of its matching lines
++// without printing or replacing text on later lines.
++rgtest!(replace, |dir: Dir, mut cmd: TestCommand| {
++    dir.create("test", "before\nx a\none!\nother\na\ntwo!\nafter\n");
++    cmd.args(&["-NU", "-r", "$word", r"a\n(?P<word>\w+)", "test"]);
++    eqnice!("x one!\ntwo!\n", cmd.stdout());
++});
++
++// A look-ahead can inspect text beyond the last matching line.
++rgtest!(replace_look_ahead, |dir: Dir, mut cmd: TestCommand| {
++    if !dir.is_pcre2() {
++        return;
++    }
++    dir.create("test", "one\ntwo\nthree\n");
++    cmd.args(&["-NU", "-r", "X", r"one(?=\ntwo)", "test"]);
++    eqnice!("X\n", cmd.stdout());
++});
++
+ // Tests that even in a multiline search, a '.' does not match a newline.
+ rgtest!(dot_no_newline, |dir: Dir, mut cmd: TestCommand| {
+     dir.create("sherlock", SHERLOCK);

@@ -1,0 +1,92 @@
+diff --git a/crates/printer/src/util.rs b/crates/printer/src/util.rs
+index 434deec7ca4f31c129bffe4647372890e5b65138..97828df65ae4af46dbea6b436403ee10b32bac03 100644
+--- a/crates/printer/src/util.rs
++++ b/crates/printer/src/util.rs
+@@ -82,26 +82,35 @@ impl<M: Matcher> Replacer<M> {
+             dst.clear();
+             matches.clear();
+ 
++            // The matcher needs the look-ahead bytes, but only the matching
++            // lines belong in the output. A zero-width match just after the
++            // final line terminator belongs to the next line.
++            let end = range.end.min(subject.len());
++            let ends_in_terminator = is_multi_line
++                && searcher.line_terminator().is_suffix(&subject[..end]);
++            let mut last_end = range.start;
+             matcher
+-                .replace_with_captures_at(
+-                    subject,
+-                    range.start,
+-                    caps,
+-                    dst,
+-                    |caps, dst| {
+-                        let start = dst.len();
+-                        caps.interpolate(
+-                            |name| matcher.capture_index(name),
+-                            subject,
+-                            replacement,
+-                            dst,
+-                        );
+-                        let end = dst.len();
+-                        matches.push(Match::new(start, end));
+-                        true
+-                    },
+-                )
++                .captures_iter_at(subject, range.start, caps, |caps| {
++                    let m = caps.get(0).unwrap();
++                    if m.end() > end
++                        || (m.start() == end && ends_in_terminator)
++                    {
++                        return false;
++                    }
++                    dst.extend_from_slice(&subject[last_end..m.start()]);
++                    last_end = m.end();
++                    let start = dst.len();
++                    caps.interpolate(
++                        |name| matcher.capture_index(name),
++                        subject,
++                        replacement,
++                        dst,
++                    );
++                    matches.push(Match::new(start, dst.len()));
++                    true
++                })
+                 .map_err(io::Error::error_message)?;
++            dst.extend_from_slice(&subject[last_end..end]);
+         }
+         Ok(())
+     }
+diff --git a/tests/multiline.rs b/tests/multiline.rs
+index d084c96bad36d744ef7219cd28089eeecf7d34f9..409424c85903bf6f711fbc960beb34ce7a77917a 100644
+--- a/tests/multiline.rs
++++ b/tests/multiline.rs
+@@ -63,6 +63,29 @@ rgtest!(only_matching, |dir: Dir, mut cmd: TestCommand| {
+     eqnice!(expected, cmd.stdout());
+ });
+ 
++rgtest!(replace_matching_lines, |dir: Dir, mut cmd: TestCommand| {
++    dir.create("test", "skip\npre A\none!\nskip\nA\ntwo?\nskip\n");
++    cmd.args(&["-U", "-r", "<$word>", r"A\n(?P<word>\w+)", "test"]);
++    eqnice!("pre <one>!\n<two>?\n", cmd.stdout());
++});
++
++rgtest!(replace_lookahead, |dir: Dir, mut cmd: TestCommand| {
++    if !dir.is_pcre2() {
++        return;
++    }
++    dir.create("test", "foo\nbar\nbaz\n");
++    cmd.args(&["-U", "-r", "FOO", r"foo(?=\nbar)", "test"]);
++    eqnice!("FOO\n", cmd.stdout());
++});
++
++rgtest!(replace_empty_at_eof, |dir: Dir, _: TestCommand| {
++    let args = &["-U", "-r", "!", r"\nNEVER|$", "test"];
++    dir.create("test", "foo\n");
++    eqnice!("foo!\n", dir.command().args(args).stdout());
++    dir.create("test", "foo");
++    eqnice!("foo!\n", dir.command().args(args).stdout());
++});
++
+ // Tests that --vimgrep works in multiline mode.
+ //
+ // In particular, we test that only the first line of each match is printed,
