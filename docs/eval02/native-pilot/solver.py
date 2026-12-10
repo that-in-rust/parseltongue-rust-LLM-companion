@@ -326,6 +326,30 @@ class Session:
         return self.git("diff", "--cached", "--binary", "HEAD")
 
 
+def observation(tool, op, result):
+    """Keep small, inspectable outputs alongside tool arguments in the durable trace."""
+    lines = result.splitlines()
+    if tool == "pt" and op in ("lookup", "sql") and len(lines) > 1:
+        try:
+            rows = json.loads(lines[1]).get("rows")
+        except (ValueError, AttributeError):
+            rows = None
+        if isinstance(rows, list):
+            return {"returned_rows": len(rows), "first_row": rows[0] if rows else None}
+    if tool == "cargo":
+        return {
+            "test_summaries": [
+                line[:240] for line in lines if line.startswith("test result:")
+            ][:6],
+            "diagnostics": [
+                line[:240]
+                for line in lines
+                if line.startswith(("error[", "error:", "test result: FAILED"))
+            ][:3],
+        }
+    return {}
+
+
 def interact(a, adapter):
     s = Session(a)
     used = 0
@@ -538,6 +562,8 @@ def interact(a, adapter):
             "tool_end",
             **event,
             index_report=index_stats,
+            observation=observation(tool, event["op"], result),
+            tool_output=result,
             seconds=round(time.monotonic() - action_start, 3),
             evidence={
                 k: guided.evidence[k] for k in sorted(set(guided.evidence) - before)

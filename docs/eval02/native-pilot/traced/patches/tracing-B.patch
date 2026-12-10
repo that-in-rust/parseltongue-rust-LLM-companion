@@ -1,0 +1,46 @@
+diff --git a/tracing-subscriber/src/filter/layer_filters.rs b/tracing-subscriber/src/filter/layer_filters.rs
+index 9b23419..7515080 100644
+--- a/tracing-subscriber/src/filter/layer_filters.rs
++++ b/tracing-subscriber/src/filter/layer_filters.rs
+@@ -386,7 +386,7 @@ where
+             id if id == TypeId::of::<MagicPlfDowncastMarker>() => {
+                 Some(&self.id as *const _ as *const ())
+             }
+-            _ => None,
++            _ => self.layer.downcast_raw(id),
+         }
+     }
+ }
+diff --git a/tracing-subscriber/tests/layer_filters/main.rs b/tracing-subscriber/tests/layer_filters/main.rs
+index dfe3309..cc79fc8 100644
+--- a/tracing-subscriber/tests/layer_filters/main.rs
++++ b/tracing-subscriber/tests/layer_filters/main.rs
+@@ -10,6 +10,28 @@ mod trees;
+ use tracing::{level_filters::LevelFilter, Level};
+ use tracing_subscriber::{filter, prelude::*};
+ 
++#[test]
++fn filtered_layer_forwards_custom_downcast() {
++    use std::any::TypeId;
++
++    struct WithContext(u32);
++    struct TestLayer(WithContext);
++
++    impl tracing_subscriber::Layer<tracing_subscriber::Registry> for TestLayer {
++        unsafe fn downcast_raw(&self, id: TypeId) -> Option<*const ()> {
++            if id == TypeId::of::<WithContext>() {
++                Some(&self.0 as *const WithContext as *const ())
++            } else {
++                None
++            }
++        }
++    }
++
++    let layer = TestLayer(WithContext(42)).with_filter(LevelFilter::INFO);
++    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
++    assert_eq!(dispatch.downcast_ref::<WithContext>().unwrap().0, 42);
++}
++
+ #[test]
+ fn basic_layer_filters() {
+     let (trace_layer, trace_handle) = layer::named("trace")

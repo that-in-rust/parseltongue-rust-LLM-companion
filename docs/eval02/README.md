@@ -1,6 +1,6 @@
 # Does Parseltongue help the same model fix more Rust bugs?
 
-**11 December update.** The three-issue GNU grep, Codebase Memory and Parseltongue comparison is complete. All three setups resolved one issue. [Results and replay](native-pilot/README.md)
+**11 December update.** On three fresh Rust issues, GNU grep and Codebase Memory each resolved all three. Codebase Memory plus required Parseltongue resolved two. The third repository exposed a procedural-macro target coverage gap. [Nine tool traces, results and replay](native-pilot/traced/README.md) · [First pilot](native-pilot/README.md)
 
 We compared three tool setups on one real ripgrep issue. All three independently produced patches that passed the issue’s native regression. The solver offered Parseltongue finished with text search and direct reads. We also checked what extra information Parseltongue exposes on a small Rust program with two feature configurations. The issue measures a repair outcome. The fixture lets us check a compiler-derived answer against a running program.
 

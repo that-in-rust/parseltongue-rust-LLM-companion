@@ -103,6 +103,22 @@ def run(name, base, tests, patch, work):
             cwd=src,
             check=True,
         )
+    # Score the same held-out integration files even if a solver added its own test.
+    if name in ("async", "bincode", "tracing"):
+        tracked_tests = (
+            "tracing-subscriber/tests/layer_filters/main.rs"
+            if name == "tracing"
+            else "tests/test.rs"
+        )
+        subprocess.run(
+            ["git", "restore", "--source=HEAD", "--", tracked_tests],
+            cwd=src,
+            check=True,
+        )
+        if name == "tracing":
+            (src / "tracing-subscriber/tests/layer_filters/downcast_raw.rs").unlink(
+                missing_ok=True
+            )
     if apply_patch(tests):
         result["suite"] = cargo("suite", TESTS[name])
     else:

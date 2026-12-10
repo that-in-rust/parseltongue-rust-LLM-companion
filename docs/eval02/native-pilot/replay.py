@@ -18,6 +18,21 @@ HERE = Path(__file__).resolve().parent
 REVISION = "25020a91c4bba218e4a143ff315d93beb328c78b"
 PARQUET_SHA = "70dbae3490ee1ec9876359bd5b0e437a6e15aaa7342d4851d50f32e1746426c3"
 TASKS = {
+    "async": (
+        "dtolnay/async-trait",
+        "dtolnay__async-trait-227",
+        "6050c94ca7be287be1657fcefd299165e39c7ef2",
+    ),
+    "bincode": (
+        "bincode-org/bincode",
+        "bincode-org__bincode-217",
+        "882224363716621d4c9bbbbcc4bde8b4f7e1ba68",
+    ),
+    "tracing": (
+        "tokio-rs/tracing",
+        "tokio-rs__tracing-1619",
+        "7dda7f5e90a649aee36eaa51c11b59f62470d456",
+    ),
     "bytes": (
         "tokio-rs/bytes",
         "tokio-rs__bytes-186",
@@ -53,14 +68,20 @@ def main():
     ap.add_argument("arm", choices=list("ABC"))
     ap.add_argument(
         "--mode",
-        choices=["inventory", "assigned"],
-        default="inventory",
+        choices=["inventory", "assigned", "traced"],
         help="Select the original or directed repair patches",
     )
     ap.add_argument(
         "--parquet", type=Path, help="Use an existing copy of the pinned dataset"
     )
     a = ap.parse_args()
+    traced_task = a.name in ("async", "bincode", "tracing")
+    if a.mode is None:
+        a.mode = "traced" if traced_task else "inventory"
+    if (a.mode == "traced") != traced_task:
+        ap.error(
+            "traced applies to async, bincode and tracing; the other tasks use inventory or assigned"
+        )
     repo, issue, base = TASKS[a.name]
     with tempfile.TemporaryDirectory(prefix="eval02-replay-") as temp:
         root = Path(temp)
@@ -95,9 +116,7 @@ def main():
         expected = run(a.name, src, test_patch, str(reference), root / "expected")
         if expected["suite"].get("exit") != 0:
             raise RuntimeError("reference did not pass on this host")
-        patch_dir = (
-            HERE / "assigned" / "patches" if a.mode == "assigned" else HERE / "patches"
-        )
+        patch_dir = (HERE if a.mode == "inventory" else HERE / a.mode) / "patches"
         result = run(
             a.name,
             src,

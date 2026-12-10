@@ -1,0 +1,73 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a1bdf40..ee58b8c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,7 +18,7 @@ description = "A binary serialization / deserialization strategy that uses Serde
+ 
+ [dependencies]
+ byteorder = "1.0.0"
+-serde = "1.*.*"
++serde = "1.0.55"
+ 
+ [dev-dependencies]
+ serde_bytes = "0.10.*"
+diff --git a/src/de/mod.rs b/src/de/mod.rs
+index 335995f..c8396df 100644
+--- a/src/de/mod.rs
++++ b/src/de/mod.rs
+@@ -82,6 +82,10 @@ where
+ {
+     type Error = Error;
+ 
++    fn is_human_readable(&self) -> bool {
++        false
++    }
++
+     #[inline]
+     fn deserialize_any<V>(self, _visitor: V) -> Result<V::Value>
+     where
+diff --git a/src/ser/mod.rs b/src/ser/mod.rs
+index 34e5112..309d4ad 100644
+--- a/src/ser/mod.rs
++++ b/src/ser/mod.rs
+@@ -42,6 +42,10 @@ impl<'a, W: Write, E: ByteOrder> serde::Serializer for &'a mut Serializer<W, E>
+     type SerializeStruct = Compound<'a, W, E>;
+     type SerializeStructVariant = Compound<'a, W, E>;
+ 
++    fn is_human_readable(&self) -> bool {
++        false
++    }
++
+     fn serialize_unit(self) -> Result<()> {
+         Ok(())
+     }
+@@ -235,6 +239,10 @@ impl<'a, S: SizeLimit> serde::Serializer for &'a mut SizeChecker<S> {
+     type SerializeStruct = SizeCompound<'a, S>;
+     type SerializeStructVariant = SizeCompound<'a, S>;
+ 
++    fn is_human_readable(&self) -> bool {
++        false
++    }
++
+     fn serialize_unit(self) -> Result<()> {
+         Ok(())
+     }
+diff --git a/tests/test.rs b/tests/test.rs
+index 4f5eee2..e4cabcb 100644
+--- a/tests/test.rs
++++ b/tests/test.rs
+@@ -44,6 +44,14 @@ where
+     }
+ }
+ 
++#[test]
++fn test_ipv4_binary_representation() {
++    let address = ::std::net::Ipv4Addr::new(192, 0, 2, 1);
++    let encoded = serialize_little(&address, Infinite).unwrap();
++    assert_eq!(&encoded[..], &[192, 0, 2, 1]);
++    the_same(address);
++}
++
+ #[test]
+ fn test_numbers() {
+     // unsigned positive

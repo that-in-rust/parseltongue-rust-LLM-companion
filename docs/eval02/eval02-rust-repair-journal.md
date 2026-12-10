@@ -2,6 +2,14 @@
 
 10–11 December 2026 · Branch `eval02`
 
+## Three fresh issues with per-call logging
+
+GNU grep and Codebase Memory each passed 3/3 on async-trait #227, bincode #217 and tracing #1619. The combined setup passed bincode and tracing. On async-trait, Codebase Memory found the source, but the compiler CLI exited 1 after discovering zero targets in the procedural-macro crate. Requiring a compiler row before editing therefore prevented a repair the other setups made. On bincode and tracing the combined agents progressed from a compiler lookup to edits on turns 8 and 6 respectively. Both first rows were in relevant files but concerned different methods from those that needed changing. This round demonstrates the cost of enforcing compiler evidence where target coverage is missing and the difference between recording a lookup and establishing that it helped. [Results, nine traces, patches and replay](native-pilot/traced/README.md)
+
+The user-level Parseltongue skill installed before this round taught the 1.7.2 HTTP interface. The v2 navigation skill is now also installed for future sessions. Both directed experiments explicitly supplied the repository’s v2 skill and embedded SOP to combined agents. The compiler runs as an ordinary executable independently of skill installation.
+
+## First native follow-up
+
 The 11 December follow-up ran all nine attempts on this Mac. GNU grep, CBM, and CBM with Parseltongue each passed Chrono and missed Clap and Bytes. None of the combined-arm solvers invoked the compiler CLI. The feature-gated pager did produce distinct compiler edges, independently confirmed by both binaries. The report includes the controls, budgets, patches, per-action receipts and a one-command replay. [Native pilot results](native-pilot/README.md)
 
 ## 11 December directed replication

@@ -1,0 +1,803 @@
+{
+  "model": "gpt-6.2-astra",
+  "serving_revision": null,
+  "platform": "macOS arm64 native Cargo targets",
+  "run_mode": "traced",
+  "protocol_commit": "c263156a7",
+  "tools": {
+    "parseltongue": "199a3956039f83c2e8747aaba1fa6aea15276297c96fc69afe02b23e04351ef4",
+    "cbm": "a36cfa1f5d10d8c4762501d63feef082711aae4704b9e8f9066db52779a8601e",
+    "grep": "e1c9487e0de92d9dc229db8cf23774284bd0b34095f893358040461099f6a93d"
+  },
+  "preflight": {
+    "async": {
+      "instance": "dtolnay__async-trait-227",
+      "base": "6050c94ca7be287be1657fcefd299165e39c7ef2",
+      "lock_sha256": "ed69c45b25108939c3863fe1959d390db259916f296d506ce76c53855e4de02b",
+      "targets_discovered": 0,
+      "targets_succeeded": 0,
+      "cbm_indexed": true
+    },
+    "bincode": {
+      "instance": "bincode-org__bincode-217",
+      "base": "882224363716621d4c9bbbbcc4bde8b4f7e1ba68",
+      "lock_sha256": "f288f3f75ef0e511456fdef2cdac8e9f389c2090ae9bc17581a43d35def4a5f6",
+      "targets_discovered": 1,
+      "targets_succeeded": 1,
+      "cbm_indexed": true
+    },
+    "tracing": {
+      "instance": "tokio-rs__tracing-1619",
+      "base": "7dda7f5e90a649aee36eaa51c11b59f62470d456",
+      "lock_sha256": "db15389ea7379e7e1c7752358a2e5ecb14d30ea98bf7b714c7e998f1298fd8ac",
+      "targets_discovered": 13,
+      "targets_succeeded": 13,
+      "cbm_indexed": true
+    }
+  },
+  "controls": {
+    "async": {
+      "base": {
+        "exit": 101,
+        "seconds": 19.09,
+        "passed": {},
+        "failed": [],
+        "errors": [
+          "error[E0425]: cannot find value `param` in this scope",
+          "error[E0425]: cannot find value `__arg1` in this scope",
+          "error[E0425]: cannot find value `__arg1` in this scope",
+          "error: could not compile `async-trait` (test \"test\") due to 3 previous errors"
+        ]
+      },
+      "docs": {
+        "exit": 101,
+        "seconds": 14.71,
+        "passed": {},
+        "failed": [],
+        "errors": [
+          "error[E0425]: cannot find value `param` in this scope",
+          "error[E0425]: cannot find value `__arg1` in this scope",
+          "error[E0425]: cannot find value `__arg1` in this scope",
+          "error: could not compile `async-trait` (test \"test\") due to 3 previous errors"
+        ]
+      },
+      "gold": {
+        "exit": 0,
+        "seconds": 15.41,
+        "passed": {
+          "drop_order::test_drop_order": 1,
+          "issue199::test": 1,
+          "issue45::tracing": 1
+        },
+        "failed": [],
+        "errors": []
+      }
+    },
+    "bincode": {
+      "base": {
+        "exit": 101,
+        "seconds": 8.77,
+        "passed": {
+          "bytes": 1,
+          "char_serialization": 1,
+          "deserializing_errors": 1,
+          "encode_box": 1,
+          "endian_difference": 1,
+          "path_buf": 1,
+          "serde_bytes": 1,
+          "test_basic_struct": 1,
+          "test_bool": 1,
+          "test_cow_serialize": 1,
+          "test_enum": 1,
+          "test_fixed_size_array": 1,
+          "test_map": 1,
+          "test_multi_strings_serialize": 1,
+          "test_nested_struct": 1,
+          "test_numbers": 1,
+          "test_oom_protection": 1,
+          "test_option": 1,
+          "test_proxy_encoded_size": 1,
+          "test_serialized_size": 1,
+          "test_slicebox_serialize": 1,
+          "test_strbox_serialize": 1,
+          "test_string": 1,
+          "test_struct_newtype": 1,
+          "test_struct_tuple": 1,
+          "test_tuple": 1,
+          "test_unicode": 1,
+          "test_vec": 1,
+          "test_zero_copy_parse": 1,
+          "too_big_char_deserialize": 1,
+          "too_big_deserialize": 1,
+          "too_big_serialize": 1
+        },
+        "failed": [
+          "not_human_readable"
+        ],
+        "errors": [
+          "error: test failed, to rerun pass `-p bincode --test test`",
+          "error: 1 target failed:"
+        ]
+      },
+      "docs": {
+        "exit": 101,
+        "seconds": 6.72,
+        "passed": {
+          "bytes": 1,
+          "char_serialization": 1,
+          "deserializing_errors": 1,
+          "encode_box": 1,
+          "endian_difference": 1,
+          "path_buf": 1,
+          "serde_bytes": 1,
+          "test_basic_struct": 1,
+          "test_bool": 1,
+          "test_cow_serialize": 1,
+          "test_enum": 1,
+          "test_fixed_size_array": 1,
+          "test_map": 1,
+          "test_multi_strings_serialize": 1,
+          "test_nested_struct": 1,
+          "test_numbers": 1,
+          "test_oom_protection": 1,
+          "test_option": 1,
+          "test_proxy_encoded_size": 1,
+          "test_serialized_size": 1,
+          "test_slicebox_serialize": 1,
+          "test_strbox_serialize": 1,
+          "test_string": 1,
+          "test_struct_newtype": 1,
+          "test_struct_tuple": 1,
+          "test_tuple": 1,
+          "test_unicode": 1,
+          "test_vec": 1,
+          "test_zero_copy_parse": 1,
+          "too_big_char_deserialize": 1,
+          "too_big_deserialize": 1,
+          "too_big_serialize": 1
+        },
+        "failed": [
+          "not_human_readable"
+        ],
+        "errors": [
+          "error: test failed, to rerun pass `-p bincode --test test`",
+          "error: 1 target failed:"
+        ]
+      },
+      "gold": {
+        "exit": 0,
+        "seconds": 6.47,
+        "passed": {
+          "bytes": 1,
+          "char_serialization": 1,
+          "deserializing_errors": 1,
+          "encode_box": 1,
+          "endian_difference": 1,
+          "not_human_readable": 1,
+          "path_buf": 1,
+          "serde_bytes": 1,
+          "test_basic_struct": 1,
+          "test_bool": 1,
+          "test_cow_serialize": 1,
+          "test_enum": 1,
+          "test_fixed_size_array": 1,
+          "test_map": 1,
+          "test_multi_strings_serialize": 1,
+          "test_nested_struct": 1,
+          "test_numbers": 1,
+          "test_oom_protection": 1,
+          "test_option": 1,
+          "test_proxy_encoded_size": 1,
+          "test_serialized_size": 1,
+          "test_slicebox_serialize": 1,
+          "test_strbox_serialize": 1,
+          "test_string": 1,
+          "test_struct_newtype": 1,
+          "test_struct_tuple": 1,
+          "test_tuple": 1,
+          "test_unicode": 1,
+          "test_vec": 1,
+          "test_zero_copy_parse": 1,
+          "too_big_char_deserialize": 1,
+          "too_big_deserialize": 1,
+          "too_big_serialize": 1
+        },
+        "failed": [],
+        "errors": []
+      }
+    },
+    "tracing": {
+      "base": {
+        "exit": 101,
+        "seconds": 26.84,
+        "passed": {
+          "basic_layer_filters": 1,
+          "basic_layer_filters_spans": 1,
+          "boxed::arc_works": 1,
+          "boxed::box_works": 1,
+          "boxed::dyn_arc_works": 1,
+          "boxed::dyn_box_works": 1,
+          "downcast_raw::downcast_ref_to_inner_layer_and_filter": 1,
+          "filter_fn": 1,
+          "filter_scopes::filters_interleaved_span_scopes": 1,
+          "filter_scopes::filters_span_scopes": 1,
+          "global_filter_interests_are_cached": 1,
+          "global_filters_affect_layer_filters": 1,
+          "global_filters_layers_still_work": 1,
+          "targets::inner_layer_short_circuits": 1,
+          "targets::log_events": 1,
+          "trees::basic_trees": 1,
+          "trees::filter_span_scopes": 1
+        },
+        "failed": [
+          "downcast_raw::forward_downcast_raw_to_layer"
+        ],
+        "errors": [
+          "error: test failed, to rerun pass `-p tracing-subscriber --test layer_filters`",
+          "error: 1 target failed:"
+        ]
+      },
+      "docs": {
+        "exit": 101,
+        "seconds": 22.12,
+        "passed": {
+          "basic_layer_filters": 1,
+          "basic_layer_filters_spans": 1,
+          "boxed::arc_works": 1,
+          "boxed::box_works": 1,
+          "boxed::dyn_arc_works": 1,
+          "boxed::dyn_box_works": 1,
+          "downcast_raw::downcast_ref_to_inner_layer_and_filter": 1,
+          "filter_fn": 1,
+          "filter_scopes::filters_interleaved_span_scopes": 1,
+          "filter_scopes::filters_span_scopes": 1,
+          "global_filter_interests_are_cached": 1,
+          "global_filters_affect_layer_filters": 1,
+          "global_filters_layers_still_work": 1,
+          "targets::inner_layer_short_circuits": 1,
+          "targets::log_events": 1,
+          "trees::basic_trees": 1,
+          "trees::filter_span_scopes": 1
+        },
+        "failed": [
+          "downcast_raw::forward_downcast_raw_to_layer"
+        ],
+        "errors": [
+          "error: test failed, to rerun pass `-p tracing-subscriber --test layer_filters`",
+          "error: 1 target failed:"
+        ]
+      },
+      "gold": {
+        "exit": 0,
+        "seconds": 19.53,
+        "passed": {
+          "basic_layer_filters": 1,
+          "basic_layer_filters_spans": 1,
+          "boxed::arc_works": 1,
+          "boxed::box_works": 1,
+          "boxed::dyn_arc_works": 1,
+          "boxed::dyn_box_works": 1,
+          "downcast_raw::downcast_ref_to_inner_layer_and_filter": 1,
+          "downcast_raw::forward_downcast_raw_to_layer": 1,
+          "filter_fn": 1,
+          "filter_scopes::filters_interleaved_span_scopes": 1,
+          "filter_scopes::filters_span_scopes": 1,
+          "global_filter_interests_are_cached": 1,
+          "global_filters_affect_layer_filters": 1,
+          "global_filters_layers_still_work": 1,
+          "targets::inner_layer_short_circuits": 1,
+          "targets::log_events": 1,
+          "trees::basic_trees": 1,
+          "trees::filter_span_scopes": 1
+        },
+        "failed": [],
+        "errors": []
+      }
+    }
+  },
+  "attempts": {
+    "async-A": {
+      "issue": "dtolnay__async-trait-227",
+      "arm": "A",
+      "resolved": true,
+      "finish": "submitted",
+      "calls": 21,
+      "tokens": 49071,
+      "seconds": 88.56,
+      "sha256": "22bd299e6ea92e8da69732778a0ecf75c353935b1bdee6da368cea0c602b728e",
+      "navigation_evidence": {
+        "grep": {
+          "pattern": "let #",
+          "match": "src/expand.rs:362:                quote!(let #mutability #ident = #self_token;)"
+        }
+      },
+      "onboarding": {},
+      "grade": {
+        "exit": 0,
+        "seconds": 16.98,
+        "passed": {
+          "drop_order::test_drop_order": 1,
+          "issue199::test": 1,
+          "issue45::tracing": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "c124258f672e4fc652b8ae69c797d00c5249d524ad685e8148a2f49df977419c"
+    },
+    "async-B": {
+      "issue": "dtolnay__async-trait-227",
+      "arm": "B",
+      "resolved": true,
+      "finish": "submitted",
+      "calls": 16,
+      "tokens": 43555,
+      "seconds": 81.62,
+      "sha256": "885a97ee8a5c972e5d962a4ae977e0f9a2710671abf9646752c9da77cace0c38",
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/expand.rs",
+          "row": [
+            "transform_block",
+            "Function",
+            "342-424",
+            1,
+            5
+          ],
+          "query": {
+            "name_pattern": ".*transform_block.*",
+            "limit": 5,
+            "format": "json"
+          }
+        }
+      },
+      "onboarding": {},
+      "grade": {
+        "exit": 0,
+        "seconds": 23.21,
+        "passed": {
+          "drop_order::test_drop_order": 1,
+          "issue199::test": 1,
+          "issue45::tracing": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "adf98b3caf89ccaf81ca14e98aa5ab12153146988823326ad2e5f415dcf6ada5"
+    },
+    "async-C": {
+      "issue": "dtolnay__async-trait-227",
+      "arm": "C",
+      "resolved": false,
+      "finish": "no_compiler_target",
+      "calls": 2,
+      "tokens": 5544,
+      "seconds": 10.33,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/expand.rs",
+          "row": [
+            "transform_block",
+            "Function",
+            "342-424",
+            1,
+            5
+          ],
+          "query": {
+            "name_pattern": ".*transform_block.*",
+            "limit": 5,
+            "format": "json"
+          }
+        }
+      },
+      "onboarding": {
+        "skill_sha256": "3169d7221b89b8a490aced7cd589502794bd86400caf106f9b605dbef6247e85",
+        "sop_sha256": "461afe7eafb610bb9d7133ea312333efd413ababaa1b6c689e27f144dbbb0a6d",
+        "sop_bytes": 13569,
+        "sop_seconds": 0.338,
+        "delivery": "controller included skill and full SOP in first request"
+      },
+      "grade": {
+        "exit": 101,
+        "seconds": 15.63,
+        "passed": {},
+        "failed": [],
+        "errors": [
+          "error[E0425]: cannot find value `param` in this scope",
+          "error[E0425]: cannot find value `__arg1` in this scope",
+          "error[E0425]: cannot find value `__arg1` in this scope",
+          "error: could not compile `async-trait` (test \"test\") due to 3 previous errors"
+        ]
+      },
+      "trace_sha256": "867752b35b06de8537a74789b8d25c21c33e178b15ac606da173eeeebfc78858"
+    },
+    "bincode-A": {
+      "issue": "bincode-org__bincode-217",
+      "arm": "A",
+      "resolved": true,
+      "finish": "submitted",
+      "calls": 29,
+      "tokens": 43531,
+      "seconds": 89.85,
+      "sha256": "b25dfa4fc4e0d850fbeff4bc6b780be33d85109379e2416439ad0d790ee1aad0",
+      "navigation_evidence": {
+        "grep": {
+          "pattern": "impl.*(ser::Serializer|de::Deserializer|serde::Serializer|serde::Deserializer)",
+          "match": "src/de/mod.rs:77:impl<'de, 'a, R, S, E> serde::Deserializer<'de> for &'a mut Deserializer<R, S, E>"
+        }
+      },
+      "onboarding": {},
+      "grade": {
+        "exit": 0,
+        "seconds": 8.74,
+        "passed": {
+          "bytes": 1,
+          "char_serialization": 1,
+          "deserializing_errors": 1,
+          "encode_box": 1,
+          "endian_difference": 1,
+          "not_human_readable": 1,
+          "path_buf": 1,
+          "serde_bytes": 1,
+          "test_basic_struct": 1,
+          "test_bool": 1,
+          "test_cow_serialize": 1,
+          "test_enum": 1,
+          "test_fixed_size_array": 1,
+          "test_map": 1,
+          "test_multi_strings_serialize": 1,
+          "test_nested_struct": 1,
+          "test_numbers": 1,
+          "test_oom_protection": 1,
+          "test_option": 1,
+          "test_proxy_encoded_size": 1,
+          "test_serialized_size": 1,
+          "test_slicebox_serialize": 1,
+          "test_strbox_serialize": 1,
+          "test_string": 1,
+          "test_struct_newtype": 1,
+          "test_struct_tuple": 1,
+          "test_tuple": 1,
+          "test_unicode": 1,
+          "test_vec": 1,
+          "test_zero_copy_parse": 1,
+          "too_big_char_deserialize": 1,
+          "too_big_deserialize": 1,
+          "too_big_serialize": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "0a406eaae04a95ea4ff95d7283954b752be5d901e299d79792fb1f3ac28e8c60"
+    },
+    "bincode-B": {
+      "issue": "bincode-org__bincode-217",
+      "arm": "B",
+      "resolved": true,
+      "finish": "budget",
+      "calls": 46,
+      "tokens": 90144,
+      "seconds": 132.41,
+      "sha256": "8acc81ceb3f18a5b2487f3645cfffd713b41e6a1ce46664e08e5bcfc2570765c",
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/lib.rs",
+          "row": [
+            "Deserializer",
+            "Type",
+            "56-56",
+            1,
+            0
+          ],
+          "query": {
+            "name_pattern": ".*Serializer.*",
+            "limit": 10,
+            "format": "json"
+          }
+        }
+      },
+      "onboarding": {},
+      "grade": {
+        "exit": 0,
+        "seconds": 8.98,
+        "passed": {
+          "bytes": 1,
+          "char_serialization": 1,
+          "deserializing_errors": 1,
+          "encode_box": 1,
+          "endian_difference": 1,
+          "not_human_readable": 1,
+          "path_buf": 1,
+          "serde_bytes": 1,
+          "test_basic_struct": 1,
+          "test_bool": 1,
+          "test_cow_serialize": 1,
+          "test_enum": 1,
+          "test_fixed_size_array": 1,
+          "test_map": 1,
+          "test_multi_strings_serialize": 1,
+          "test_nested_struct": 1,
+          "test_numbers": 1,
+          "test_oom_protection": 1,
+          "test_option": 1,
+          "test_proxy_encoded_size": 1,
+          "test_serialized_size": 1,
+          "test_slicebox_serialize": 1,
+          "test_strbox_serialize": 1,
+          "test_string": 1,
+          "test_struct_newtype": 1,
+          "test_struct_tuple": 1,
+          "test_tuple": 1,
+          "test_unicode": 1,
+          "test_vec": 1,
+          "test_zero_copy_parse": 1,
+          "too_big_char_deserialize": 1,
+          "too_big_deserialize": 1,
+          "too_big_serialize": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "4213517a710c2b4495923782879b7c69a63b326c5d326e92686c4ed20c7bc147"
+    },
+    "bincode-C": {
+      "issue": "bincode-org__bincode-217",
+      "arm": "C",
+      "resolved": true,
+      "finish": "budget",
+      "calls": 40,
+      "tokens": 88886,
+      "seconds": 124.96,
+      "sha256": "86226937ead54ff2fe42b92147dfd22900fb3ab74af8505e2154b3aabd1a00cb",
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/ser/mod.rs",
+          "row": [
+            "SizeChecker",
+            "Struct",
+            "208-210",
+            4,
+            0
+          ],
+          "query": {
+            "name_pattern": ".*SizeChecker.*",
+            "limit": 5,
+            "format": "json"
+          }
+        },
+        "compiler": {
+          "query": "src/ser/mod.rs",
+          "row": {
+            "build_config": "default:bincode:lib",
+            "evidence_source": "rustc_thir",
+            "file_path": "src/ser/mod.rs",
+            "line_start": 54,
+            "owner_short": "serialize_bool",
+            "target_short": "write_u8"
+          }
+        }
+      },
+      "onboarding": {
+        "skill_sha256": "3169d7221b89b8a490aced7cd589502794bd86400caf106f9b605dbef6247e85",
+        "sop_sha256": "461afe7eafb610bb9d7133ea312333efd413ababaa1b6c689e27f144dbbb0a6d",
+        "sop_bytes": 13569,
+        "sop_seconds": 0.351,
+        "delivery": "controller included skill and full SOP in first request"
+      },
+      "grade": {
+        "exit": 0,
+        "seconds": 7.58,
+        "passed": {
+          "bytes": 1,
+          "char_serialization": 1,
+          "deserializing_errors": 1,
+          "encode_box": 1,
+          "endian_difference": 1,
+          "not_human_readable": 1,
+          "path_buf": 1,
+          "serde_bytes": 1,
+          "test_basic_struct": 1,
+          "test_bool": 1,
+          "test_cow_serialize": 1,
+          "test_enum": 1,
+          "test_fixed_size_array": 1,
+          "test_map": 1,
+          "test_multi_strings_serialize": 1,
+          "test_nested_struct": 1,
+          "test_numbers": 1,
+          "test_oom_protection": 1,
+          "test_option": 1,
+          "test_proxy_encoded_size": 1,
+          "test_serialized_size": 1,
+          "test_slicebox_serialize": 1,
+          "test_strbox_serialize": 1,
+          "test_string": 1,
+          "test_struct_newtype": 1,
+          "test_struct_tuple": 1,
+          "test_tuple": 1,
+          "test_unicode": 1,
+          "test_vec": 1,
+          "test_zero_copy_parse": 1,
+          "too_big_char_deserialize": 1,
+          "too_big_deserialize": 1,
+          "too_big_serialize": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "a79f3417df9ba3fae486f54e0d62a27b2dfca734dc9a6a6b74a1b58a2d4f0587"
+    },
+    "tracing-A": {
+      "issue": "tokio-rs__tracing-1619",
+      "arm": "A",
+      "resolved": true,
+      "finish": "submitted",
+      "calls": 15,
+      "tokens": 44406,
+      "seconds": 151.34,
+      "sha256": "ba5c7e02e6705ec994e8a01ab92f82633dcf757554a060d531ce2107ab5f732e",
+      "navigation_evidence": {
+        "grep": {
+          "pattern": "downcast_raw",
+          "match": "tracing-subscriber/src/filter/layer_filters.rs:381:    unsafe fn downcast_raw(&self, id: TypeId) -> Option<*const ()> {"
+        }
+      },
+      "onboarding": {},
+      "grade": {
+        "exit": 0,
+        "seconds": 31.49,
+        "passed": {
+          "basic_layer_filters": 1,
+          "basic_layer_filters_spans": 1,
+          "boxed::arc_works": 1,
+          "boxed::box_works": 1,
+          "boxed::dyn_arc_works": 1,
+          "boxed::dyn_box_works": 1,
+          "downcast_raw::downcast_ref_to_inner_layer_and_filter": 1,
+          "downcast_raw::forward_downcast_raw_to_layer": 1,
+          "filter_fn": 1,
+          "filter_scopes::filters_interleaved_span_scopes": 1,
+          "filter_scopes::filters_span_scopes": 1,
+          "global_filter_interests_are_cached": 1,
+          "global_filters_affect_layer_filters": 1,
+          "global_filters_layers_still_work": 1,
+          "targets::inner_layer_short_circuits": 1,
+          "targets::log_events": 1,
+          "trees::basic_trees": 1,
+          "trees::filter_span_scopes": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "6258d0964a5cf93070b42a1a117d90fa080e50c76657bb59ffc4683999f310a4"
+    },
+    "tracing-B": {
+      "issue": "tokio-rs__tracing-1619",
+      "arm": "B",
+      "resolved": true,
+      "finish": "submitted",
+      "calls": 11,
+      "tokens": 34288,
+      "seconds": 64.89,
+      "sha256": "f1a583b02ed4c5fab4247ffbe8b8c8c70a198fc6dd8477ba0161206b813a4f57",
+      "navigation_evidence": {
+        "symbol": {
+          "file": "tracing-subscriber/src/fmt/mod.rs",
+          "row": [
+            "downcast_raw",
+            "Method",
+            "497-503",
+            0,
+            0
+          ],
+          "query": {
+            "name_pattern": ".*downcast_raw.*",
+            "limit": 50,
+            "format": "json"
+          }
+        }
+      },
+      "onboarding": {},
+      "grade": {
+        "exit": 0,
+        "seconds": 24.19,
+        "passed": {
+          "basic_layer_filters": 1,
+          "basic_layer_filters_spans": 1,
+          "boxed::arc_works": 1,
+          "boxed::box_works": 1,
+          "boxed::dyn_arc_works": 1,
+          "boxed::dyn_box_works": 1,
+          "downcast_raw::downcast_ref_to_inner_layer_and_filter": 1,
+          "downcast_raw::forward_downcast_raw_to_layer": 1,
+          "filter_fn": 1,
+          "filter_scopes::filters_interleaved_span_scopes": 1,
+          "filter_scopes::filters_span_scopes": 1,
+          "global_filter_interests_are_cached": 1,
+          "global_filters_affect_layer_filters": 1,
+          "global_filters_layers_still_work": 1,
+          "targets::inner_layer_short_circuits": 1,
+          "targets::log_events": 1,
+          "trees::basic_trees": 1,
+          "trees::filter_span_scopes": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "52df55b00fae054d9a9056728bef53b72c2bf68d92785ae07d89e21e21a71757"
+    },
+    "tracing-C": {
+      "issue": "tokio-rs__tracing-1619",
+      "arm": "C",
+      "resolved": true,
+      "finish": "submitted",
+      "calls": 15,
+      "tokens": 55449,
+      "seconds": 128.99,
+      "sha256": "1ca2fa6bb42274bff62abec14ce6f87c134190c94fa015682e2b691d639488ab",
+      "navigation_evidence": {
+        "symbol": {
+          "file": "tracing-subscriber/src/fmt/mod.rs",
+          "row": [
+            "downcast_raw",
+            "Method",
+            "497-503",
+            0,
+            0
+          ],
+          "query": {
+            "name_pattern": ".*downcast_raw.*",
+            "limit": 5,
+            "format": "json"
+          }
+        },
+        "compiler": {
+          "query": "layer_filters.rs",
+          "row": {
+            "build_config": "default:tracing-subscriber:lib",
+            "evidence_source": "rustc_mir",
+            "file_path": "tracing-subscriber/src/filter/layer_filters.rs",
+            "line_start": 58,
+            "owner_short": "clone",
+            "target_short": "L"
+          }
+        }
+      },
+      "onboarding": {
+        "skill_sha256": "3169d7221b89b8a490aced7cd589502794bd86400caf106f9b605dbef6247e85",
+        "sop_sha256": "461afe7eafb610bb9d7133ea312333efd413ababaa1b6c689e27f144dbbb0a6d",
+        "sop_bytes": 13569,
+        "sop_seconds": 0.54,
+        "delivery": "controller included skill and full SOP in first request"
+      },
+      "grade": {
+        "exit": 0,
+        "seconds": 21.27,
+        "passed": {
+          "basic_layer_filters": 1,
+          "basic_layer_filters_spans": 1,
+          "boxed::arc_works": 1,
+          "boxed::box_works": 1,
+          "boxed::dyn_arc_works": 1,
+          "boxed::dyn_box_works": 1,
+          "downcast_raw::downcast_ref_to_inner_layer_and_filter": 1,
+          "downcast_raw::forward_downcast_raw_to_layer": 1,
+          "filter_fn": 1,
+          "filter_scopes::filters_interleaved_span_scopes": 1,
+          "filter_scopes::filters_span_scopes": 1,
+          "global_filter_interests_are_cached": 1,
+          "global_filters_affect_layer_filters": 1,
+          "global_filters_layers_still_work": 1,
+          "targets::inner_layer_short_circuits": 1,
+          "targets::log_events": 1,
+          "trees::basic_trees": 1,
+          "trees::filter_span_scopes": 1
+        },
+        "failed": [],
+        "errors": []
+      },
+      "trace_sha256": "7af1243cbdede89208be0850d5b46c2d3ebbdecc37645dcbfae8ac46523cc1fe"
+    }
+  }
+}
