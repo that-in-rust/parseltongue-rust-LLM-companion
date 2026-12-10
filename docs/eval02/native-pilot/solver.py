@@ -257,7 +257,12 @@ class Session:
                 if not re.fullmatch(r"[\w,/.-]+", obj["features"]):
                     raise ValueError("invalid features")
                 args += ["--features", obj["features"]]
-            return self.invoke(args, True, 240)[1]
+            seconds = (
+                max(1, self.deadline - time.monotonic())
+                if op == "index" and self.a.mode == "assigned"
+                else 240
+            )
+            return self.invoke(args, True, seconds)[1]
         if t == "cargo":
             args = obj["args"]
             if (
@@ -317,6 +322,7 @@ def interact(a, adapter):
     used = 0
     history = []
     start = time.monotonic()
+    s.deadline = start + 1800
     count = 0
     card = (
         COMMON

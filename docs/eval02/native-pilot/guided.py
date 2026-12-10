@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from native import run_box
+from native import CBM, run_box
 
 SKILL = (
     Path(__file__).resolve().parents[3]
@@ -40,6 +40,14 @@ class AssignedNavigation:
         return cue
 
     def first_turn(self):
+        if self.arm in "BC":
+            rc, _, err, _ = run_box(
+                [CBM, "cli", "--quiet", "list_projects"], self.s.src, self.s.state
+            )
+            if rc:
+                raise RuntimeError(
+                    f"CBM startup check failed. Use a short absolute --work path. {err.strip()}"
+                )
         if self.arm != "C":
             return "", {}
         skill = SKILL.read_text()
