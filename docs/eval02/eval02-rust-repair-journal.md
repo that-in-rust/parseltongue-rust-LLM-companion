@@ -1,6 +1,10 @@
 # eval02 journal — Can code navigation improve Rust repairs?
 
-10 December 2026 · Branch `eval02` · Investigation through `49f1e9b42`
+10–11 December 2026 · Branch `eval02`
+
+The 11 December follow-up ran all nine attempts on this Mac. GNU grep, CBM, and CBM with Parseltongue each passed Chrono and missed Clap and Bytes. None of the combined-arm solvers invoked the compiler CLI. The feature-gated pager did produce distinct compiler edges, independently confirmed by both binaries. The report includes the controls, budgets, patches, per-action receipts and a one-command replay. [Native pilot results](native-pilot/README.md)
+
+## 10 December rehearsal and protocol
 
 **All three solvers fixed the ripgrep issue in our rehearsal.** We also verified that Parseltongue could identify which of two candidate calls rustc compiled for a particular feature set. Whether that information helps an agent fix more real issues, or reach the same fix at lower cost, remains open. The next experiment has three pinned issues and nine planned submissions. At this checkpoint, none of those nine has been run. [Rehearsal and replay](README.md) · [Pilot protocol](benchmark-selection.md)
 

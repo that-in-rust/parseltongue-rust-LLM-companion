@@ -1,0 +1,3557 @@
+{
+  "date": "2026-12-11",
+  "scope": "relative native macOS repair pilot",
+  "host": {
+    "macOS": "14.6",
+    "arch": "arm64",
+    "rustc": "1.90.0",
+    "cargo": "1.90.0"
+  },
+  "model": "gpt-6.2-astra",
+  "serving_revision": null,
+  "reasoning_setting": "same provider default for all sessions",
+  "product_commit": "3e7068da450eefae2e4788768ed3ace8366818ab",
+  "tool_sha256": {
+    "parseltongue": "199a3956039f83c2e8747aaba1fa6aea15276297c96fc69afe02b23e04351ef4",
+    "ggrep": "35d4ae62f984d38bed94e87b0150248a9fda69a38485e0d96487aa727e86e1ea",
+    "codebase-memory-mcp": "a36cfa1f5d10d8c4762501d63feef082711aae4704b9e8f9066db52779a8601e"
+  },
+  "inventory_canaries": {
+    "A denies cbm": true,
+    "A denies pt": true,
+    "B denies grep": true,
+    "B denies pt": true,
+    "C denies grep": true,
+    "C denies shell": true,
+    "live loopback listener denied": true,
+    "reading private grader denied": true
+  },
+  "cli_canaries": [
+    {
+      "command": "sop",
+      "flags": [],
+      "exit": 0,
+      "sop_on_stderr": false,
+      "reported": 2.31,
+      "matches_source": true
+    },
+    {
+      "command": "index",
+      "flags": [],
+      "exit": 0,
+      "sop_on_stderr": true,
+      "reported": 2.24
+    },
+    {
+      "command": "index",
+      "flags": [
+        "--features",
+        "live"
+      ],
+      "exit": 0,
+      "sop_on_stderr": true,
+      "reported": 2.09
+    },
+    {
+      "command": "schema",
+      "flags": [],
+      "exit": 0,
+      "sop_on_stderr": true,
+      "reported": 0.65
+    },
+    {
+      "command": "sql",
+      "flags": [],
+      "exit": 0,
+      "sop_on_stderr": true,
+      "reported": 0.56,
+      "both_targets": true
+    },
+    {
+      "command": "cbm",
+      "flags": [],
+      "exit": 0,
+      "sop_on_stderr": true,
+      "reported": 1.39
+    }
+  ],
+  "fixtures": {
+    "pager": {
+      "grep": "3:fn alert() {\n4-    #[cfg(feature = \"live\")]\n5-    page();\n6-    #[cfg(not(feature = \"live\"))]\n7-    log_only();\n8-}\n9-\n",
+      "cbm_outbound": "function: pager.src.main.alert\ndirection: outbound\ncallees_total: 2\ncallees_total_relation: eq\ncallees: 2  (cols: qn hop)\n  pager.src.main.page 1\n  pager.src.main.log_only 1\n\n",
+      "compiler_rows": [
+        {
+          "build_config": "default:pager:bin:pager",
+          "target_short": "log_only"
+        },
+        {
+          "build_config": "live:pager:bin:pager",
+          "target_short": "page"
+        }
+      ],
+      "default_stdout": "LOG ONLY",
+      "live_stdout": "PAGE"
+    }
+  },
+  "issues": {
+    "bytes": {
+      "id": "tokio-rs__bytes-186",
+      "base": "86c83959dc0f72c94bcb2b6aa57efc178f6a7fa2",
+      "lock_sha256": "89765e31cf870d39fad646fc08d6e37383ab96eb6f94efb473580b0de1a9c3ec",
+      "tests_sha256": "b26ae7f157e4cbaebd12a3799631092fc83b159962676ff63e4e274ecff58d0e",
+      "reference_sha256": "f92426ac1e6285aadae251bb7ab2ecea5098b7a727527853099a2f7a1ef003f2",
+      "published_test_counts": {
+        "fail_to_pass": 151,
+        "pass_to_pass": 0
+      },
+      "native_controls": {
+        "base": {
+          "passed": {},
+          "failed": [],
+          "errors": [
+            "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope",
+            "error[E0599]: no method named `get_u16_le` found for struct `std::io::Cursor` in the current scope",
+            "error[E0599]: no method named `put_u16_be` found for struct `Vec<_>` in the current scope",
+            "error[E0599]: no method named `put_u16_le` found for struct `Vec<u8>` in the current scope"
+          ]
+        },
+        "docs": {
+          "passed": {},
+          "failed": [],
+          "errors": [
+            "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope",
+            "error[E0599]: no method named `get_u16_le` found for struct `std::io::Cursor` in the current scope",
+            "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope"
+          ]
+        },
+        "gold": {
+          "passed": {
+            "advance_inline": 1,
+            "advance_past_len - should panic": 1,
+            "advance_static": 1,
+            "advance_vec": 1,
+            "bytes::test_original_capacity_from_repr": 1,
+            "bytes::test_original_capacity_to_repr": 1,
+            "collect_to_bytes": 1,
+            "collect_to_bytes_mut": 1,
+            "collect_to_vec": 1,
+            "collect_two_bufs": 1,
+            "empty_iter_len": 1,
+            "extend_from_slice_mut": 1,
+            "extend_from_slice_shr": 1,
+            "extend_mut": 1,
+            "extend_shr": 1,
+            "fmt": 2,
+            "fmt_write": 1,
+            "fns_defined_for_bytes_mut": 1,
+            "from_slice": 1,
+            "from_static": 1,
+            "index": 1,
+            "inline_storage": 1,
+            "iter_len": 1,
+            "iterating_two_bufs": 1,
+            "len": 1,
+            "long_take": 1,
+            "partial_eq_bytesmut": 1,
+            "reserve_allocates_at_least_original_capacity": 1,
+            "reserve_convert": 1,
+            "reserve_growth": 1,
+            "reserve_in_arc_nonunique_does_not_overallocate": 1,
+            "reserve_in_arc_unique_does_not_overallocate": 1,
+            "reserve_in_arc_unique_doubles": 1,
+            "reserve_max_original_capacity_value": 1,
+            "slice": 1,
+            "slice_oob_1 - should panic": 1,
+            "slice_oob_2 - should panic": 1,
+            "split_off": 1,
+            "split_off_oob - should panic": 1,
+            "split_off_to_at_gt_len": 1,
+            "split_off_to_loop": 1,
+            "split_off_uninitialized": 1,
+            "split_to_1": 1,
+            "split_to_2": 1,
+            "split_to_oob - should panic": 1,
+            "split_to_oob_mut - should panic": 1,
+            "split_to_uninitialized": 1,
+            "stress": 1,
+            "test_bounds": 1,
+            "test_bufs_vec": 1,
+            "test_bufs_vec_mut": 1,
+            "test_clone": 1,
+            "test_fresh_cursor_vec": 1,
+            "test_get_u16": 1,
+            "test_get_u16_buffer_underflow - should panic": 1,
+            "test_get_u8": 1,
+            "test_put_u16": 1,
+            "test_put_u8": 1,
+            "test_vec_advance_mut": 1,
+            "test_vec_as_mut_buf": 1,
+            "unsplit_arc_different": 1,
+            "unsplit_arc_inline": 1,
+            "unsplit_arc_non_contiguous": 1,
+            "unsplit_basic": 1,
+            "unsplit_both_inline": 1,
+            "unsplit_empty_other": 1,
+            "unsplit_empty_self": 1,
+            "unsplit_inline_arc": 1,
+            "unsplit_two_split_offs": 1,
+            "vectored_read": 1,
+            "writing_chained": 1
+          },
+          "failed": [],
+          "errors": []
+        }
+      },
+      "public_probe_controls": {
+        "base": {
+          "passed": {},
+          "failed": [],
+          "errors": [
+            "error[E0038]: the trait `Buf` is not dyn compatible"
+          ]
+        },
+        "docs": {
+          "passed": {},
+          "failed": [],
+          "errors": [
+            "error[E0038]: the trait `Buf` is not dyn compatible"
+          ]
+        },
+        "gold": {
+          "passed": {
+            "can_read_through_boxed_buf": 1
+          },
+          "failed": [],
+          "errors": []
+        }
+      }
+    },
+    "chrono": {
+      "id": "chronotope__chrono-711",
+      "base": "13e1d483657a2e4d0f06a8692432cb90c4e98e9a",
+      "lock_sha256": "3c7038ed7c84cb059795a794c61b7180eb1db59b0741029a2972dfb843a51a66",
+      "tests_sha256": "1752781f2279694d56cf1b80488f03f732493aecbb96bae45807c7f3ef77b7c4",
+      "reference_sha256": "9df5b600ecf0403a12f0f3278726751167570ee48ab7d1ef7fd8ac16aaa6a0d1",
+      "published_test_counts": {
+        "fail_to_pass": 438,
+        "pass_to_pass": 0
+      },
+      "native_controls": {
+        "base": {
+          "passed": {},
+          "failed": [],
+          "errors": [
+            "error[E0599]: no method named `and_local_timezone` found for struct `NaiveDateTime` in the current scope",
+            "error[E0599]: no method named `and_local_timezone` found for struct `NaiveDateTime` in the current scope"
+          ]
+        },
+        "docs": {
+          "passed": {},
+          "failed": [],
+          "errors": [
+            "error[E0599]: no method named `and_local_timezone` found for struct `NaiveDateTime` in the current scope",
+            "error[E0599]: no method named `and_local_timezone` found for struct `NaiveDateTime` in the current scope"
+          ]
+        },
+        "gold": {
+          "passed": {
+            "date::tests::test_date_add_assign": 1,
+            "date::tests::test_date_add_assign_local": 1,
+            "date::tests::test_date_sub_assign": 1,
+            "date::tests::test_date_sub_assign_local": 1,
+            "date::tests::test_years_elapsed": 1,
+            "datetime::test_auto_conversion": 1,
+            "datetime::tests::test_datetime_add_assign": 1,
+            "datetime::tests::test_datetime_add_assign_local": 1,
+            "datetime::tests::test_datetime_date_and_time": 1,
+            "datetime::tests::test_datetime_format_alignment": 1,
+            "datetime::tests::test_datetime_format_with_local": 1,
+            "datetime::tests::test_datetime_from_local": 1,
+            "datetime::tests::test_datetime_from_str": 1,
+            "datetime::tests::test_datetime_is_copy": 1,
+            "datetime::tests::test_datetime_is_send": 1,
+            "datetime::tests::test_datetime_offset": 1,
+            "datetime::tests::test_datetime_parse_from_str": 1,
+            "datetime::tests::test_datetime_rfc2822_and_rfc3339": 1,
+            "datetime::tests::test_datetime_sub_assign": 1,
+            "datetime::tests::test_datetime_sub_assign_local": 1,
+            "datetime::tests::test_datetime_with_timezone": 1,
+            "datetime::tests::test_from_system_time": 1,
+            "datetime::tests::test_rfc3339_opts": 1,
+            "datetime::tests::test_rfc3339_opts_nonexhaustive - should panic": 1,
+            "datetime::tests::test_subsecond_part": 1,
+            "datetime::tests::test_to_string_round_trip": 1,
+            "datetime::tests::test_to_string_round_trip_with_local": 1,
+            "datetime::tests::test_years_elapsed": 1,
+            "format::parse::parse_rfc850": 1,
+            "format::parse::test_parse": 1,
+            "format::parse::test_rfc2822": 1,
+            "format::parse::test_rfc3339": 1,
+            "format::parsed::tests::test_parsed_set_fields": 1,
+            "format::parsed::tests::test_parsed_to_datetime": 1,
+            "format::parsed::tests::test_parsed_to_datetime_with_timezone": 1,
+            "format::parsed::tests::test_parsed_to_naive_date": 1,
+            "format::parsed::tests::test_parsed_to_naive_datetime_with_offset": 1,
+            "format::parsed::tests::test_parsed_to_naive_time": 1,
+            "format::strftime::test_strftime_docs": 1,
+            "format::strftime::test_strftime_items": 1,
+            "month::tests::test_month_enum_primitive_parse": 1,
+            "month::tests::test_month_enum_succ_pred": 1,
+            "naive::date::test_date_bounds": 1,
+            "naive::date::tests::test_date_add": 1,
+            "naive::date::tests::test_date_addassignment": 1,
+            "naive::date::tests::test_date_fields": 1,
+            "naive::date::tests::test_date_fmt": 1,
+            "naive::date::tests::test_date_format": 1,
+            "naive::date::tests::test_date_from_isoywd": 1,
+            "naive::date::tests::test_date_from_isoywd_and_iso_week": 1,
+            "naive::date::tests::test_date_from_num_days_from_ce": 1,
+            "naive::date::tests::test_date_from_str": 1,
+            "naive::date::tests::test_date_from_weekday_of_month_opt": 1,
+            "naive::date::tests::test_date_from_ymd": 1,
+            "naive::date::tests::test_date_from_yo": 1,
+            "naive::date::tests::test_date_num_days_from_ce": 1,
+            "naive::date::tests::test_date_parse_from_str": 1,
+            "naive::date::tests::test_date_pred": 1,
+            "naive::date::tests::test_date_sub": 1,
+            "naive::date::tests::test_date_subassignment": 1,
+            "naive::date::tests::test_date_succ": 1,
+            "naive::date::tests::test_date_weekday": 1,
+            "naive::date::tests::test_date_with_fields": 1,
+            "naive::date::tests::test_day_iterator_limit": 1,
+            "naive::date::tests::test_naiveweek": 1,
+            "naive::date::tests::test_readme_doomsday": 1,
+            "naive::date::tests::test_week_iterator_limit": 1,
+            "naive::datetime::tests::test_and_timezone": 1,
+            "naive::datetime::tests::test_datetime_add": 1,
+            "naive::datetime::tests::test_datetime_add_sub_invariant": 1,
+            "naive::datetime::tests::test_datetime_addassignment": 1,
+            "naive::datetime::tests::test_datetime_format": 1,
+            "naive::datetime::tests::test_datetime_from_str": 1,
+            "naive::datetime::tests::test_datetime_from_timestamp": 1,
+            "naive::datetime::tests::test_datetime_parse_from_str": 1,
+            "naive::datetime::tests::test_datetime_sub": 1,
+            "naive::datetime::tests::test_datetime_subassignment": 1,
+            "naive::datetime::tests::test_datetime_timestamp": 1,
+            "naive::datetime::tests::test_nanosecond_range": 1,
+            "naive::internals::tests::test_mdf_fields": 1,
+            "naive::internals::tests::test_mdf_to_of": 1,
+            "naive::internals::tests::test_mdf_to_of_to_mdf": 1,
+            "naive::internals::tests::test_mdf_valid": 1,
+            "naive::internals::tests::test_mdf_with_fields": 1,
+            "naive::internals::tests::test_of": 1,
+            "naive::internals::tests::test_of_fields": 1,
+            "naive::internals::tests::test_of_isoweekdate_raw": 1,
+            "naive::internals::tests::test_of_to_mdf": 1,
+            "naive::internals::tests::test_of_to_mdf_to_of": 1,
+            "naive::internals::tests::test_of_weekday": 1,
+            "naive::internals::tests::test_of_with_fields": 1,
+            "naive::internals::tests::test_year_flags_ndays_from_year": 1,
+            "naive::internals::tests::test_year_flags_nisoweeks": 1,
+            "naive::isoweek::tests::test_iso_week_extremes": 1,
+            "naive::time::tests::test_date_from_str": 1,
+            "naive::time::tests::test_time_add": 1,
+            "naive::time::tests::test_time_addassignment": 1,
+            "naive::time::tests::test_time_fmt": 1,
+            "naive::time::tests::test_time_format": 1,
+            "naive::time::tests::test_time_from_hms_micro": 1,
+            "naive::time::tests::test_time_from_hms_milli": 1,
+            "naive::time::tests::test_time_hms": 1,
+            "naive::time::tests::test_time_overflowing_add": 1,
+            "naive::time::tests::test_time_parse_from_str": 1,
+            "naive::time::tests::test_time_sub": 1,
+            "naive::time::tests::test_time_subassignment": 1,
+            "offset::fixed::tests::test_date_extreme_offset": 1,
+            "offset::local::tests::test_leap_second": 1,
+            "offset::local::tests::test_local_date_sanity_check": 1,
+            "offset::local::tests::try_verify_against_date_command": 1,
+            "offset::local::tests::verify_correct_offsets": 1,
+            "offset::local::tests::verify_correct_offsets_distant_future": 1,
+            "offset::local::tests::verify_correct_offsets_distant_past": 1,
+            "offset::local::tz_info::rule::tests::test_all_year_dst": 1,
+            "offset::local::tz_info::rule::tests::test_full": 1,
+            "offset::local::tz_info::rule::tests::test_negative_dst": 1,
+            "offset::local::tz_info::rule::tests::test_negative_hour": 1,
+            "offset::local::tz_info::rule::tests::test_quoted": 1,
+            "offset::local::tz_info::rule::tests::test_rule_day": 1,
+            "offset::local::tz_info::rule::tests::test_transition_rule": 1,
+            "offset::local::tz_info::rule::tests::test_transition_rule_overflow": 1,
+            "offset::local::tz_info::rule::tests::test_v3_file": 1,
+            "offset::local::tz_info::timezone::tests::test_error": 1,
+            "offset::local::tz_info::timezone::tests::test_leap_seconds": 1,
+            "offset::local::tz_info::timezone::tests::test_leap_seconds_overflow": 1,
+            "offset::local::tz_info::timezone::tests::test_no_dst": 1,
+            "offset::local::tz_info::timezone::tests::test_time_zone": 1,
+            "offset::local::tz_info::timezone::tests::test_time_zone_from_posix_tz": 1,
+            "offset::local::tz_info::timezone::tests::test_tz_ascii_str": 1,
+            "offset::local::tz_info::timezone::tests::test_v1_file_with_leap_seconds": 1,
+            "offset::local::tz_info::timezone::tests::test_v2_file": 1,
+            "offset::tests::test_nanos_never_panics": 1,
+            "offset::tests::test_negative_millis": 1,
+            "offset::tests::test_negative_nanos": 1,
+            "round::tests::test_duration_round": 1,
+            "round::tests::test_duration_round_naive": 1,
+            "round::tests::test_duration_round_pre_epoch": 1,
+            "round::tests::test_duration_trunc": 1,
+            "round::tests::test_duration_trunc_naive": 1,
+            "round::tests::test_duration_trunc_pre_epoch": 1,
+            "round::tests::test_round_leap_nanos": 1,
+            "round::tests::test_round_subsecs": 1,
+            "round::tests::test_trunc_leap_nanos": 1,
+            "round::tests::test_trunc_subsecs": 1,
+            "traits::tests::test_num_days_from_ce_against_alternative_impl": 1
+          },
+          "failed": [],
+          "errors": []
+        }
+      }
+    },
+    "clap": {
+      "id": "clap-rs__clap-2135",
+      "base": "49f857166fe7b2d8abf9ccf8d4d89be072fce550",
+      "lock_sha256": "a9b4e82f26fa8f2c99c744f104b44d798e8e65725fea0633b0b466e31fd93a8b",
+      "tests_sha256": "a9e1352bf5b68a558b2eac70e4aee239158e2290d51eb29da0dcf96c20d2c08e",
+      "reference_sha256": "2eabd89c7dd0217f3118470579142f1ec8e09d8df51af374919d21ff35e5806e",
+      "published_test_counts": {
+        "fail_to_pass": 3,
+        "pass_to_pass": 1207
+      },
+      "native_controls": {
+        "base": {
+          "passed": {
+            "after_and_before_help_output": 1,
+            "after_and_before_long_help_output": 1,
+            "after_help_no_args": 1,
+            "arg_short_conflict_with_help": 1,
+            "arg_short_conflict_with_help_mut_arg - should panic": 1,
+            "args_negate_sc": 1,
+            "args_with_last_usage": 1,
+            "case_insensitive": 1,
+            "case_insensitive_faili": 1,
+            "case_insensitive_multiple": 1,
+            "case_insensitive_multiple_fail": 1,
+            "complex_help_output": 1,
+            "complex_subcommand_help_output": 1,
+            "custom_headers_headers": 1,
+            "customize_version_and_help": 1,
+            "final_word_wrapping": 1,
+            "help_long": 1,
+            "help_no_subcommand": 1,
+            "help_required_and_given": 1,
+            "help_required_and_given_for_subcommand": 1,
+            "help_required_and_no_args": 1,
+            "help_required_but_not_given - should panic": 1,
+            "help_required_but_not_given_for_one_of_two_arguments - should panic": 1,
+            "help_required_but_not_given_settings_after_args - should panic": 1,
+            "help_required_globally_but_not_given_for_subcommand - should panic": 1,
+            "help_required_locally_but_not_given_for_subcommand": 1,
+            "help_short": 1,
+            "help_subcommand": 1,
+            "hidden_args": 1,
+            "hidden_default_val": 1,
+            "hide_env_vals": 1,
+            "hide_possible_vals": 1,
+            "issue_1046_hidden_scs": 1,
+            "issue_1052_require_delim_help": 1,
+            "issue_1112_override_help_long": 1,
+            "issue_1112_override_help_short": 1,
+            "issue_1112_override_help_subcmd_long": 1,
+            "issue_1112_override_help_subcmd_short": 1,
+            "issue_1364_no_short_options": 1,
+            "issue_1487": 1,
+            "issue_1642_long_help_spacing": 1,
+            "issue_626_panic": 1,
+            "issue_626_unicode_cutoff": 1,
+            "issue_626_variable_panic": 1,
+            "issue_688_hidden_pos_vals": 1,
+            "issue_702_multiple_values": 1,
+            "issue_760": 1,
+            "issue_777_wrap_all_things": 1,
+            "last_arg_mult_usage": 1,
+            "last_arg_mult_usage_req": 1,
+            "last_arg_mult_usage_req_with_sc": 1,
+            "last_arg_mult_usage_with_sc": 1,
+            "long_about": 1,
+            "multi_level_sc_help": 1,
+            "multiple_custom_help_headers": 1,
+            "no_wrap_default_help": 1,
+            "no_wrap_help": 1,
+            "old_newline_chars": 1,
+            "possible_values_of_option": 1,
+            "possible_values_of_option_fail": 1,
+            "possible_values_of_option_multiple": 1,
+            "possible_values_of_option_multiple_fail": 1,
+            "possible_values_of_positional": 1,
+            "possible_values_of_positional_fail": 1,
+            "possible_values_of_positional_multiple": 1,
+            "possible_values_of_positional_multiple_fail": 1,
+            "req_last_arg_usage": 1,
+            "ripgrep_usage": 1,
+            "ripgrep_usage_using_templates": 1,
+            "sc_negates_reqs": 1,
+            "show_env_vals": 1,
+            "show_long_about_issue_897": 1,
+            "show_short_about_issue_897": 1,
+            "subcommand_help_rev": 1,
+            "subcommand_long_help": 1,
+            "subcommand_short_help": 1,
+            "wrapping_newline_chars": 1
+          },
+          "failed": [
+            "escaped_whitespace_values",
+            "escaped_possible_values_output",
+            "possible_values_output"
+          ],
+          "errors": [
+            "error: 'ludicrous' isn't a valid value for '-O <option>'",
+            "error: \"ludicrous\" isn't a valid value for '-O <option>'",
+            "error: 'slo' isn't a valid value for '-O <option>'",
+            "error: \"slo\" isn't a valid value for '-O <option>'"
+          ]
+        },
+        "docs": {
+          "passed": {
+            "after_and_before_help_output": 1,
+            "after_and_before_long_help_output": 1,
+            "after_help_no_args": 1,
+            "arg_short_conflict_with_help": 1,
+            "arg_short_conflict_with_help_mut_arg - should panic": 1,
+            "args_negate_sc": 1,
+            "args_with_last_usage": 1,
+            "case_insensitive": 1,
+            "case_insensitive_faili": 1,
+            "case_insensitive_multiple": 1,
+            "case_insensitive_multiple_fail": 1,
+            "complex_help_output": 1,
+            "complex_subcommand_help_output": 1,
+            "custom_headers_headers": 1,
+            "customize_version_and_help": 1,
+            "final_word_wrapping": 1,
+            "help_long": 1,
+            "help_no_subcommand": 1,
+            "help_required_and_given": 1,
+            "help_required_and_given_for_subcommand": 1,
+            "help_required_and_no_args": 1,
+            "help_required_but_not_given - should panic": 1,
+            "help_required_but_not_given_for_one_of_two_arguments - should panic": 1,
+            "help_required_but_not_given_settings_after_args - should panic": 1,
+            "help_required_globally_but_not_given_for_subcommand - should panic": 1,
+            "help_required_locally_but_not_given_for_subcommand": 1,
+            "help_short": 1,
+            "help_subcommand": 1,
+            "hidden_args": 1,
+            "hidden_default_val": 1,
+            "hide_env_vals": 1,
+            "hide_possible_vals": 1,
+            "issue_1046_hidden_scs": 1,
+            "issue_1052_require_delim_help": 1,
+            "issue_1112_override_help_long": 1,
+            "issue_1112_override_help_short": 1,
+            "issue_1112_override_help_subcmd_long": 1,
+            "issue_1112_override_help_subcmd_short": 1,
+            "issue_1364_no_short_options": 1,
+            "issue_1487": 1,
+            "issue_1642_long_help_spacing": 1,
+            "issue_626_panic": 1,
+            "issue_626_unicode_cutoff": 1,
+            "issue_626_variable_panic": 1,
+            "issue_688_hidden_pos_vals": 1,
+            "issue_702_multiple_values": 1,
+            "issue_760": 1,
+            "issue_777_wrap_all_things": 1,
+            "last_arg_mult_usage": 1,
+            "last_arg_mult_usage_req": 1,
+            "last_arg_mult_usage_req_with_sc": 1,
+            "last_arg_mult_usage_with_sc": 1,
+            "long_about": 1,
+            "multi_level_sc_help": 1,
+            "multiple_custom_help_headers": 1,
+            "no_wrap_default_help": 1,
+            "no_wrap_help": 1,
+            "old_newline_chars": 1,
+            "possible_values_of_option": 1,
+            "possible_values_of_option_fail": 1,
+            "possible_values_of_option_multiple": 1,
+            "possible_values_of_option_multiple_fail": 1,
+            "possible_values_of_positional": 1,
+            "possible_values_of_positional_fail": 1,
+            "possible_values_of_positional_multiple": 1,
+            "possible_values_of_positional_multiple_fail": 1,
+            "req_last_arg_usage": 1,
+            "ripgrep_usage": 1,
+            "ripgrep_usage_using_templates": 1,
+            "sc_negates_reqs": 1,
+            "show_env_vals": 1,
+            "show_long_about_issue_897": 1,
+            "show_short_about_issue_897": 1,
+            "subcommand_help_rev": 1,
+            "subcommand_long_help": 1,
+            "subcommand_short_help": 1,
+            "wrapping_newline_chars": 1
+          },
+          "failed": [
+            "escaped_whitespace_values",
+            "escaped_possible_values_output",
+            "possible_values_output"
+          ],
+          "errors": [
+            "error: 'ludicrous' isn't a valid value for '-O <option>'",
+            "error: \"ludicrous\" isn't a valid value for '-O <option>'",
+            "error: 'slo' isn't a valid value for '-O <option>'",
+            "error: \"slo\" isn't a valid value for '-O <option>'"
+          ]
+        },
+        "gold": {
+          "passed": {
+            "after_and_before_help_output": 1,
+            "after_and_before_long_help_output": 1,
+            "after_help_no_args": 1,
+            "arg_short_conflict_with_help": 1,
+            "arg_short_conflict_with_help_mut_arg - should panic": 1,
+            "args_negate_sc": 1,
+            "args_with_last_usage": 1,
+            "case_insensitive": 1,
+            "case_insensitive_faili": 1,
+            "case_insensitive_multiple": 1,
+            "case_insensitive_multiple_fail": 1,
+            "complex_help_output": 1,
+            "complex_subcommand_help_output": 1,
+            "custom_headers_headers": 1,
+            "customize_version_and_help": 1,
+            "escaped_possible_values_output": 1,
+            "escaped_whitespace_values": 1,
+            "final_word_wrapping": 1,
+            "help_long": 1,
+            "help_no_subcommand": 1,
+            "help_required_and_given": 1,
+            "help_required_and_given_for_subcommand": 1,
+            "help_required_and_no_args": 1,
+            "help_required_but_not_given - should panic": 1,
+            "help_required_but_not_given_for_one_of_two_arguments - should panic": 1,
+            "help_required_but_not_given_settings_after_args - should panic": 1,
+            "help_required_globally_but_not_given_for_subcommand - should panic": 1,
+            "help_required_locally_but_not_given_for_subcommand": 1,
+            "help_short": 1,
+            "help_subcommand": 1,
+            "hidden_args": 1,
+            "hidden_default_val": 1,
+            "hide_env_vals": 1,
+            "hide_possible_vals": 1,
+            "issue_1046_hidden_scs": 1,
+            "issue_1052_require_delim_help": 1,
+            "issue_1112_override_help_long": 1,
+            "issue_1112_override_help_short": 1,
+            "issue_1112_override_help_subcmd_long": 1,
+            "issue_1112_override_help_subcmd_short": 1,
+            "issue_1364_no_short_options": 1,
+            "issue_1487": 1,
+            "issue_1642_long_help_spacing": 1,
+            "issue_626_panic": 1,
+            "issue_626_unicode_cutoff": 1,
+            "issue_626_variable_panic": 1,
+            "issue_688_hidden_pos_vals": 1,
+            "issue_702_multiple_values": 1,
+            "issue_760": 1,
+            "issue_777_wrap_all_things": 1,
+            "last_arg_mult_usage": 1,
+            "last_arg_mult_usage_req": 1,
+            "last_arg_mult_usage_req_with_sc": 1,
+            "last_arg_mult_usage_with_sc": 1,
+            "long_about": 1,
+            "multi_level_sc_help": 1,
+            "multiple_custom_help_headers": 1,
+            "no_wrap_default_help": 1,
+            "no_wrap_help": 1,
+            "old_newline_chars": 1,
+            "possible_values_of_option": 1,
+            "possible_values_of_option_fail": 1,
+            "possible_values_of_option_multiple": 1,
+            "possible_values_of_option_multiple_fail": 1,
+            "possible_values_of_positional": 1,
+            "possible_values_of_positional_fail": 1,
+            "possible_values_of_positional_multiple": 1,
+            "possible_values_of_positional_multiple_fail": 1,
+            "possible_values_output": 1,
+            "req_last_arg_usage": 1,
+            "ripgrep_usage": 1,
+            "ripgrep_usage_using_templates": 1,
+            "sc_negates_reqs": 1,
+            "show_env_vals": 1,
+            "show_long_about_issue_897": 1,
+            "show_short_about_issue_897": 1,
+            "subcommand_help_rev": 1,
+            "subcommand_long_help": 1,
+            "subcommand_short_help": 1,
+            "wrapping_newline_chars": 1
+          },
+          "failed": [],
+          "errors": []
+        }
+      }
+    }
+  },
+  "attempts": [
+    {
+      "issue": "bytes",
+      "arm": "A",
+      "resolved": false,
+      "passed_tests": 0,
+      "failed_tests": [],
+      "missing_reference_passes": 72,
+      "exit": 101,
+      "diagnostics": [
+        "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope",
+        "error[E0599]: no method named `get_u16_le` found for struct `std::io::Cursor` in the current scope",
+        "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope",
+        "error: could not compile `bytes` (test \"test_buf\") due to 3 previous errors"
+      ],
+      "tokens": 86160,
+      "calls": 43,
+      "solver_seconds": 126.64,
+      "timing_source": "approximated from controller file timestamps",
+      "stop": "budget",
+      "cbm_index_seconds": 0,
+      "patch_sha256": "22e7510f794644c71d4a943b0fbee5583bd3cdc19d23a56e1404b1739e74c05d",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 609,
+          "output_tokens": 15,
+          "total_tokens": 624,
+          "subprocesses": [],
+          "path": "src/buf"
+        },
+        {
+          "step": 2,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 662,
+          "output_tokens": 38,
+          "total_tokens": 700,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 3,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 724,
+          "output_tokens": 31,
+          "total_tokens": 755,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.017
+            }
+          ],
+          "path": "src/buf/buf.rs",
+          "pattern": "^    fn |^impl"
+        },
+        {
+          "step": 4,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1461,
+          "output_tokens": 36,
+          "total_tokens": 1497,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "path": "src/buf/buf_mut.rs",
+          "pattern": "^    (unsafe )?fn |^impl"
+        },
+        {
+          "step": 5,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2244,
+          "output_tokens": 46,
+          "total_tokens": 2290,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 6,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3078,
+          "output_tokens": 75,
+          "total_tokens": 3153,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 7,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3092,
+          "output_tokens": 60,
+          "total_tokens": 3152,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 8,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3098,
+          "output_tokens": 60,
+          "total_tokens": 3158,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 9,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2428,
+          "output_tokens": 60,
+          "total_tokens": 2488,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 10,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1712,
+          "output_tokens": 33,
+          "total_tokens": 1745,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.53
+            }
+          ],
+          "path": "src/buf/buf.rs",
+          "pattern": "fn |^impl"
+        },
+        {
+          "step": 11,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1267,
+          "output_tokens": 24,
+          "total_tokens": 1291,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.022
+            }
+          ],
+          "path": "src/buf/buf.rs",
+          "pattern": "fn get_"
+        },
+        {
+          "step": 12,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1474,
+          "output_tokens": 60,
+          "total_tokens": 1534,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 13,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1474,
+          "output_tokens": 60,
+          "total_tokens": 1534,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 14,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1474,
+          "output_tokens": 68,
+          "total_tokens": 1542,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 15,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 1482,
+          "output_tokens": 70,
+          "total_tokens": 1552,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 16,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1186,
+          "output_tokens": 68,
+          "total_tokens": 1254,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 17,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 987,
+          "output_tokens": 29,
+          "total_tokens": 1016,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "path": "src/buf/buf.rs",
+          "pattern": "fn |^impl"
+        },
+        {
+          "step": 18,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1687,
+          "output_tokens": 60,
+          "total_tokens": 1747,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 19,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1687,
+          "output_tokens": 60,
+          "total_tokens": 1747,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 20,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1679,
+          "output_tokens": 30,
+          "total_tokens": 1709,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.014
+            }
+          ],
+          "path": "src/buf/buf_mut.rs",
+          "pattern": "fn |^impl"
+        },
+        {
+          "step": 21,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2363,
+          "output_tokens": 65,
+          "total_tokens": 2428,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 22,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2360,
+          "output_tokens": 65,
+          "total_tokens": 2425,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 23,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1665,
+          "output_tokens": 65,
+          "total_tokens": 1730,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 24,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1670,
+          "output_tokens": 65,
+          "total_tokens": 1735,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 25,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1675,
+          "output_tokens": 65,
+          "total_tokens": 1740,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 26,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 970,
+          "output_tokens": 35,
+          "total_tokens": 1005,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.016
+            }
+          ],
+          "path": "src/buf",
+          "pattern": "fn (put|get)_|impl.*Buf(Mut)? for"
+        },
+        {
+          "step": 27,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2347,
+          "output_tokens": 65,
+          "total_tokens": 2412,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 28,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2347,
+          "output_tokens": 73,
+          "total_tokens": 2420,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 29,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2355,
+          "output_tokens": 73,
+          "total_tokens": 2428,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 30,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2363,
+          "output_tokens": 65,
+          "total_tokens": 2428,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 31,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2363,
+          "output_tokens": 65,
+          "total_tokens": 2428,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 32,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 986,
+          "output_tokens": 17,
+          "total_tokens": 1003,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 2.803
+            }
+          ],
+          "arguments": [
+            "test",
+            "--lib"
+          ]
+        },
+        {
+          "step": 33,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1171,
+          "output_tokens": 31,
+          "total_tokens": 1202,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "path": "src/buf/buf.rs",
+          "pattern": "^impl|^    fn "
+        },
+        {
+          "step": 34,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1868,
+          "output_tokens": 36,
+          "total_tokens": 1904,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.012
+            }
+          ],
+          "path": "src/buf/buf_mut.rs",
+          "pattern": "^impl|^    (unsafe )?fn "
+        },
+        {
+          "step": 35,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 2611,
+          "output_tokens": 13,
+          "total_tokens": 2624,
+          "subprocesses": [],
+          "path": "tests"
+        },
+        {
+          "step": 36,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2596,
+          "output_tokens": 24,
+          "total_tokens": 2620,
+          "subprocesses": [],
+          "path": "tests/test_buf.rs"
+        },
+        {
+          "step": 37,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3044,
+          "output_tokens": 38,
+          "total_tokens": 3082,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 38,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 3380,
+          "output_tokens": 25,
+          "total_tokens": 3405,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 1,
+              "seconds": 0.012
+            }
+          ],
+          "path": "tests",
+          "pattern": "Box<|object_safe"
+        },
+        {
+          "step": 39,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 2637,
+          "output_tokens": 35,
+          "total_tokens": 2672,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.012
+            }
+          ],
+          "path": "src/buf/buf.rs",
+          "pattern": "fn get_.*<|impl.*Buf for"
+        },
+        {
+          "step": 40,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 2163,
+          "output_tokens": 53,
+          "total_tokens": 2216,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "path": "src/buf/buf_mut.rs",
+          "pattern": "fn put.*<|impl.*BufMut for"
+        },
+        {
+          "step": 41,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2507,
+          "output_tokens": 44,
+          "total_tokens": 2551,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 42,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2743,
+          "output_tokens": 39,
+          "total_tokens": 2782,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 43,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2393,
+          "output_tokens": 39,
+          "total_tokens": 2432,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        }
+      ],
+      "patch_export": "recovered from intact final checkout and append-only action log; no extra model call",
+      "public_object_probe": {
+        "exit": 0,
+        "seconds": 3.28,
+        "passed": {
+          "can_read_through_boxed_buf": 1
+        },
+        "failed": [],
+        "errors": []
+      }
+    },
+    {
+      "issue": "bytes",
+      "arm": "B",
+      "resolved": false,
+      "passed_tests": 0,
+      "failed_tests": [],
+      "missing_reference_passes": 72,
+      "exit": 101,
+      "diagnostics": [
+        "error[E0599]: no method named `put_u16_be` found for struct `Vec<_>` in the current scope",
+        "error[E0599]: no method named `put_u16_le` found for struct `Vec<u8>` in the current scope",
+        "error: could not compile `bytes` (test \"test_buf_mut\") due to 2 previous errors"
+      ],
+      "tokens": 88001,
+      "calls": 26,
+      "solver_seconds": 75.24,
+      "timing_source": "approximated from controller file timestamps",
+      "stop": "budget",
+      "cbm_index_seconds": 2.088,
+      "patch_sha256": "359e9c1908b011e5ee8c2c6670446665f2777d0064736f70e02682391ff80006",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 709,
+          "output_tokens": 15,
+          "total_tokens": 724,
+          "subprocesses": [],
+          "path": "src/buf"
+        },
+        {
+          "step": 2,
+          "tool": "cbm",
+          "accepted": false,
+          "input_tokens": 762,
+          "output_tokens": 51,
+          "total_tokens": 813,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.088
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn (get_|put_|[a-z]+<)",
+            "regex": true,
+            "limit": 150
+          },
+          "error_class": "unsupported CBM parameter"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 827,
+          "output_tokens": 26,
+          "total_tokens": 853,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2470,
+          "output_tokens": 26,
+          "total_tokens": 2496,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 5,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3795,
+          "output_tokens": 26,
+          "total_tokens": 3821,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 5429,
+          "output_tokens": 39,
+          "total_tokens": 5468,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 7,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 5436,
+          "output_tokens": 26,
+          "total_tokens": 5462,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 8,
+          "tool": "cbm",
+          "accepted": false,
+          "input_tokens": 6987,
+          "output_tokens": 52,
+          "total_tokens": 7039,
+          "subprocesses": [],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn put",
+            "limit": 60
+          },
+          "error_class": "unsupported CBM parameter"
+        },
+        {
+          "step": 9,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 5393,
+          "output_tokens": 26,
+          "total_tokens": 5419,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.029
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn put",
+            "limit": 60
+          }
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 4817,
+          "output_tokens": 26,
+          "total_tokens": 4843,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 11,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 4312,
+          "output_tokens": 38,
+          "total_tokens": 4350,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 12,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 5447,
+          "output_tokens": 75,
+          "total_tokens": 5522,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 13,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3899,
+          "output_tokens": 60,
+          "total_tokens": 3959,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 14,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3917,
+          "output_tokens": 60,
+          "total_tokens": 3977,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 15,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3235,
+          "output_tokens": 60,
+          "total_tokens": 3295,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 16,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2173,
+          "output_tokens": 60,
+          "total_tokens": 2233,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 17,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1045,
+          "output_tokens": 60,
+          "total_tokens": 1105,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 18,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 1045,
+          "output_tokens": 30,
+          "total_tokens": 1075,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.466
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "<T: ByteOrder>",
+            "limit": 30
+          }
+        },
+        {
+          "step": 19,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1707,
+          "output_tokens": 26,
+          "total_tokens": 1733,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 20,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2889,
+          "output_tokens": 26,
+          "total_tokens": 2915,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 21,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3786,
+          "output_tokens": 68,
+          "total_tokens": 3854,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 22,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3794,
+          "output_tokens": 68,
+          "total_tokens": 3862,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 23,
+          "tool": "edit",
+          "accepted": false,
+          "input_tokens": 3802,
+          "output_tokens": 75,
+          "total_tokens": 3877,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs",
+          "error_class": "old must occur exactly once"
+        },
+        {
+          "step": 24,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3147,
+          "output_tokens": 26,
+          "total_tokens": 3173,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 25,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 3440,
+          "output_tokens": 30,
+          "total_tokens": 3470,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.067
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn put_.*ByteOrder",
+            "limit": 15
+          }
+        },
+        {
+          "step": 26,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2624,
+          "output_tokens": 39,
+          "total_tokens": 2663,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        }
+      ],
+      "patch_export": "recovered from intact final checkout and append-only action log; no extra model call",
+      "public_object_probe": {
+        "exit": 101,
+        "seconds": 3.14,
+        "passed": {},
+        "failed": [],
+        "errors": [
+          "error[E0038]: the trait `Buf` is not dyn compatible",
+          "error: could not compile `bytes` (test \"eval02_public_object\") due to 1 previous error"
+        ]
+      }
+    },
+    {
+      "issue": "bytes",
+      "arm": "C",
+      "resolved": false,
+      "passed_tests": 0,
+      "failed_tests": [],
+      "missing_reference_passes": 72,
+      "exit": 101,
+      "diagnostics": [
+        "error[E0599]: no method named `put_u16_be` found for struct `Vec<_>` in the current scope",
+        "error[E0599]: no method named `put_u16_le` found for struct `Vec<u8>` in the current scope",
+        "error: could not compile `bytes` (test \"test_buf_mut\") due to 2 previous errors"
+      ],
+      "tokens": 83830,
+      "calls": 27,
+      "solver_seconds": 79.52,
+      "timing_source": "controller clock",
+      "stop": "budget",
+      "cbm_index_seconds": 1.569,
+      "patch_sha256": "b04dbd2c5ce37310ce4e85cc77759032621dc7cec4edde9f2d2e8547ffbbd236",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 796,
+          "output_tokens": 15,
+          "total_tokens": 811,
+          "subprocesses": [],
+          "path": "src/buf"
+        },
+        {
+          "step": 2,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 849,
+          "output_tokens": 35,
+          "total_tokens": 884,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.569
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.745
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn ",
+            "file_pattern": "src/buf/buf.rs",
+            "limit": 100
+          }
+        },
+        {
+          "step": 3,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 1003,
+          "output_tokens": 27,
+          "total_tokens": 1030,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1053,
+          "output_tokens": 22,
+          "total_tokens": 1075,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 5,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2692,
+          "output_tokens": 26,
+          "total_tokens": 2718,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 4101,
+          "output_tokens": 30,
+          "total_tokens": 4131,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 7,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 4101,
+          "output_tokens": 26,
+          "total_tokens": 4127,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 8,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 5456,
+          "output_tokens": 50,
+          "total_tokens": 5506,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 9,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 5465,
+          "output_tokens": 35,
+          "total_tokens": 5500,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.748
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn (get_|put).*<",
+            "regex": true,
+            "limit": 80
+          }
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 4583,
+          "output_tokens": 43,
+          "total_tokens": 4626,
+          "subprocesses": [],
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 11,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 4160,
+          "output_tokens": 42,
+          "total_tokens": 4202,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 12,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 5765,
+          "output_tokens": 71,
+          "total_tokens": 5836,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 13,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4324,
+          "output_tokens": 60,
+          "total_tokens": 4384,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 14,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4332,
+          "output_tokens": 60,
+          "total_tokens": 4392,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 15,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3642,
+          "output_tokens": 60,
+          "total_tokens": 3702,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 16,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2723,
+          "output_tokens": 60,
+          "total_tokens": 2783,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 17,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1132,
+          "output_tokens": 60,
+          "total_tokens": 1192,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 18,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1132,
+          "output_tokens": 68,
+          "total_tokens": 1200,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 19,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 1140,
+          "output_tokens": 27,
+          "total_tokens": 1167,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.005
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "fn get_",
+            "limit": 40
+          }
+        },
+        {
+          "step": 20,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1954,
+          "output_tokens": 26,
+          "total_tokens": 1980,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 21,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3493,
+          "output_tokens": 68,
+          "total_tokens": 3561,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 22,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3501,
+          "output_tokens": 60,
+          "total_tokens": 3561,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 23,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3501,
+          "output_tokens": 60,
+          "total_tokens": 3561,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 24,
+          "tool": "edit",
+          "accepted": false,
+          "input_tokens": 3493,
+          "output_tokens": 68,
+          "total_tokens": 3561,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs",
+          "error_class": "old must occur exactly once"
+        },
+        {
+          "step": 25,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2694,
+          "output_tokens": 26,
+          "total_tokens": 2720,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 26,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2697,
+          "output_tokens": 26,
+          "total_tokens": 2723,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 27,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2871,
+          "output_tokens": 26,
+          "total_tokens": 2897,
+          "subprocesses": [],
+          "path": "src/buf/buf.rs"
+        }
+      ],
+      "public_object_probe": {
+        "exit": 0,
+        "seconds": 7.89,
+        "passed": {
+          "can_read_through_boxed_buf": 1
+        },
+        "failed": [],
+        "errors": []
+      }
+    },
+    {
+      "issue": "chrono",
+      "arm": "A",
+      "resolved": true,
+      "passed_tests": 145,
+      "failed_tests": [],
+      "missing_reference_passes": 0,
+      "exit": 0,
+      "diagnostics": [],
+      "tokens": 37942,
+      "calls": 13,
+      "solver_seconds": 63.35,
+      "timing_source": "approximated from controller file timestamps",
+      "stop": "submitted",
+      "cbm_index_seconds": 0,
+      "patch_sha256": "ab8576886239b5b69da7f7d196dedb13ac8f0fbf7e0ead9d5019b5a879a1f626",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 1039,
+          "output_tokens": 13,
+          "total_tokens": 1052,
+          "subprocesses": [],
+          "path": "src"
+        },
+        {
+          "step": 2,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 1089,
+          "output_tokens": 16,
+          "total_tokens": 1105,
+          "subprocesses": [],
+          "path": "src/naive"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1130,
+          "output_tokens": 24,
+          "total_tokens": 1154,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2614,
+          "output_tokens": 25,
+          "total_tokens": 2639,
+          "subprocesses": [],
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 5,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 4223,
+          "output_tokens": 77,
+          "total_tokens": 4300,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 6,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 4290,
+          "output_tokens": 66,
+          "total_tokens": 4356,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.014
+            }
+          ],
+          "path": "src/lib.rs",
+          "pattern": "LocalResult"
+        },
+        {
+          "step": 7,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4448,
+          "output_tokens": 95,
+          "total_tokens": 4543,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 8,
+          "tool": "edit",
+          "accepted": false,
+          "input_tokens": 4473,
+          "output_tokens": 430,
+          "total_tokens": 4903,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs",
+          "error_class": "old must occur exactly once"
+        },
+        {
+          "step": 9,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 3417,
+          "output_tokens": 34,
+          "total_tokens": 3451,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1865,
+          "output_tokens": 28,
+          "total_tokens": 1893,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 11,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2534,
+          "output_tokens": 334,
+          "total_tokens": 2868,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 12,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 2668,
+          "output_tokens": 21,
+          "total_tokens": 2689,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 13.716
+            }
+          ],
+          "arguments": [
+            "test",
+            "--doc",
+            "and_local_timezone"
+          ]
+        },
+        {
+          "step": 13,
+          "tool": "finish",
+          "accepted": true,
+          "input_tokens": 2980,
+          "output_tokens": 9,
+          "total_tokens": 2989,
+          "subprocesses": []
+        }
+      ],
+      "patch_export": "recovered from intact final checkout and append-only action log; no extra model call"
+    },
+    {
+      "issue": "chrono",
+      "arm": "B",
+      "resolved": true,
+      "passed_tests": 145,
+      "failed_tests": [],
+      "missing_reference_passes": 0,
+      "exit": 0,
+      "diagnostics": [],
+      "tokens": 68868,
+      "calls": 21,
+      "solver_seconds": 100.21,
+      "timing_source": "approximated from controller file timestamps",
+      "stop": "submitted",
+      "cbm_index_seconds": 2.045,
+      "patch_sha256": "65a2f4984cfab25b2466fa0b3d1ea81772ca3767c4873ac9860b62ef06520ccb",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 1139,
+          "output_tokens": 13,
+          "total_tokens": 1152,
+          "subprocesses": [],
+          "path": "src"
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1189,
+          "output_tokens": 24,
+          "total_tokens": 1213,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2673,
+          "output_tokens": 25,
+          "total_tokens": 2698,
+          "subprocesses": [],
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 4,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4082,
+          "output_tokens": 93,
+          "total_tokens": 4175,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 5,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 4155,
+          "output_tokens": 353,
+          "total_tokens": 4508,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 6,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4503,
+          "output_tokens": 322,
+          "total_tokens": 4825,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 7,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 4783,
+          "output_tokens": 21,
+          "total_tokens": 4804,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 15.945
+            }
+          ],
+          "arguments": [
+            "test",
+            "--doc",
+            "and_local_timezone"
+          ]
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3677,
+          "output_tokens": 55,
+          "total_tokens": 3732,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 9,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2847,
+          "output_tokens": 38,
+          "total_tokens": 2885,
+          "subprocesses": [],
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 10,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 3732,
+          "output_tokens": 49,
+          "total_tokens": 3781,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 11,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 3440,
+          "output_tokens": 31,
+          "total_tokens": 3471,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.045
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.065
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "LocalResult<DateTime<Tz>>",
+            "limit": 25
+          }
+        },
+        {
+          "step": 12,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3472,
+          "output_tokens": 28,
+          "total_tokens": 3500,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 13,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 3554,
+          "output_tokens": 69,
+          "total_tokens": 3623,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 14,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 3026,
+          "output_tokens": 63,
+          "total_tokens": 3089,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.074
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "and_local_timezone",
+            "limit": 15
+          }
+        },
+        {
+          "step": 15,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2298,
+          "output_tokens": 54,
+          "total_tokens": 2352,
+          "subprocesses": [],
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 16,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 3007,
+          "output_tokens": 311,
+          "total_tokens": 3318,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 17,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2954,
+          "output_tokens": 260,
+          "total_tokens": 3214,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 18,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2761,
+          "output_tokens": 28,
+          "total_tokens": 2789,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 19,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3486,
+          "output_tokens": 121,
+          "total_tokens": 3607,
+          "subprocesses": [],
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 20,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 3365,
+          "output_tokens": 21,
+          "total_tokens": 3386,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 1.291
+            }
+          ],
+          "arguments": [
+            "test",
+            "--doc",
+            "to_datetime_local"
+          ]
+        },
+        {
+          "step": 21,
+          "tool": "finish",
+          "accepted": true,
+          "input_tokens": 2737,
+          "output_tokens": 9,
+          "total_tokens": 2746,
+          "subprocesses": []
+        }
+      ],
+      "patch_export": "recovered from intact final checkout and append-only action log; no extra model call"
+    },
+    {
+      "issue": "chrono",
+      "arm": "C",
+      "resolved": true,
+      "passed_tests": 145,
+      "failed_tests": [],
+      "missing_reference_passes": 0,
+      "exit": 0,
+      "diagnostics": [],
+      "tokens": 35139,
+      "calls": 11,
+      "solver_seconds": 52.55,
+      "timing_source": "controller clock",
+      "stop": "submitted",
+      "cbm_index_seconds": 1.891,
+      "patch_sha256": "04b10cf8972c8b77e2057d61fb0e6ca7954876b1517b4321f65f6bd8b6ac287e",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 1226,
+          "output_tokens": 13,
+          "total_tokens": 1239,
+          "subprocesses": [],
+          "path": "src"
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1276,
+          "output_tokens": 24,
+          "total_tokens": 1300,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2503,
+          "output_tokens": 25,
+          "total_tokens": 2528,
+          "subprocesses": [],
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 4,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 3912,
+          "output_tokens": 88,
+          "total_tokens": 4000,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.891
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.753
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "and_local_timezone|to_datetime_local|and_utc",
+            "limit": 8
+          }
+        },
+        {
+          "step": 5,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4104,
+          "output_tokens": 78,
+          "total_tokens": 4182,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 4170,
+          "output_tokens": 359,
+          "total_tokens": 4529,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 7,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4472,
+          "output_tokens": 320,
+          "total_tokens": 4792,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 8,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 3572,
+          "output_tokens": 21,
+          "total_tokens": 3593,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 8.101
+            }
+          ],
+          "arguments": [
+            "test",
+            "--doc",
+            "and_local_timezone"
+          ]
+        },
+        {
+          "step": 9,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2541,
+          "output_tokens": 28,
+          "total_tokens": 2569,
+          "subprocesses": [],
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 10,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 3157,
+          "output_tokens": 54,
+          "total_tokens": 3211,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "check",
+              "exit": 0,
+              "seconds": 1.015
+            }
+          ],
+          "arguments": [
+            "check",
+            "--no-default-features"
+          ]
+        },
+        {
+          "step": 11,
+          "tool": "finish",
+          "accepted": true,
+          "input_tokens": 3187,
+          "output_tokens": 9,
+          "total_tokens": 3196,
+          "subprocesses": []
+        }
+      ]
+    },
+    {
+      "issue": "clap",
+      "arm": "A",
+      "resolved": false,
+      "passed_tests": 77,
+      "failed_tests": [
+        "escaped_whitespace_values",
+        "escaped_possible_values_output",
+        "possible_values_output"
+      ],
+      "missing_reference_passes": 3,
+      "exit": 101,
+      "diagnostics": [
+        "error: test failed, to rerun pass `-p clap --test help`",
+        "error: test failed, to rerun pass `-p clap --test possible_values`",
+        "error: 2 targets failed:"
+      ],
+      "tokens": 36533,
+      "calls": 21,
+      "solver_seconds": 168.05,
+      "timing_source": "controller clock",
+      "stop": "submitted",
+      "cbm_index_seconds": 0,
+      "patch_sha256": "b795e694f7e04ac5bd82c6a51b83804f52c87a9def2fe74cd72fd3f41ee214fb",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 456,
+          "output_tokens": 13,
+          "total_tokens": 469,
+          "subprocesses": [],
+          "path": "."
+        },
+        {
+          "step": 2,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 559,
+          "output_tokens": 19,
+          "total_tokens": 578,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "path": "src",
+          "pattern": "default:"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 765,
+          "output_tokens": 24,
+          "total_tokens": 789,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 4,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 1661,
+          "output_tokens": 25,
+          "total_tokens": 1686,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 5,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1709,
+          "output_tokens": 19,
+          "total_tokens": 1728,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.02
+            }
+          ],
+          "path": "tests",
+          "pattern": "[default:"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 1787,
+          "output_tokens": 35,
+          "total_tokens": 1822,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 7,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1741,
+          "output_tokens": 24,
+          "total_tokens": 1765,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 8,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 2197,
+          "output_tokens": 20,
+          "total_tokens": 2217,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "path": "tests/help.rs",
+          "pattern": "write_help"
+        },
+        {
+          "step": 9,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1340,
+          "output_tokens": 18,
+          "total_tokens": 1358,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.019
+            }
+          ],
+          "path": "src",
+          "pattern": "default_vals"
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1768,
+          "output_tokens": 24,
+          "total_tokens": 1792,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 11,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 2416,
+          "output_tokens": 36,
+          "total_tokens": 2452,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 12,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 2417,
+          "output_tokens": 34,
+          "total_tokens": 2451,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 1,
+              "seconds": 0.02
+            }
+          ],
+          "path": "tests",
+          "pattern": "\\[default: [^]]* [^]]*\\]"
+        },
+        {
+          "step": 13,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1799,
+          "output_tokens": 24,
+          "total_tokens": 1823,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 14,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 2269,
+          "output_tokens": 244,
+          "total_tokens": 2513,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 15,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2039,
+          "output_tokens": 115,
+          "total_tokens": 2154,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 16,
+          "tool": "grep",
+          "accepted": true,
+          "input_tokens": 1435,
+          "output_tokens": 20,
+          "total_tokens": 1455,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.017
+            }
+          ],
+          "path": "src/output/help.rs",
+          "pattern": "Cow"
+        },
+        {
+          "step": 17,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 1444,
+          "output_tokens": 186,
+          "total_tokens": 1630,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 18,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 1610,
+          "output_tokens": 184,
+          "total_tokens": 1794,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 19,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 1292,
+          "output_tokens": 26,
+          "total_tokens": 1318,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 107.552
+            }
+          ],
+          "arguments": [
+            "test",
+            "--test",
+            "help",
+            "help_escapes_default_values"
+          ]
+        },
+        {
+          "step": 20,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 2039,
+          "output_tokens": 19,
+          "total_tokens": 2058,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 0.27
+            }
+          ],
+          "arguments": [
+            "test",
+            "--test",
+            "help"
+          ]
+        },
+        {
+          "step": 21,
+          "tool": "finish",
+          "accepted": true,
+          "input_tokens": 2672,
+          "output_tokens": 9,
+          "total_tokens": 2681,
+          "subprocesses": []
+        }
+      ]
+    },
+    {
+      "issue": "clap",
+      "arm": "B",
+      "resolved": false,
+      "passed_tests": 77,
+      "failed_tests": [
+        "escaped_whitespace_values",
+        "escaped_possible_values_output",
+        "possible_values_output"
+      ],
+      "missing_reference_passes": 3,
+      "exit": 101,
+      "diagnostics": [
+        "error: test failed, to rerun pass `-p clap --test help`",
+        "error: test failed, to rerun pass `-p clap --test possible_values`",
+        "error: 2 targets failed:"
+      ],
+      "tokens": 59227,
+      "calls": 25,
+      "solver_seconds": 185.69,
+      "timing_source": "controller clock",
+      "stop": "submitted",
+      "cbm_index_seconds": 4.004,
+      "patch_sha256": "b22e5288f528c04459d6602475fb0c26a13155f6fe5d1dcdd21aa84bf5bfb36d",
+      "events": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 556,
+          "output_tokens": 27,
+          "total_tokens": 583,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.258
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.754
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "[default:",
+            "limit": 20
+          }
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 946,
+          "output_tokens": 24,
+          "total_tokens": 970,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1815,
+          "output_tokens": 24,
+          "total_tokens": 1839,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 4,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 2406,
+          "output_tokens": 108,
+          "total_tokens": 2514,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 5,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 2518,
+          "output_tokens": 28,
+          "total_tokens": 2546,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.007
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "write_help(&mut",
+            "limit": 8
+          }
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 2940,
+          "output_tokens": 138,
+          "total_tokens": 3078,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 7,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2691,
+          "output_tokens": 115,
+          "total_tokens": 2806,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 8,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 1945,
+          "output_tokens": 34,
+          "total_tokens": 1979,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 9,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1411,
+          "output_tokens": 24,
+          "total_tokens": 1435,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 10,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 1595,
+          "output_tokens": 19,
+          "total_tokens": 1614,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.746
+            }
+          ],
+          "operation": "index_repository",
+          "arguments": {}
+        },
+        {
+          "step": 11,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 1369,
+          "output_tokens": 27,
+          "total_tokens": 1396,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.774
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "[default:",
+            "limit": 25
+          }
+        },
+        {
+          "step": 12,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1618,
+          "output_tokens": 24,
+          "total_tokens": 1642,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 13,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2139,
+          "output_tokens": 36,
+          "total_tokens": 2175,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 14,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2986,
+          "output_tokens": 61,
+          "total_tokens": 3047,
+          "subprocesses": [],
+          "path": "src/build/arg/mod.rs"
+        },
+        {
+          "step": 15,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3055,
+          "output_tokens": 57,
+          "total_tokens": 3112,
+          "subprocesses": [],
+          "path": "src/build/arg/mod.rs"
+        },
+        {
+          "step": 16,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 3223,
+          "output_tokens": 136,
+          "total_tokens": 3359,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 17,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2976,
+          "output_tokens": 189,
+          "total_tokens": 3165,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 18,
+          "tool": "cbm",
+          "accepted": false,
+          "input_tokens": 2516,
+          "output_tokens": 31,
+          "total_tokens": 2547,
+          "subprocesses": [],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "default_vals",
+            "limit": 10
+          },
+          "error_class": "unsupported CBM parameter"
+        },
+        {
+          "step": 19,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 1656,
+          "output_tokens": 26,
+          "total_tokens": 1682,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.065
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "default_vals",
+            "limit": 16
+          }
+        },
+        {
+          "step": 20,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1843,
+          "output_tokens": 24,
+          "total_tokens": 1867,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 21,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 1894,
+          "output_tokens": 25,
+          "total_tokens": 1919,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 104.386
+            }
+          ],
+          "arguments": [
+            "test",
+            "--test",
+            "help",
+            "help_quotes_whitespace_defaults"
+          ]
+        },
+        {
+          "step": 22,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 2744,
+          "output_tokens": 19,
+          "total_tokens": 2763,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 0.169
+            }
+          ],
+          "arguments": [
+            "test",
+            "--test",
+            "help"
+          ]
+        },
+        {
+          "step": 23,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3315,
+          "output_tokens": 38,
+          "total_tokens": 3353,
+          "subprocesses": [],
+          "path": "src/build/arg/mod.rs"
+        },
+        {
+          "step": 24,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 4058,
+          "output_tokens": 128,
+          "total_tokens": 4186,
+          "subprocesses": [],
+          "path": "src/build/arg/mod.rs"
+        },
+        {
+          "step": 25,
+          "tool": "finish",
+          "accepted": true,
+          "input_tokens": 3641,
+          "output_tokens": 9,
+          "total_tokens": 3650,
+          "subprocesses": []
+        }
+      ]
+    },
+    {
+      "issue": "clap",
+      "arm": "C",
+      "resolved": false,
+      "passed_tests": 77,
+      "failed_tests": [
+        "escaped_whitespace_values",
+        "escaped_possible_values_output",
+        "possible_values_output"
+      ],
+      "missing_reference_passes": 3,
+      "exit": 101,
+      "diagnostics": [
+        "error: test failed, to rerun pass `-p clap --test help`",
+        "error: test failed, to rerun pass `-p clap --test possible_values`",
+        "error: 2 targets failed:"
+      ],
+      "tokens": 53814,
+      "calls": 23,
+      "solver_seconds": 176.42,
+      "timing_source": "controller clock",
+      "stop": "submitted",
+      "cbm_index_seconds": 2.5,
+      "patch_sha256": "7850c1a959f5e62fa611215c19eff22589583fdf1c9d3a18598e920a2949dded",
+      "events": [
+        {
+          "step": 1,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 643,
+          "output_tokens": 9,
+          "total_tokens": 652,
+          "subprocesses": []
+        },
+        {
+          "step": 2,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 742,
+          "output_tokens": 27,
+          "total_tokens": 769,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.5
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.988
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "[default:",
+            "limit": 30
+          }
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1133,
+          "output_tokens": 24,
+          "total_tokens": 1157,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1998,
+          "output_tokens": 24,
+          "total_tokens": 2022,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 5,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 2589,
+          "output_tokens": 47,
+          "total_tokens": 2636,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.757
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "pub fn default_values(",
+            "limit": 5
+          }
+        },
+        {
+          "step": 6,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 2785,
+          "output_tokens": 129,
+          "total_tokens": 2914,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 7,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 2803,
+          "output_tokens": 30,
+          "total_tokens": 2833,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2466,
+          "output_tokens": 27,
+          "total_tokens": 2493,
+          "subprocesses": [],
+          "path": "src/build/arg/mod.rs"
+        },
+        {
+          "step": 9,
+          "tool": "cbm",
+          "accepted": false,
+          "input_tokens": 1811,
+          "output_tokens": 33,
+          "total_tokens": 1844,
+          "subprocesses": [],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "Cow",
+            "limit": 8
+          },
+          "error_class": "unsupported CBM parameter"
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1266,
+          "output_tokens": 24,
+          "total_tokens": 1290,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 11,
+          "tool": "list",
+          "accepted": true,
+          "input_tokens": 1406,
+          "output_tokens": 13,
+          "total_tokens": 1419,
+          "subprocesses": [],
+          "path": "tests"
+        },
+        {
+          "step": 12,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 1468,
+          "output_tokens": 27,
+          "total_tokens": 1495,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.402
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "[default:",
+            "limit": 10
+          }
+        },
+        {
+          "step": 13,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 1805,
+          "output_tokens": 24,
+          "total_tokens": 1829,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 14,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2486,
+          "output_tokens": 36,
+          "total_tokens": 2522,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 15,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 3322,
+          "output_tokens": 42,
+          "total_tokens": 3364,
+          "subprocesses": [],
+          "path": "src/build/arg/mod.rs"
+        },
+        {
+          "step": 16,
+          "tool": "invalid",
+          "accepted": false,
+          "input_tokens": 3372,
+          "output_tokens": 202,
+          "total_tokens": 3574,
+          "subprocesses": [],
+          "error_class": "Extra data"
+        },
+        {
+          "step": 17,
+          "tool": "edit",
+          "accepted": true,
+          "input_tokens": 3404,
+          "output_tokens": 186,
+          "total_tokens": 3590,
+          "subprocesses": [],
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 18,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 3207,
+          "output_tokens": 27,
+          "total_tokens": 3234,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 107.719
+            }
+          ],
+          "arguments": [
+            "test",
+            "--test",
+            "help",
+            "help_escapes_whitespace_defaults"
+          ]
+        },
+        {
+          "step": 19,
+          "tool": "cbm",
+          "accepted": false,
+          "input_tokens": 3313,
+          "output_tokens": 50,
+          "total_tokens": 3363,
+          "subprocesses": [],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "default_vals",
+            "limit": 8
+          },
+          "error_class": "unsupported CBM parameter"
+        },
+        {
+          "step": 20,
+          "tool": "cbm",
+          "accepted": true,
+          "input_tokens": 2477,
+          "output_tokens": 26,
+          "total_tokens": 2503,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.166
+            }
+          ],
+          "operation": "search_code",
+          "arguments": {
+            "pattern": "default: ",
+            "limit": 5
+          }
+        },
+        {
+          "step": 21,
+          "tool": "read",
+          "accepted": true,
+          "input_tokens": 2441,
+          "output_tokens": 24,
+          "total_tokens": 2465,
+          "subprocesses": [],
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 22,
+          "tool": "cargo",
+          "accepted": true,
+          "input_tokens": 2619,
+          "output_tokens": 36,
+          "total_tokens": 2655,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 0.146
+            }
+          ],
+          "arguments": [
+            "test",
+            "--test",
+            "help"
+          ]
+        },
+        {
+          "step": 23,
+          "tool": "finish",
+          "accepted": true,
+          "input_tokens": 3182,
+          "output_tokens": 9,
+          "total_tokens": 3191,
+          "subprocesses": []
+        }
+      ]
+    }
+  ]
+}

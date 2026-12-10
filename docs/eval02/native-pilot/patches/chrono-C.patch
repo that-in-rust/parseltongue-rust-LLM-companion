@@ -1,0 +1,41 @@
+diff --git a/src/naive/datetime/mod.rs b/src/naive/datetime/mod.rs
+index 8b28692..70e07b6 100644
+--- a/src/naive/datetime/mod.rs
++++ b/src/naive/datetime/mod.rs
+@@ -21,7 +21,7 @@ use crate::naive::date::{MAX_DATE, MIN_DATE};
+ use crate::naive::time::{MAX_TIME, MIN_TIME};
+ use crate::naive::{IsoWeek, NaiveDate, NaiveTime};
+ use crate::oldtime::Duration as OldDuration;
+-use crate::{Datelike, Timelike, Weekday};
++use crate::{DateTime, Datelike, LocalResult, TimeZone, Timelike, Weekday};
+ 
+ #[cfg(feature = "rustc-serialize")]
+ pub(super) mod rustc_serialize;
+@@ -100,6 +100,27 @@ impl NaiveDateTime {
+         NaiveDateTime { date, time }
+     }
+ 
++    /// Interprets this date and time as local time in `tz`.
++    ///
++    /// The result may be ambiguous when the clock moves back, or nonexistent when
++    /// it moves forward. Use [`LocalResult::earliest`] to choose the earlier instant
++    /// in an overlap. A gap still yields `None`: the result contains no information
++    /// about the length of the gap.
++    ///
++    /// # Example
++    ///
++    /// ```
++    /// use chrono::{FixedOffset, NaiveDate};
++    ///
++    /// let local = NaiveDate::from_ymd(2022, 5, 7).and_hms(14, 51, 0);
++    /// let dt = local.and_local_timezone(FixedOffset::east(3600)).single().unwrap();
++    /// assert_eq!(dt.to_rfc3339(), "2022-05-07T14:51:00+01:00");
++    /// ```
++    #[inline]
++    pub fn and_local_timezone<Tz: TimeZone>(&self, tz: Tz) -> LocalResult<DateTime<Tz>> {
++        tz.from_local_datetime(self)
++    }
++
+     /// Makes a new `NaiveDateTime` corresponding to a UTC date and time,
+     /// from the number of non-leap seconds
+     /// since the midnight UTC on January 1, 1970 (aka "UNIX timestamp")

@@ -1,0 +1,45 @@
+diff --git a/src/output/help.rs b/src/output/help.rs
+index 3ebac62..0c6433b 100644
+--- a/src/output/help.rs
++++ b/src/output/help.rs
+@@ -500,7 +500,15 @@ impl<'help, 'app, 'parser, 'writer> Help<'help, 'app, 'parser, 'writer> {
+             let pvs = a
+                 .default_vals
+                 .iter()
+-                .map(|&pvs| pvs.to_string_lossy())
++                .map(|value| {
++                    let value = value.to_string_lossy();
++                    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control())
++                    {
++                        Cow::Owned(format!("{:?}", value))
++                    } else {
++                        value
++                    }
++                })
+                 .collect::<Vec<_>>()
+                 .join(" ");
+ 
+diff --git a/tests/help.rs b/tests/help.rs
+index ce2e3fe..ff65e78 100644
+--- a/tests/help.rs
++++ b/tests/help.rs
+@@ -1809,6 +1809,19 @@ USAGE:
+ This is after help.
+ ";
+ 
++#[test]
++fn help_escapes_default_values() {
++    let mut app = App::new("myapp").arg(
++        Arg::new("separators")
++            .long("separators")
++            .default_values(&["\n", " ", "plain"]),
++    );
++    let mut output = Vec::new();
++    app.write_help(&mut output).unwrap();
++    let help = String::from_utf8(output).unwrap();
++    assert!(help.contains(r#"[default: "\n" " " plain]"#), "{}", help);
++}
++
+ #[test]
+ fn after_help_no_args() {
+     let mut app = App::new("myapp")
