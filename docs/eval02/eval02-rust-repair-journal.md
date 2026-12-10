@@ -8,6 +8,18 @@ The 11 December follow-up ran all nine attempts on this Mac. GNU grep, CBM, and 
 
 We gave the three setups explicit navigation assignments and supplied the combined agents with the v2 skill and the binary’s SOP before their first model action. All three queried Codebase Memory and retrieved compiler evidence. They repeatedly indexed unchanged source and reached the request budget without editing. The grep and CBM arms each resolved Chrono. This changes the practical question from how to trigger a tool to how to carry a useful finding forward into an edit and test. [Directed results, infrastructure retries and replay](native-pilot/assigned/README.md)
 
+### Where the repair loop stopped
+
+In the directed Chrono and Clap runs, all five repeat index calls came while the previous successful compiler lookup was still visible in the model’s last five action/result pairs. For example, Clap had already found the call to `spec_vals` at `src/output/help.rs:329`. It could then read the formatting code, edit it and test how a default value appeared in help. It indexed the same build again. This rules out a forgotten lookup as the sole explanation for those five calls. The runner kept repeating the original prerequisite and stopped reminding the model about navigation once it succeeded. It never gave the agent a persistent record of the completed step and the source location. [Assigned runner](native-pilot/solver.py) · [Action receipts](native-pilot/assigned/results.json)
+
+The full guide occupied 13,569 bytes. In the last Chrono request the runner considered, the five retained tool observations alone occupied 23,852 bytes after removing duplicate copies of the guide. The budget check added those bytes to 71,259 tokens already used and reserved another 5,000 for the response. That subtotal already exceeded 100,000 before the issue and instructions were counted. The agent had permission to edit before the cutoff and had attempted zero edits. A follow-up should save the first useful location across turns, prompt for an edit or a focused test there, and use a tokenizer to budget the next request. Keep the full SOP available on demand. The present runs cannot isolate how much each change would help.
+
+### Local CLI loading check
+
+The benchmark invoked the pinned development binary by absolute path. In a separate shell check, that binary initially had no command on `PATH`. After making the same binary available by name, a fresh pager checkout indexed with both the default features and `--features live`. Both reports showed `cbm_indexed: true`. The compiler lookup found `log_only` for the default configuration and `page` for the live configuration, matching the two executables.
+
+On this Mac the default `cbm list_projects` also reported a daemon coordination error through both Parseltongue and standalone Codebase Memory. With a dedicated cache **and** a dedicated, short runtime directory created first, the same query succeeded without interrupting other sessions. Changing only the cache directory failed. The scored runs already used private directories and returned compiler rows in all three cases.
+
 ## 10 December rehearsal and protocol
 
 **All three solvers fixed the ripgrep issue in our rehearsal.** We also verified that Parseltongue could identify which of two candidate calls rustc compiled for a particular feature set. Whether that information helps an agent fix more real issues, or reach the same fix at lower cost, remains open. The next experiment has three pinned issues and nine planned submissions. At this checkpoint, none of those nine has been run. [Rehearsal and replay](README.md) · [Pilot protocol](benchmark-selection.md)
