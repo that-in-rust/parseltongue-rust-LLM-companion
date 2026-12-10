@@ -173,29 +173,15 @@ codebase-memory-mcp cli trace_path --project "$C" --function-name rust_emit_reso
 
 ## One-day shipping decision
 
+For the proposed product contract, acceptance tests, and release cutoff, see the [D03 PRD](a02-p3-prd.md). The commands above remain the v1.9.0 baseline.
+
 Record the pager, not a compiler tutorial. Ask the audience to predict `PAGE` or `LOG ONLY`; show the source map, reveal the build row, then run the program. Unlike the bell loop, a wrong answer means shipping the wrong build. Unlike the lock demo, the explanation needs no ownership or mutex vocabulary.
 
 **One CLI improvement worth trying:** let the existing `callees` accept an unambiguous short name. In the live snapshot, `--entity alert` actually returned `not_found` (exit 3), while the exact key returned `page`. If implemented, the same query with `alert` should return that same row; with two matching functions it must list both candidates instead of guessing. This would remove the `search` and shell variable from step 3, without changing the graph or either indexer. **Not shipped.** Record the working commands above rather than making the video depend on this change.
 
-## D03 reliability objective (proposed, unchanged)
+## What D03 assumes from D02
 
-**Decision proposed, not yet shipped:** Open D03 without declaring D02 complete. Keep the compiler engine. Make one promise to a Rust systems programmer editing a crate: a failed rebuild must not erase what the previous build established or pass old evidence off as current.
-
-### What we inherit
-
-D01 shipped the compiler-backed index and offline queries in v1.9.0. D02 then [defined the broken-workspace objective](../history/d02-phase-20261207/a01-p2-objective.md), [simulated the agent workflow](../history/d02-phase-20261207/a02-bidirectional-agent-workflows.md), and [logged the snapshot overwrite as D02-00b](../history/d02-phase-20261207/backlog.md). On `origin/main` at `e80c5b1`, `git diff v1.9.0..e80c5b1 -- crates` is empty. There is a rust-analyzer adapter, but the [normal index path](../../crates/parseltongue-cli-dispatcher-binary/src/main.rs#L92-L125) records target failures and then writes the snapshot. A tested adapter is not a shipped fallback.
-
-### First acceptance test
-
-In a scratch copy of the [one-slot fixture](../history/demo01/one-slot/src/worker.rs), v1.9.0 indexed one target and `callees run_job` returned five rows. Replacing the final `"accepted"` with the number `42` made the program fail to compile. Indexing again to the **same database path** exited `0` with zero successful targets. The same offline query now returned `not_found` and no rows.
-
-D03's first milestone passes when the CLI, not just a library test, passes this sequence:
-
-1. Index the good program. Save the actual call sites for `run_job`.
-2. Introduce the type error and reindex to the same path. Require a nonzero exit and a report naming the failed target. The saved call sites must remain readable and identifiable as belonging to the **last successful build**, not the broken edit.
-3. Repair the error and reindex. The new build must become current and clear the failure state.
-
-This is one target and one failure mode. Passing it would not establish that healthy siblings refresh correctly in a mixed workspace or that rust-analyzer can supply current facts for the broken target. Those are separate follow-up tests. No new graph engine, diff command, or demo is required for this milestone.
+D02 owns broken-build handling and preservation of the last good snapshot ([D02-00b](../history/d02-phase-20261207/backlog.md#L16)). D03 assumes that work is handled. The v1.9.0 walkthrough above is a historical baseline, not a report on D02 implementation status. The [D03 PRD](a02-p3-prd.md) starts with a saved build and covers the query a programmer makes against it.
 
 ## Sources
 

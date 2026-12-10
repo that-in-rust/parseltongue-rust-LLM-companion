@@ -1,6 +1,7 @@
 # Documentation
 
-[D03: Starting architecture and the pager demo](d03-phase-20261208/a01-p3-objective.md) is the current phase document. It explains how Codebase Memory maps Rust source and how Parseltongue queries a saved build.
+- [D03 product requirements: one-day release](d03-phase-20261208/a02-p3-prd.md) — what to build, how to test it, and when to ship.
+- [D03 starting architecture and pager demo](d03-phase-20261208/a01-p3-objective.md) — how Codebase Memory maps Rust source and how Parseltongue queries a saved build today.
 
 - [Watch the narrated demo](d03-phase-20261208/pager-demo.mp4).
 - [Run the same commands by hand](d03-phase-20261208/a01-p3-objective.md#run-the-demo-by-hand).
