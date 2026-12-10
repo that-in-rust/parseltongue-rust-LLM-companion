@@ -13,13 +13,21 @@ use parseltongue_v2_rustc_adapter::{
     execute_readonly_sql_json, filter_workspace_only_edges, inspect_database_schema_summary,
     resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
+
+const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
+const SOP_COMMAND: &str = "parseltongue sop";
+
+fn write_json_response(mut response: Value) {
+    response["agent_sop"] = Value::from(SOP_COMMAND);
+    let _ = writeln!(io::stdout(), "{response}");
+}
 
 fn usage_text() -> String {
     format!(
@@ -30,6 +38,7 @@ Usage:
   parseltongue cbm <ARGS...>                    Forward arguments verbatim to vendored codebase-memory-mcp cli
   parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
   parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
+  parseltongue sop                              Read the embedded agent guide and worked CLI examples
 
 Flags:
   --help, -h       Show this help
@@ -391,7 +400,7 @@ fn run_index_command(args: &[String]) -> ExitCode {
         })).collect::<Vec<_>>(),
         "elapsed_ms": elapsed_ms,
     });
-    let _ = writeln!(io::stdout(), "{payload}");
+    write_json_response(payload);
 
     if targets_succeeded == 0 && targets_ra_overlay == 0 {
         ExitCode::from(1)
@@ -485,7 +494,7 @@ fn run_sql_command(args: &[String]) -> ExitCode {
     let db_path = default_db_path(&dir);
     match execute_readonly_sql_json(&db_path, query) {
         Ok(json_val) => {
-            let _ = writeln!(io::stdout(), "{json_val}");
+            write_json_response(json_val);
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -495,8 +504,7 @@ fn run_sql_command(args: &[String]) -> ExitCode {
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn dispatch(args: &[String]) -> ExitCode {
     let Some(cmd) = args.first().map(String::as_str) else {
         let _ = write!(io::stderr(), "{}", usage_text());
         return ExitCode::from(2);
@@ -514,6 +522,14 @@ fn main() -> ExitCode {
             let _ = write!(io::stdout(), "{}", third_party_licenses_text());
             ExitCode::SUCCESS
         }
+        "sop" if args.len() == 1 => {
+            let _ = write!(io::stdout(), "{SOP}");
+            ExitCode::SUCCESS
+        }
+        "sop" => {
+            let _ = writeln!(io::stderr(), "usage: {SOP_COMMAND}");
+            ExitCode::from(2)
+        }
         "index" => run_index_command(&args[1..]),
         "cbm" => run_cbm_command(&args[1..]),
         "schema" => run_schema_command(&args[1..]),
@@ -527,4 +543,18 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let status = dispatch(&args);
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "Agent guide: run `{SOP_COMMAND}` (docs/parseltongue-sop/SOP.md)."
+    );
+    if args.as_slice() != ["sop"] && std::env::var("PARSELTONGUE_SOP").as_deref() == Ok("full") {
+        let _ = write!(stderr, "{SOP}");
+    }
+    status
 }
