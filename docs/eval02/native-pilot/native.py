@@ -14,6 +14,9 @@ CHAIN = Path(
 REGISTRY = Path.home() / ".cargo/registry"
 CBM = (Path.home() / ".local/bin/codebase-memory-mcp").resolve()
 TESTS = {
+    "async": ["-p", "async-trait", "--test", "test"],
+    "bincode": ["-p", "bincode", "--test", "test"],
+    "tracing": ["-p", "tracing-subscriber@0.2.24", "--test", "layer_filters"],
     "bytes": ["-p", "bytes", "--tests"],
     "chrono": ["-p", "chrono", "--lib"],
     "clap": ["-p", "clap@3.0.0-beta.2", "--test", "help", "--test", "possible_values"],

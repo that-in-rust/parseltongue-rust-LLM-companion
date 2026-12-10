@@ -110,7 +110,7 @@ class Session:
         self.subcalls.append(
             {
                 "command": Path(argv[0]).name,
-                "op": str(argv[1]) if len(argv) > 1 else "",
+                "op": str(argv[3] if argv[0] == CBM and len(argv) > 3 else argv[1]),
                 "exit": rc,
                 "seconds": round(dt, 3),
             }
@@ -122,6 +122,15 @@ class Session:
             e = err if len(err) <= 32000 else err[-32000:]
             if len(out) > 5200 and len(argv) > 1 and argv[1] == "sop":
                 o = out
+            if self.a.mode == "traced" and argv[1] != "sop":
+                e = (
+                    e.replace(
+                        self.guide.strip(),
+                        "[Full guide available via parseltongue sop]",
+                    )
+                    if self.guide
+                    else e
+                )
         return rc, ("exit " + str(rc) + "\n" + o + "\n" + e).replace(str(self.src), ".")
 
     def cbm(self, op, params, packaged=False):
@@ -252,14 +261,14 @@ class Session:
             if op == "sql":
                 args += [obj["query"]]
             if op != "sop":
-                args += [self.src]
+                args += [self.path(self.a.compiler_root, directory=True)]
             if op == "index" and obj.get("features"):
                 if not re.fullmatch(r"[\w,/.-]+", obj["features"]):
                     raise ValueError("invalid features")
                 args += ["--features", obj["features"]]
             seconds = (
                 max(1, self.deadline - time.monotonic())
-                if op == "index" and self.a.mode == "assigned"
+                if op == "index" and self.a.mode in ("assigned", "traced")
                 else 240
             )
             return self.invoke(args, True, seconds)[1]
@@ -312,7 +321,7 @@ class Session:
         info = self.meta / "info"
         info.mkdir(exist_ok=True)
         with (info / "exclude").open("a") as f:
-            f.write("\n/.parseltongue/\n/target/\n/Cargo.lock\n")
+            f.write("\n.parseltongue/\n/target/\n/Cargo.lock\n")
         self.git("add", "-A", "--", ".")
         return self.git("diff", "--cached", "--binary", "HEAD")
 
@@ -335,16 +344,49 @@ def interact(a, adapter):
     )
     if a.arm == "C":
         card += "\n" + PARS
+        if a.mode == "traced":
+            card = card.replace(
+                "The full operating guide accompanies every Parseltongue response.",
+                "The full guide is provided once and stays available via pt sop.",
+            )
+            card += (
+                "\nThe compiler commands operate in "
+                + a.compiler_root
+                + ". CBM covers the full repository."
+            )
     head = [
         {"role": "system", "content": card},
         {"role": "user", "content": a.issue.read_text()},
     ]
-    guided = AssignedNavigation(s) if a.mode == "assigned" else None
+    guided = AssignedNavigation(s) if a.mode in ("assigned", "traced") else None
     first, onboarding = guided.first_turn() if guided else ("", {})
-    if guided:
+    s.guide = guided.guide if guided else ""
+    if guided and a.mode != "traced":
         head[0]["content"] += "\n" + guided.instructions()
     status = "budget"
     events = []
+
+    def trace(kind, **fields):
+        if a.mode == "traced":
+            with (s.root / "trace.jsonl").open("a") as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "event": kind,
+                            "elapsed_s": round(time.monotonic() - start, 3),
+                            **fields,
+                        }
+                    )
+                    + "\n"
+                )
+
+    trace(
+        "start",
+        arm=a.arm,
+        model=MODEL,
+        onboarding=onboarding,
+        compiler_root=a.compiler_root if a.arm == "C" else None,
+    )
     while count < 50 and time.monotonic() - start < 1800:
         recent = history[-10:]
         if guided and guided.guide:
@@ -369,6 +411,20 @@ def interact(a, adapter):
             if guided and guided.missing()
             else ""
         )
+        if a.mode == "traced":
+            if guided.missing():
+                reminder = (
+                    guided.instructions()
+                    + reminder
+                    + " Already verified: "
+                    + ", ".join(guided.evidence)
+                )
+            else:
+                reminder = (
+                    "Required navigation completed. "
+                    + json.dumps(guided.evidence)
+                    + "\nUse this evidence for the next source read, edit or focused test. Re-index only for a changed source or build configuration."
+                )
         msgs = (
             head
             + ([{"role": "user", "content": first}] if first and count == 0 else [])
@@ -381,8 +437,23 @@ def interact(a, adapter):
             ]
         )
         # Count the next prompt conservatively in UTF-8 bytes and reserve the response maximum.
-        if used + sum(len(m["content"].encode()) + 16 for m in msgs) + 5000 > 100000:
+        prompt_bytes = sum(len(m["content"].encode()) + 16 for m in msgs)
+        if used + prompt_bytes + 5000 > 100000:
+            trace(
+                "budget_stop",
+                step=count + 1,
+                tokens=used,
+                next_prompt_bytes=prompt_bytes,
+                reserve=5000,
+            )
             break
+        trace(
+            "model_start",
+            step=count + 1,
+            tokens=used,
+            next_prompt_bytes=prompt_bytes,
+            missing=guided.missing() if guided else [],
+        )
         try:
             answer = adapter.create(
                 model=MODEL, messages=msgs, tools=[], max_tokens=4500, timeout=95
@@ -399,8 +470,34 @@ def interact(a, adapter):
         obj = {}
         s.subcalls = []
         ok = False
+        before = set(guided.evidence) if guided else set()
+        action_start = time.monotonic()
         try:
             obj = json.loads(content)
+            if not isinstance(obj, dict):
+                raise TypeError("expected one action object")
+            trace(
+                "tool_start",
+                step=count,
+                action={
+                    k: v
+                    for k, v in obj.items()
+                    if k
+                    in (
+                        "tool",
+                        "op",
+                        "path",
+                        "start",
+                        "lines",
+                        "features",
+                        "pattern",
+                        "symbol",
+                        "query",
+                        "args",
+                        "name",
+                    )
+                },
+            )
             result = guided.action(obj) if guided else s.action(obj)
             ok = True
         except (ValueError, KeyError, TypeError, OSError, IndexError) as e:
@@ -418,6 +515,38 @@ def interact(a, adapter):
             "result_chars": len(result),
         }
         events.append(event)
+        index_stats = {}
+        if (
+            a.mode == "traced"
+            and tool == "pt"
+            and event["op"] == "index"
+            and s.subcalls
+            and s.subcalls[-1].get("op") == "index"
+            and s.last_stdout.lstrip().startswith("{")
+        ):
+            report = json.loads(s.last_stdout)
+            index_stats = {
+                k: report.get(k)
+                for k in (
+                    "targets_discovered",
+                    "targets_succeeded",
+                    "targets_failed",
+                    "cbm_indexed",
+                )
+            }
+        trace(
+            "tool_end",
+            **event,
+            index_report=index_stats,
+            seconds=round(time.monotonic() - action_start, 3),
+            evidence={
+                k: guided.evidence[k] for k in sorted(set(guided.evidence) - before)
+            }
+            if guided
+            else {},
+            missing=guided.missing() if guided else [],
+            error=result[:320] if not ok else None,
+        )
         print(count, tool, event["op"], ok, used, flush=True)
         # Save the action and successful output together for a mechanism audit without model reasoning.
         with (s.root / "actions.jsonl").open("a") as f:
@@ -426,6 +555,12 @@ def interact(a, adapter):
             {"role": "assistant", "content": content},
             {"role": "user", "content": result},
         ]
+        if (
+            index_stats.get("targets_discovered") == 0
+            and "compiler" in guided.missing()
+        ):
+            status = "no_compiler_target"
+            break
         if ok and tool == "finish":
             status = "submitted"
             break
@@ -445,6 +580,15 @@ def interact(a, adapter):
         "events": events,
     }
     (s.root / "attempt.json").write_text(json.dumps(rec, indent=2) + "\n")
+    trace(
+        "end",
+        finish=status,
+        tokens=used,
+        calls=count,
+        patch_sha256=rec["sha256"],
+        patch_bytes=len(patch),
+        missing=guided.missing() if guided else [],
+    )
 
 
 if __name__ == "__main__":
@@ -454,9 +598,14 @@ if __name__ == "__main__":
     parser.add_argument("--arm", choices=["A", "B", "C"], required=True)
     parser.add_argument(
         "--mode",
-        choices=["inventory", "assigned"],
+        choices=["inventory", "assigned", "traced"],
         default="inventory",
         help="Use assigned for the directed replication; inventory reproduces the original prompts.",
+    )
+    parser.add_argument(
+        "--compiler-root",
+        default=".",
+        help="Relative Cargo package path for the compiler CLI",
     )
     a = parser.parse_args()
     from agent.auxiliary_client import _build_codex_client
