@@ -2,6 +2,8 @@
 
 We compared three tool setups on one real ripgrep issue. All three independently produced patches that passed the issue’s native regression. The solver offered Parseltongue finished with text search and direct reads. We also checked what extra information Parseltongue exposes on a small Rust program with two feature configurations. The issue measures a repair outcome. The fixture lets us check a compiler-derived answer against a running program.
 
+The [eval02 investigation journal](eval02-rust-repair-journal.md) connects this rehearsal to the bundled CBM workflow, the separate 43-issue checkpoint, and the proposed GNU grep comparison.
+
 ## One SWE-bench Multilingual issue
 
 Issue `burntsushi__ripgrep-2209` concerns `rg --multiline --replace` printing lines outside the expected replacement. We chose it because prior evaluation work had established a working native grader. The issue was already familiar to the study organizers. It is a pilot, with one attempt per setup. [Pinned dataset](https://huggingface.co/datasets/SWE-bench/SWE-bench_Multilingual/tree/846e647b9f33c0b51b739d005d13d85493c9af09/data)
