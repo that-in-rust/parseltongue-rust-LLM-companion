@@ -1,0 +1,13 @@
+diff --git a/src/buf/buf.rs b/src/buf/buf.rs
+index 42280e7..1784e83 100644
+--- a/src/buf/buf.rs
++++ b/src/buf/buf.rs
+@@ -288,7 +288,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_u16<T: ByteOrder>(&mut self) -> u16 {
++    fn get_u16<T: ByteOrder>(&mut self) -> u16 where Self: Sized {
+         let mut buf = [0; 2];
+         self.copy_to_slice(&mut buf);
+         T::read_u16(&buf)

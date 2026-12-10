@@ -1,0 +1,3042 @@
+{
+  "mode": "assigned",
+  "date": "2026-12-11",
+  "host": {
+    "macOS": "14.6",
+    "arch": "arm64",
+    "rustc": "1.90.0",
+    "cargo": "1.90.0"
+  },
+  "tool_sha256": {
+    "parseltongue": "199a3956039f83c2e8747aaba1fa6aea15276297c96fc69afe02b23e04351ef4",
+    "ggrep": "35d4ae62f984d38bed94e87b0150248a9fda69a38485e0d96487aa727e86e1ea",
+    "codebase-memory-mcp": "a36cfa1f5d10d8c4762501d63feef082711aae4704b9e8f9066db52779a8601e"
+  },
+  "model": "gpt-6.2-astra",
+  "product_commit": "3e7068da450eefae2e4788768ed3ace8366818ab",
+  "attempts": [
+    {
+      "issue": "chrono",
+      "arm": "A",
+      "status": "submitted",
+      "resolved": true,
+      "calls": 17,
+      "tokens": 47966,
+      "elapsed_seconds": 65.0,
+      "grade_exit": 0,
+      "num_tests_passed": 145,
+      "failed_tests": [],
+      "grade_errors": [],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": null,
+      "onboarding": {},
+      "navigation_evidence": {
+        "grep": {
+          "pattern": "impl NaiveDateTime",
+          "match": "src/naive/datetime/mod.rs:81:impl NaiveDateTime {"
+        }
+      },
+      "patch_sha256": "de800c6f834c9f66a8fe8c978a7d13ad0fd2188f790bc2083ae0e4ee3d9101c1",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "input_tokens": 1091,
+          "output_tokens": 24,
+          "total_tokens": 1115,
+          "path": "src/naive",
+          "pattern": "impl NaiveDateTime"
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1132,
+          "output_tokens": 28,
+          "total_tokens": 1160,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 3,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.01
+            }
+          ],
+          "input_tokens": 2490,
+          "output_tokens": 33,
+          "total_tokens": 2523,
+          "path": "src/offset/mod.rs",
+          "pattern": "LocalResult|from_local_datetime|earliest"
+        },
+        {
+          "step": 4,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.011
+            }
+          ],
+          "input_tokens": 3468,
+          "output_tokens": 43,
+          "total_tokens": 3511,
+          "path": "src/naive/datetime/mod.rs",
+          "pattern": "pub fn time("
+        },
+        {
+          "step": 5,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3515,
+          "output_tokens": 46,
+          "total_tokens": 3561,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 3819,
+          "output_tokens": 92,
+          "total_tokens": 3911,
+          "error": "Tool error: Extra data: line 1 column 185 (char 184)"
+        },
+        {
+          "step": 7,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3856,
+          "output_tokens": 59,
+          "total_tokens": 3915,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2564,
+          "output_tokens": 58,
+          "total_tokens": 2622,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 9,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2255,
+          "output_tokens": 358,
+          "total_tokens": 2613,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 10,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 2545,
+          "output_tokens": 20,
+          "total_tokens": 2565,
+          "path": "src/offset",
+          "pattern": "fn earliest"
+        },
+        {
+          "step": 11,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2286,
+          "output_tokens": 25,
+          "total_tokens": 2311,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 12,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 9.156
+            }
+          ],
+          "input_tokens": 2771,
+          "output_tokens": 21,
+          "total_tokens": 2792,
+          "args": [
+            "test",
+            "--doc",
+            "and_local_timezone"
+          ]
+        },
+        {
+          "step": 13,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.013
+            }
+          ],
+          "input_tokens": 3083,
+          "output_tokens": 40,
+          "total_tokens": 3123,
+          "path": "src/naive/datetime/mod.rs",
+          "pattern": "LocalResult"
+        },
+        {
+          "step": 14,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2498,
+          "output_tokens": 42,
+          "total_tokens": 2540,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 15,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2845,
+          "output_tokens": 124,
+          "total_tokens": 2969,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 16,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 2.019
+            }
+          ],
+          "input_tokens": 2913,
+          "output_tokens": 17,
+          "total_tokens": 2930,
+          "args": [
+            "test",
+            "--lib"
+          ]
+        },
+        {
+          "step": 17,
+          "tool": "finish",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3796,
+          "output_tokens": 9,
+          "total_tokens": 3805
+        }
+      ],
+      "patch_bytes": 2319,
+      "successful_edits": 3,
+      "sop_present_in_requests": 0
+    },
+    {
+      "issue": "chrono",
+      "arm": "B",
+      "status": "submitted",
+      "resolved": true,
+      "calls": 14,
+      "tokens": 49277,
+      "elapsed_seconds": 70.07,
+      "grade_exit": 0,
+      "num_tests_passed": 145,
+      "failed_tests": [],
+      "grade_errors": [],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": null,
+      "onboarding": {},
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/offset/mod.rs",
+          "row": [
+            "LocalResult",
+            "Enum",
+            "41-50",
+            29,
+            1
+          ],
+          "query": {
+            "name_pattern": ".*(NaiveDateTime|LocalResult)$",
+            "limit": 8,
+            "format": "json"
+          }
+        }
+      },
+      "patch_sha256": "fcdebb00e5d3dcc1aa8bc4aff0a367150a85cc572bea6f8ed9f8ce2fe1891fea",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.356
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.824
+            }
+          ],
+          "input_tokens": 1229,
+          "output_tokens": 35,
+          "total_tokens": 1264,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*(NaiveDateTime|LocalResult)$",
+            "limit": 8
+          }
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1405,
+          "output_tokens": 28,
+          "total_tokens": 1433,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 3,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2636,
+          "output_tokens": 25,
+          "total_tokens": 2661,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 4,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3502,
+          "output_tokens": 110,
+          "total_tokens": 3612,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 5,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 3568,
+          "output_tokens": 343,
+          "total_tokens": 3911,
+          "error": "Tool error: Extra data: line 1 column 1018 (char 1017)"
+        },
+        {
+          "step": 6,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3922,
+          "output_tokens": 323,
+          "total_tokens": 4245,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 7,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.066
+            }
+          ],
+          "input_tokens": 4070,
+          "output_tokens": 31,
+          "total_tokens": 4101,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*from_local_datetime.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3065,
+          "output_tokens": 25,
+          "total_tokens": 3090,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 9,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 7.651
+            }
+          ],
+          "input_tokens": 2453,
+          "output_tokens": 21,
+          "total_tokens": 2474,
+          "args": [
+            "test",
+            "--doc",
+            "and_local_timezone"
+          ]
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2765,
+          "output_tokens": 38,
+          "total_tokens": 2803,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 11,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3468,
+          "output_tokens": 38,
+          "total_tokens": 3506,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 12,
+          "tool": "edit",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 4787,
+          "output_tokens": 342,
+          "total_tokens": 5129,
+          "path": "src/naive/datetime/mod.rs",
+          "error": "Tool error: old must occur exactly once"
+        },
+        {
+          "step": 13,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 2.05
+            }
+          ],
+          "input_tokens": 4894,
+          "output_tokens": 38,
+          "total_tokens": 4932,
+          "args": [
+            "test",
+            "--lib"
+          ]
+        },
+        {
+          "step": 14,
+          "tool": "finish",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 6088,
+          "output_tokens": 28,
+          "total_tokens": 6116
+        }
+      ],
+      "patch_bytes": 1704,
+      "successful_edits": 2,
+      "sop_present_in_requests": 0
+    },
+    {
+      "issue": "chrono",
+      "arm": "C",
+      "status": "budget",
+      "resolved": false,
+      "calls": 15,
+      "tokens": 71259,
+      "elapsed_seconds": 60.66,
+      "grade_exit": 101,
+      "num_tests_passed": 0,
+      "failed_tests": [],
+      "grade_errors": [
+        "error[E0599]: no method named `and_local_timezone` found for struct `NaiveDateTime` in the current scope",
+        "error[E0599]: no method named `and_local_timezone` found for struct `NaiveDateTime` in the current scope",
+        "error: could not compile `chrono` (lib test) due to 2 previous errors"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": null,
+      "onboarding": {
+        "skill_sha256": "3169d7221b89b8a490aced7cd589502794bd86400caf106f9b605dbef6247e85",
+        "sop_sha256": "461afe7eafb610bb9d7133ea312333efd413ababaa1b6c689e27f144dbbb0a6d",
+        "sop_bytes": 13569,
+        "sop_seconds": 0.247,
+        "delivery": "controller included skill and full SOP in first request"
+      },
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/offset/mod.rs",
+          "row": [
+            "from_local_datetime",
+            "Method",
+            "454-457",
+            0,
+            8
+          ],
+          "query": {
+            "name_pattern": "^from_local_datetime$",
+            "limit": 5,
+            "format": "json"
+          }
+        },
+        "compiler": {
+          "query": "from_local_datetime",
+          "row": {
+            "build_config": "default:chrono:lib",
+            "evidence_source": "rustc_thir",
+            "file_path": "src/date.rs",
+            "line_start": 85,
+            "owner_short": "and_time",
+            "target_short": "from_local_datetime"
+          }
+        }
+      },
+      "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.307
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.826
+            }
+          ],
+          "input_tokens": 4832,
+          "output_tokens": 30,
+          "total_tokens": 4862,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": "^from_local_datetime$",
+            "limit": 5
+          }
+        },
+        {
+          "step": 2,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 7.113
+            }
+          ],
+          "input_tokens": 1597,
+          "output_tokens": 13,
+          "total_tokens": 1610,
+          "operation": "index",
+          "targets_succeeded": 1
+        },
+        {
+          "step": 3,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.443
+            }
+          ],
+          "input_tokens": 4914,
+          "output_tokens": 19,
+          "total_tokens": 4933,
+          "operation": "lookup",
+          "symbol": "from_local_datetime",
+          "compiler_rows_returned": 5
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 5245,
+          "output_tokens": 25,
+          "total_tokens": 5270,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 5,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3204,
+          "output_tokens": 28,
+          "total_tokens": 3232,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 6,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.015
+            }
+          ],
+          "input_tokens": 4562,
+          "output_tokens": 102,
+          "total_tokens": 4664,
+          "operation": "search_code",
+          "args": {
+            "pattern": "and_local_timezone|to_datetime_local|pub use.*LocalResult",
+            "limit": 10
+          }
+        },
+        {
+          "step": 7,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.288
+            }
+          ],
+          "input_tokens": 4583,
+          "output_tokens": 31,
+          "total_tokens": 4614,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*from_local_datetime.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 8,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 4.12
+            }
+          ],
+          "input_tokens": 4542,
+          "output_tokens": 13,
+          "total_tokens": 4555,
+          "operation": "index",
+          "targets_succeeded": 1
+        },
+        {
+          "step": 9,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.428
+            }
+          ],
+          "input_tokens": 7521,
+          "output_tokens": 19,
+          "total_tokens": 7540,
+          "operation": "lookup",
+          "symbol": "from_local_datetime",
+          "compiler_rows_returned": 5
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 6850,
+          "output_tokens": 23,
+          "total_tokens": 6873,
+          "path": "src/date.rs"
+        },
+        {
+          "step": 11,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2704,
+          "output_tokens": 28,
+          "total_tokens": 2732,
+          "path": "src/naive/datetime/mod.rs"
+        },
+        {
+          "step": 12,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3695,
+          "output_tokens": 69,
+          "total_tokens": 3764,
+          "path": "src/offset/mod.rs"
+        },
+        {
+          "step": 13,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.75
+            }
+          ],
+          "input_tokens": 4550,
+          "output_tokens": 31,
+          "total_tokens": 4581,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*from_local_datetime.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 14,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 3.452
+            }
+          ],
+          "input_tokens": 4509,
+          "output_tokens": 13,
+          "total_tokens": 4522,
+          "operation": "index",
+          "targets_succeeded": 1
+        },
+        {
+          "step": 15,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.447
+            }
+          ],
+          "input_tokens": 7488,
+          "output_tokens": 19,
+          "total_tokens": 7507,
+          "operation": "lookup",
+          "symbol": "from_local_datetime",
+          "compiler_rows_returned": 5
+        }
+      ],
+      "patch_bytes": 0,
+      "successful_edits": 0,
+      "sop_present_in_requests": 6
+    },
+    {
+      "issue": "clap",
+      "arm": "A",
+      "status": "submitted",
+      "resolved": false,
+      "calls": 20,
+      "tokens": 52913,
+      "elapsed_seconds": 201.93,
+      "grade_exit": 101,
+      "num_tests_passed": 77,
+      "failed_tests": [
+        "escaped_whitespace_values",
+        "escaped_possible_values_output",
+        "possible_values_output"
+      ],
+      "grade_errors": [
+        "error: test failed, to rerun pass `-p clap --test help`",
+        "error: test failed, to rerun pass `-p clap --test possible_values`",
+        "error: 2 targets failed:"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": null,
+      "onboarding": {},
+      "navigation_evidence": {
+        "grep": {
+          "pattern": "[default:",
+          "match": "src/output/help.rs:507:            spec_vals.push(format!(\"[default: {}]\", pvs));"
+        }
+      },
+      "patch_sha256": "b650ab0d35fc3889ef1ffc81870aefc5cc0b2bbec5cf5304bd20c5aacfd51c1a",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 508,
+          "output_tokens": 56,
+          "total_tokens": 564,
+          "path": "src",
+          "pattern": "[default:"
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 616,
+          "output_tokens": 24,
+          "total_tokens": 640,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 3,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.014
+            }
+          ],
+          "input_tokens": 1739,
+          "output_tokens": 23,
+          "total_tokens": 1762,
+          "path": "tests",
+          "pattern": "[default:"
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1821,
+          "output_tokens": 24,
+          "total_tokens": 1845,
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 5,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.019
+            }
+          ],
+          "input_tokens": 2900,
+          "output_tokens": 38,
+          "total_tokens": 2938,
+          "path": "src",
+          "pattern": "fn wrap_help"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2965,
+          "output_tokens": 2311,
+          "total_tokens": 5276,
+          "error": "Tool error: Extra data: line 1 column 64 (char 63)"
+        },
+        {
+          "step": 7,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 5184,
+          "output_tokens": 20,
+          "total_tokens": 5204,
+          "path": "tests/help.rs",
+          "pattern": "write_help"
+        },
+        {
+          "step": 8,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 4101,
+          "output_tokens": 21,
+          "total_tokens": 4122,
+          "path": "src/output/help.rs",
+          "pattern": "default_vals"
+        },
+        {
+          "step": 9,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 4084,
+          "output_tokens": 24,
+          "total_tokens": 4108,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 10,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.024
+            }
+          ],
+          "input_tokens": 3521,
+          "output_tokens": 25,
+          "total_tokens": 3546,
+          "path": "tests/help.rs",
+          "pattern": "[default: "
+        },
+        {
+          "step": 11,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3532,
+          "output_tokens": 24,
+          "total_tokens": 3556,
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 12,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1605,
+          "output_tokens": 125,
+          "total_tokens": 1730,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 13,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1683,
+          "output_tokens": 193,
+          "total_tokens": 1876,
+          "error": "Tool error: Extra data: line 1 column 548 (char 547)"
+        },
+        {
+          "step": 14,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1834,
+          "output_tokens": 174,
+          "total_tokens": 2008,
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 15,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 88.536
+            }
+          ],
+          "input_tokens": 1499,
+          "output_tokens": 26,
+          "total_tokens": 1525,
+          "args": [
+            "test",
+            "--test",
+            "help",
+            "help_escapes_default_values"
+          ]
+        },
+        {
+          "step": 16,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.019
+            }
+          ],
+          "input_tokens": 2415,
+          "output_tokens": 27,
+          "total_tokens": 2442,
+          "path": "src/output/help.rs",
+          "pattern": "value.is_empty()"
+        },
+        {
+          "step": 17,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2069,
+          "output_tokens": 24,
+          "total_tokens": 2093,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 18,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2414,
+          "output_tokens": 79,
+          "total_tokens": 2493,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 19,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 11.962
+            }
+          ],
+          "input_tokens": 2284,
+          "output_tokens": 19,
+          "total_tokens": 2303,
+          "args": [
+            "test",
+            "--test",
+            "help"
+          ]
+        },
+        {
+          "step": 20,
+          "tool": "finish",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2873,
+          "output_tokens": 9,
+          "total_tokens": 2882
+        }
+      ],
+      "patch_bytes": 1544,
+      "successful_edits": 3,
+      "sop_present_in_requests": 0
+    },
+    {
+      "issue": "clap",
+      "arm": "B",
+      "status": "submitted",
+      "resolved": false,
+      "calls": 17,
+      "tokens": 31984,
+      "elapsed_seconds": 125.48,
+      "grade_exit": 101,
+      "num_tests_passed": 77,
+      "failed_tests": [
+        "escaped_whitespace_values",
+        "escaped_possible_values_output",
+        "possible_values_output"
+      ],
+      "grade_errors": [
+        "error: test failed, to rerun pass `-p clap --test help`",
+        "error: test failed, to rerun pass `-p clap --test possible_values`",
+        "error: 2 targets failed:"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": null,
+      "onboarding": {},
+      "navigation_evidence": {
+        "symbol": {
+          "file": "benches/04_new_help.rs",
+          "row": [
+            "__file__",
+            "File",
+            "",
+            0,
+            0
+          ],
+          "query": {
+            "name_pattern": ".*Help.*",
+            "limit": 10,
+            "format": "json"
+          }
+        }
+      },
+      "patch_sha256": "a93b1a0d99a31b80137d424fb5a84c4b146d2f62a1d4412ef8d3bc88382e9239",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.524
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.759
+            }
+          ],
+          "input_tokens": 646,
+          "output_tokens": 29,
+          "total_tokens": 675,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*Help.*",
+            "limit": 10
+          }
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1009,
+          "output_tokens": 23,
+          "total_tokens": 1032,
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 3,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1258,
+          "output_tokens": 34,
+          "total_tokens": 1292,
+          "error": "Tool error: Extra data: line 1 column 101 (char 100)"
+        },
+        {
+          "step": 4,
+          "tool": "cbm",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1315,
+          "output_tokens": 32,
+          "total_tokens": 1347,
+          "operation": "search_code",
+          "args": {
+            "pattern": "default:",
+            "limit": 20
+          },
+          "error": "Tool error: unsupported CBM parameter"
+        },
+        {
+          "step": 5,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.991
+            }
+          ],
+          "input_tokens": 1360,
+          "output_tokens": 26,
+          "total_tokens": 1386,
+          "operation": "search_code",
+          "args": {
+            "pattern": "default:",
+            "limit": 15
+          }
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1888,
+          "output_tokens": 32,
+          "total_tokens": 1920,
+          "error": "Tool error: Extra data: line 1 column 68 (char 67)"
+        },
+        {
+          "step": 7,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.047
+            }
+          ],
+          "input_tokens": 1573,
+          "output_tokens": 30,
+          "total_tokens": 1603,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 5
+          }
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1477,
+          "output_tokens": 24,
+          "total_tokens": 1501,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 9,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2259,
+          "output_tokens": 24,
+          "total_tokens": 2283,
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 10,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2690,
+          "output_tokens": 146,
+          "total_tokens": 2836,
+          "error": "Tool error: Extra data: line 1 column 458 (char 457)"
+        },
+        {
+          "step": 11,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2312,
+          "output_tokens": 112,
+          "total_tokens": 2424,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 12,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2376,
+          "output_tokens": 175,
+          "total_tokens": 2551,
+          "error": "Tool error: Extra data: line 1 column 540 (char 539)"
+        },
+        {
+          "step": 13,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.732
+            }
+          ],
+          "input_tokens": 2422,
+          "output_tokens": 30,
+          "total_tokens": 2452,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 5
+          }
+        },
+        {
+          "step": 14,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1735,
+          "output_tokens": 24,
+          "total_tokens": 1759,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 15,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1729,
+          "output_tokens": 173,
+          "total_tokens": 1902,
+          "path": "tests/help.rs"
+        },
+        {
+          "step": 16,
+          "tool": "cargo",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "cargo",
+              "op": "test",
+              "exit": 0,
+              "seconds": 69.344
+            }
+          ],
+          "input_tokens": 1759,
+          "output_tokens": 19,
+          "total_tokens": 1778,
+          "args": [
+            "test",
+            "--test",
+            "help"
+          ]
+        },
+        {
+          "step": 17,
+          "tool": "finish",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3234,
+          "output_tokens": 9,
+          "total_tokens": 3243
+        }
+      ],
+      "patch_bytes": 1466,
+      "successful_edits": 2,
+      "sop_present_in_requests": 0
+    },
+    {
+      "issue": "clap",
+      "arm": "C",
+      "status": "budget",
+      "resolved": false,
+      "calls": 20,
+      "tokens": 74712,
+      "elapsed_seconds": 317.79,
+      "grade_exit": 101,
+      "num_tests_passed": 77,
+      "failed_tests": [
+        "escaped_whitespace_values",
+        "escaped_possible_values_output",
+        "possible_values_output"
+      ],
+      "grade_errors": [
+        "error: test failed, to rerun pass `-p clap --test help`",
+        "error: test failed, to rerun pass `-p clap --test possible_values`",
+        "error: 2 targets failed:"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": null,
+      "onboarding": {
+        "skill_sha256": "3169d7221b89b8a490aced7cd589502794bd86400caf106f9b605dbef6247e85",
+        "sop_sha256": "461afe7eafb610bb9d7133ea312333efd413ababaa1b6c689e27f144dbbb0a6d",
+        "sop_bytes": 13569,
+        "sop_seconds": 0.277,
+        "delivery": "controller included skill and full SOP in first request"
+      },
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/output/help.rs",
+          "row": [
+            "sc_spec_vals",
+            "Method",
+            "593-619",
+            1,
+            0
+          ],
+          "query": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 5,
+            "format": "json"
+          }
+        },
+        "compiler": {
+          "query": "spec_vals",
+          "row": {
+            "build_config": "default:clap:lib",
+            "evidence_source": "rustc_thir",
+            "file_path": "src/output/help.rs",
+            "line_start": 329,
+            "owner_short": "val",
+            "target_short": "spec_vals"
+          }
+        }
+      },
+      "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 2.272
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.736
+            }
+          ],
+          "input_tokens": 4249,
+          "output_tokens": 30,
+          "total_tokens": 4279,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 5
+          }
+        },
+        {
+          "step": 2,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 111.867
+            }
+          ],
+          "input_tokens": 989,
+          "output_tokens": 13,
+          "total_tokens": 1002,
+          "operation": "index",
+          "targets_succeeded": 2
+        },
+        {
+          "step": 3,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.48
+            }
+          ],
+          "input_tokens": 4887,
+          "output_tokens": 18,
+          "total_tokens": 4905,
+          "operation": "lookup",
+          "symbol": "spec_vals",
+          "compiler_rows_returned": 5
+        },
+        {
+          "step": 4,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 5203,
+          "output_tokens": 24,
+          "total_tokens": 5227,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 5,
+          "tool": "list",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3021,
+          "output_tokens": 13,
+          "total_tokens": 3034,
+          "path": "tests"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 3200,
+          "output_tokens": 46,
+          "total_tokens": 3246,
+          "error": "Tool error: Extra data: line 1 column 115 (char 114)"
+        },
+        {
+          "step": 7,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.088
+            }
+          ],
+          "input_tokens": 3117,
+          "output_tokens": 30,
+          "total_tokens": 3147,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 5
+          }
+        },
+        {
+          "step": 8,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 53.753
+            }
+          ],
+          "input_tokens": 2421,
+          "output_tokens": 13,
+          "total_tokens": 2434,
+          "operation": "index",
+          "targets_succeeded": 2
+        },
+        {
+          "step": 9,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.441
+            }
+          ],
+          "input_tokens": 5996,
+          "output_tokens": 18,
+          "total_tokens": 6014,
+          "operation": "lookup",
+          "symbol": "spec_vals",
+          "compiler_rows_returned": 5
+        },
+        {
+          "step": 10,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 5451,
+          "output_tokens": 24,
+          "total_tokens": 5475,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 11,
+          "tool": "list",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3090,
+          "output_tokens": 13,
+          "total_tokens": 3103,
+          "path": "tests"
+        },
+        {
+          "step": 12,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.012
+            }
+          ],
+          "input_tokens": 3200,
+          "output_tokens": 27,
+          "total_tokens": 3227,
+          "operation": "search_code",
+          "args": {
+            "pattern": "[default:",
+            "limit": 12
+          }
+        },
+        {
+          "step": 13,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.761
+            }
+          ],
+          "input_tokens": 3438,
+          "output_tokens": 30,
+          "total_tokens": 3468,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 14,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 48.006
+            }
+          ],
+          "input_tokens": 2742,
+          "output_tokens": 13,
+          "total_tokens": 2755,
+          "operation": "index",
+          "targets_succeeded": 2
+        },
+        {
+          "step": 15,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.407
+            }
+          ],
+          "input_tokens": 6317,
+          "output_tokens": 18,
+          "total_tokens": 6335,
+          "operation": "lookup",
+          "symbol": "spec_vals",
+          "compiler_rows_returned": 5
+        },
+        {
+          "step": 16,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 5772,
+          "output_tokens": 24,
+          "total_tokens": 5796,
+          "path": "src/output/help.rs"
+        },
+        {
+          "step": 17,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 3201,
+          "output_tokens": 37,
+          "total_tokens": 3238,
+          "error": "Tool error: Extra data: line 1 column 64 (char 63)"
+        },
+        {
+          "step": 18,
+          "tool": "list",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2871,
+          "output_tokens": 13,
+          "total_tokens": 2884,
+          "path": "tests"
+        },
+        {
+          "step": 19,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.009
+            }
+          ],
+          "input_tokens": 2898,
+          "output_tokens": 30,
+          "total_tokens": 2928,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*spec_vals.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 20,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 48.88
+            }
+          ],
+          "input_tokens": 2202,
+          "output_tokens": 13,
+          "total_tokens": 2215,
+          "operation": "index",
+          "targets_succeeded": 2
+        }
+      ],
+      "patch_bytes": 0,
+      "successful_edits": 0,
+      "sop_present_in_requests": 7
+    },
+    {
+      "issue": "bytes",
+      "arm": "A",
+      "status": "budget",
+      "resolved": false,
+      "calls": 41,
+      "tokens": 88384,
+      "elapsed_seconds": 118.32,
+      "grade_exit": 101,
+      "num_tests_passed": 0,
+      "failed_tests": [],
+      "grade_errors": [
+        "error[E0599]: no method named `put_u16_be` found for struct `Vec<_>` in the current scope",
+        "error[E0599]: no method named `put_u16_le` found for struct `Vec<u8>` in the current scope",
+        "error: could not compile `bytes` (test \"test_buf_mut\") due to 2 previous errors"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": 0,
+      "onboarding": {},
+      "navigation_evidence": {
+        "grep": {
+          "pattern": "fn get_u16",
+          "match": "src/buf/buf.rs:291:    fn get_u16<T: ByteOrder>(&mut self) -> u16 {"
+        }
+      },
+      "patch_sha256": "22e7510f794644c71d4a943b0fbee5583bd3cdc19d23a56e1404b1739e74c05d",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.014
+            }
+          ],
+          "input_tokens": 661,
+          "output_tokens": 20,
+          "total_tokens": 681,
+          "path": "src",
+          "pattern": "fn get_u16"
+        },
+        {
+          "step": 2,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.012
+            }
+          ],
+          "input_tokens": 706,
+          "output_tokens": 33,
+          "total_tokens": 739,
+          "path": "src/buf/buf.rs",
+          "pattern": "fn |impl.*Buf|^macro"
+        },
+        {
+          "step": 3,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.014
+            }
+          ],
+          "input_tokens": 1505,
+          "output_tokens": 59,
+          "total_tokens": 1564,
+          "path": "src/buf/buf_mut.rs",
+          "pattern": "fn |impl.*BufMut"
+        },
+        {
+          "step": 4,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2318,
+          "output_tokens": 39,
+          "total_tokens": 2357,
+          "error": "Tool error: Extra data: line 1 column 64 (char 63)"
+        },
+        {
+          "step": 5,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2368,
+          "output_tokens": 30,
+          "total_tokens": 2398,
+          "error": "Tool error: Extra data: line 1 column 64 (char 63)"
+        },
+        {
+          "step": 6,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2421,
+          "output_tokens": 26,
+          "total_tokens": 2447,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 7,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3258,
+          "output_tokens": 71,
+          "total_tokens": 3329,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 8,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2527,
+          "output_tokens": 60,
+          "total_tokens": 2587,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 9,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.014
+            }
+          ],
+          "input_tokens": 1781,
+          "output_tokens": 50,
+          "total_tokens": 1831,
+          "path": "src/buf",
+          "pattern": "fn (get_|put|.*<)|impl.*(Box|&'a mut)"
+        },
+        {
+          "step": 10,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3291,
+          "output_tokens": 60,
+          "total_tokens": 3351,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 11,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3305,
+          "output_tokens": 60,
+          "total_tokens": 3365,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 12,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2483,
+          "output_tokens": 60,
+          "total_tokens": 2543,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 13,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2483,
+          "output_tokens": 60,
+          "total_tokens": 2543,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 14,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2483,
+          "output_tokens": 71,
+          "total_tokens": 2554,
+          "error": "Tool error: Extra data: line 1 column 196 (char 195)"
+        },
+        {
+          "step": 15,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.018
+            }
+          ],
+          "input_tokens": 1017,
+          "output_tokens": 47,
+          "total_tokens": 1064,
+          "path": "src/buf",
+          "pattern": "fn (get_|put_|[a-z_]+<)|impl.*(Box|&'a mut)|pub trait"
+        },
+        {
+          "step": 16,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2501,
+          "output_tokens": 26,
+          "total_tokens": 2527,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 17,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3355,
+          "output_tokens": 68,
+          "total_tokens": 3423,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 18,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3363,
+          "output_tokens": 68,
+          "total_tokens": 3431,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 19,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3371,
+          "output_tokens": 60,
+          "total_tokens": 3431,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 20,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3344,
+          "output_tokens": 60,
+          "total_tokens": 3404,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 21,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 1860,
+          "output_tokens": 39,
+          "total_tokens": 1899,
+          "path": "src/buf",
+          "pattern": "fn (get|put).*<|impl.*Box|impl.*\\?Sized"
+        },
+        {
+          "step": 22,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1726,
+          "output_tokens": 27,
+          "total_tokens": 1753,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 23,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1885,
+          "output_tokens": 65,
+          "total_tokens": 1950,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 24,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1882,
+          "output_tokens": 65,
+          "total_tokens": 1947,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 25,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1887,
+          "output_tokens": 65,
+          "total_tokens": 1952,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 26,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1892,
+          "output_tokens": 65,
+          "total_tokens": 1957,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 27,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 1177,
+          "output_tokens": 29,
+          "total_tokens": 1206,
+          "path": "src/buf/buf_mut.rs",
+          "pattern": "fn .*<"
+        },
+        {
+          "step": 28,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1340,
+          "output_tokens": 27,
+          "total_tokens": 1367,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 29,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1877,
+          "output_tokens": 65,
+          "total_tokens": 1942,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 30,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1877,
+          "output_tokens": 65,
+          "total_tokens": 1942,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 31,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1877,
+          "output_tokens": 73,
+          "total_tokens": 1950,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 32,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1885,
+          "output_tokens": 73,
+          "total_tokens": 1958,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 33,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.015
+            }
+          ],
+          "input_tokens": 1568,
+          "output_tokens": 30,
+          "total_tokens": 1598,
+          "path": "src/buf",
+          "pattern": "fn (put|get)[^(]*<"
+        },
+        {
+          "step": 34,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1663,
+          "output_tokens": 65,
+          "total_tokens": 1728,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 35,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1663,
+          "output_tokens": 65,
+          "total_tokens": 1728,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 36,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1663,
+          "output_tokens": 42,
+          "total_tokens": 1705,
+          "error": "Tool error: Extra data: line 1 column 91 (char 90)"
+        },
+        {
+          "step": 37,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.03
+            }
+          ],
+          "input_tokens": 1648,
+          "output_tokens": 39,
+          "total_tokens": 1687,
+          "path": "src/buf",
+          "pattern": "impl.*(Box|&'a mut)|fn [a-z_]+<"
+        },
+        {
+          "step": 38,
+          "tool": "list",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2437,
+          "output_tokens": 13,
+          "total_tokens": 2450,
+          "path": "tests"
+        },
+        {
+          "step": 39,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1790,
+          "output_tokens": 20,
+          "total_tokens": 1810,
+          "path": "tests/test_buf.rs"
+        },
+        {
+          "step": 40,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 1,
+              "seconds": 0.026
+            }
+          ],
+          "input_tokens": 2135,
+          "output_tokens": 25,
+          "total_tokens": 2160,
+          "path": "tests",
+          "pattern": "Box<|object_safe"
+        },
+        {
+          "step": 41,
+          "tool": "grep",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "grep",
+              "exit": 0,
+              "seconds": 0.018
+            }
+          ],
+          "input_tokens": 2097,
+          "output_tokens": 29,
+          "total_tokens": 2126,
+          "path": "src/buf/buf.rs",
+          "pattern": "fn |trait Buf"
+        }
+      ],
+      "patch_bytes": 7610,
+      "successful_edits": 20,
+      "sop_present_in_requests": 0
+    },
+    {
+      "issue": "bytes",
+      "arm": "B",
+      "status": "budget",
+      "resolved": false,
+      "calls": 24,
+      "tokens": 82008,
+      "elapsed_seconds": 74.72,
+      "grade_exit": 101,
+      "num_tests_passed": 0,
+      "failed_tests": [],
+      "grade_errors": [
+        "error[E0599]: no method named `put_u16_be` found for struct `Vec<_>` in the current scope",
+        "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope",
+        "error[E0599]: no method named `get_u16_le` found for struct `std::io::Cursor` in the current scope",
+        "error[E0599]: no method named `put_u16_le` found for struct `Vec<u8>` in the current scope",
+        "error[E0599]: no method named `get_u16_be` found for struct `std::io::Cursor` in the current scope",
+        "error: could not compile `bytes` (test \"test_buf\") due to 3 previous errors"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": 101,
+      "onboarding": {},
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/buf/buf.rs",
+          "row": [
+            "get_u16",
+            "Method",
+            "291-295",
+            2,
+            1
+          ],
+          "query": {
+            "name_pattern": ".*get_u16.*",
+            "limit": 5,
+            "format": "json"
+          }
+        }
+      },
+      "patch_sha256": "76671607b48aee9d9e93e43e56bedbbb8c18a8261bc500ca0cd8eef71d1f120a",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.515
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.736
+            }
+          ],
+          "input_tokens": 799,
+          "output_tokens": 31,
+          "total_tokens": 830,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*get_u16.*",
+            "limit": 5
+          }
+        },
+        {
+          "step": 2,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 987,
+          "output_tokens": 26,
+          "total_tokens": 1013,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 3,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2631,
+          "output_tokens": 68,
+          "total_tokens": 2699,
+          "error": "Tool error: Extra data: line 1 column 172 (char 171)"
+        },
+        {
+          "step": 4,
+          "tool": "cbm",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2722,
+          "output_tokens": 59,
+          "total_tokens": 2781,
+          "operation": "search_code",
+          "args": {
+            "pattern": "fn (get_|put|collect|chain|take|reader|writer)|^impl.*Buf",
+            "limit": 140
+          },
+          "error": "Tool error: unsupported CBM parameter"
+        },
+        {
+          "step": 5,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 2794,
+          "output_tokens": 27,
+          "total_tokens": 2821,
+          "error": "Tool error: Extra data: line 1 column 65 (char 64)"
+        },
+        {
+          "step": 6,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2844,
+          "output_tokens": 26,
+          "total_tokens": 2870,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 7,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.129
+            }
+          ],
+          "input_tokens": 3484,
+          "output_tokens": 31,
+          "total_tokens": 3515,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*get_u16.*",
+            "limit": 5
+          }
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2036,
+          "output_tokens": 26,
+          "total_tokens": 2062,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 9,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 3607,
+          "output_tokens": 42,
+          "total_tokens": 3649,
+          "error": "Tool error: Extra data: line 1 column 74 (char 73)"
+        },
+        {
+          "step": 10,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.738
+            }
+          ],
+          "input_tokens": 3586,
+          "output_tokens": 26,
+          "total_tokens": 3612,
+          "operation": "search_code",
+          "args": {
+            "pattern": "fn put",
+            "limit": 40
+          }
+        },
+        {
+          "step": 11,
+          "tool": "edit",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 4285,
+          "output_tokens": 75,
+          "total_tokens": 4360,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 12,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3517,
+          "output_tokens": 26,
+          "total_tokens": 3543,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 13,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.06
+            }
+          ],
+          "input_tokens": 4872,
+          "output_tokens": 30,
+          "total_tokens": 4902,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*BufMut.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 14,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3350,
+          "output_tokens": 27,
+          "total_tokens": 3377,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 15,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.038
+            }
+          ],
+          "input_tokens": 4164,
+          "output_tokens": 56,
+          "total_tokens": 4220,
+          "operation": "search_code",
+          "args": {
+            "pattern": "fn (get_|put_|put<).*<|fn put<",
+            "limit": 40
+          }
+        },
+        {
+          "step": 16,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 4179,
+          "output_tokens": 27,
+          "total_tokens": 4206,
+          "path": "src/buf/buf_mut.rs"
+        },
+        {
+          "step": 17,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 5497,
+          "output_tokens": 49,
+          "total_tokens": 5546,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 18,
+          "tool": "edit",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 4422,
+          "output_tokens": 73,
+          "total_tokens": 4495,
+          "path": "src/buf/buf.rs",
+          "error": "Tool error: old must occur exactly once"
+        },
+        {
+          "step": 19,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.998
+            }
+          ],
+          "input_tokens": 4356,
+          "output_tokens": 30,
+          "total_tokens": 4386,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*get_u16",
+            "limit": 5
+          }
+        },
+        {
+          "step": 20,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3685,
+          "output_tokens": 26,
+          "total_tokens": 3711,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 21,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.075
+            }
+          ],
+          "input_tokens": 3300,
+          "output_tokens": 58,
+          "total_tokens": 3358,
+          "operation": "search_code",
+          "args": {
+            "pattern": "impl.*(Box|\\?Sized)|fn (get_|put_).*ByteOrder",
+            "limit": 64
+          }
+        },
+        {
+          "step": 22,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2075,
+          "output_tokens": 26,
+          "total_tokens": 2101,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 23,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3144,
+          "output_tokens": 26,
+          "total_tokens": 3170,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 24,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 4740,
+          "output_tokens": 41,
+          "total_tokens": 4781,
+          "path": "src/buf/buf.rs"
+        }
+      ],
+      "patch_bytes": 474,
+      "successful_edits": 1,
+      "sop_present_in_requests": 0
+    },
+    {
+      "issue": "bytes",
+      "arm": "C",
+      "status": "budget",
+      "resolved": false,
+      "calls": 19,
+      "tokens": 78102,
+      "elapsed_seconds": 69.56,
+      "grade_exit": 101,
+      "num_tests_passed": 0,
+      "failed_tests": [],
+      "grade_errors": [
+        "error[E0599]: no method named `put_u16_be` found for struct `Vec<_>` in the current scope",
+        "error[E0599]: no method named `put_u16_le` found for struct `Vec<u8>` in the current scope",
+        "error: could not compile `bytes` (test \"test_buf_mut\") due to 2 previous errors"
+      ],
+      "apply_conflict": false,
+      "public_boxed_buf_exit": 101,
+      "onboarding": {
+        "skill_sha256": "3169d7221b89b8a490aced7cd589502794bd86400caf106f9b605dbef6247e85",
+        "sop_sha256": "461afe7eafb610bb9d7133ea312333efd413ababaa1b6c689e27f144dbbb0a6d",
+        "sop_bytes": 13569,
+        "sop_seconds": 0.632,
+        "delivery": "controller included skill and full SOP in first request"
+      },
+      "navigation_evidence": {
+        "symbol": {
+          "file": "src/buf/buf.rs",
+          "row": [
+            "get_u16",
+            "Method",
+            "291-295",
+            2,
+            1
+          ],
+          "query": {
+            "name_pattern": "^get_u16$",
+            "limit": 5,
+            "format": "json"
+          }
+        },
+        "compiler": {
+          "query": "get_u16",
+          "row": {
+            "build_config": "default:bytes:lib",
+            "evidence_source": "rustc_mir",
+            "file_path": "src/buf/buf.rs",
+            "line_start": 293,
+            "owner_short": "get_u16",
+            "target_short": "&mut [u8]"
+          }
+        }
+      },
+      "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "actions": [
+        {
+          "step": 1,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.893
+            },
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 1.121
+            }
+          ],
+          "input_tokens": 4402,
+          "output_tokens": 30,
+          "total_tokens": 4432,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": "^get_u16$",
+            "limit": 5
+          }
+        },
+        {
+          "step": 2,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1131,
+          "output_tokens": 179,
+          "total_tokens": 1310,
+          "error": "Tool error: Extra data: line 1 column 28 (char 27)"
+        },
+        {
+          "step": 3,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 2.611
+            }
+          ],
+          "input_tokens": 1333,
+          "output_tokens": 13,
+          "total_tokens": 1346,
+          "operation": "index",
+          "targets_succeeded": 1
+        },
+        {
+          "step": 4,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.509
+            }
+          ],
+          "input_tokens": 4648,
+          "output_tokens": 19,
+          "total_tokens": 4667,
+          "operation": "lookup",
+          "symbol": "get_u16",
+          "compiler_rows_returned": 4
+        },
+        {
+          "step": 5,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 4939,
+          "output_tokens": 52,
+          "total_tokens": 4991,
+          "error": "Tool error: Extra data: line 1 column 147 (char 146)"
+        },
+        {
+          "step": 6,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 1964,
+          "output_tokens": 43,
+          "total_tokens": 2007,
+          "error": "Tool error: Extra data: line 1 column 65 (char 64)"
+        },
+        {
+          "step": 7,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 1889,
+          "output_tokens": 26,
+          "total_tokens": 1915,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 8,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 3292,
+          "output_tokens": 26,
+          "total_tokens": 3318,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 9,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.762
+            }
+          ],
+          "input_tokens": 4102,
+          "output_tokens": 31,
+          "total_tokens": 4133,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": ".*get_u16.*",
+            "limit": 3
+          }
+        },
+        {
+          "step": 10,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 1.696
+            }
+          ],
+          "input_tokens": 3999,
+          "output_tokens": 13,
+          "total_tokens": 4012,
+          "operation": "index",
+          "targets_succeeded": 1
+        },
+        {
+          "step": 11,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "sql",
+              "exit": 0,
+              "seconds": 0.421
+            }
+          ],
+          "input_tokens": 7239,
+          "output_tokens": 19,
+          "total_tokens": 7258,
+          "operation": "lookup",
+          "symbol": "get_u16",
+          "compiler_rows_returned": 4
+        },
+        {
+          "step": 12,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.755
+            }
+          ],
+          "input_tokens": 7471,
+          "output_tokens": 47,
+          "total_tokens": 7518,
+          "operation": "search_code",
+          "args": {
+            "pattern": "fn (put|get).*<",
+            "limit": 60
+          }
+        },
+        {
+          "step": 13,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 3572,
+          "output_tokens": 36,
+          "total_tokens": 3608,
+          "error": "Tool error: Extra data: line 1 column 64 (char 63)"
+        },
+        {
+          "step": 14,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 2556,
+          "output_tokens": 26,
+          "total_tokens": 2582,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 15,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 4024,
+          "output_tokens": 47,
+          "total_tokens": 4071,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 16,
+          "tool": "read",
+          "accepted": true,
+          "subprocesses": [],
+          "input_tokens": 5299,
+          "output_tokens": 26,
+          "total_tokens": 5325,
+          "path": "src/buf/buf.rs"
+        },
+        {
+          "step": 17,
+          "tool": "cbm",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "codebase-memory-mcp",
+              "op": "cli",
+              "exit": 0,
+              "seconds": 0.746
+            }
+          ],
+          "input_tokens": 5567,
+          "output_tokens": 28,
+          "total_tokens": 5595,
+          "operation": "search_graph",
+          "args": {
+            "name_pattern": "get_u16",
+            "limit": 3
+          }
+        },
+        {
+          "step": 18,
+          "tool": "invalid",
+          "accepted": false,
+          "subprocesses": [],
+          "input_tokens": 5003,
+          "output_tokens": 16,
+          "total_tokens": 5019,
+          "error": "Tool error: Extra data: line 1 column 28 (char 27)"
+        },
+        {
+          "step": 19,
+          "tool": "pt",
+          "accepted": true,
+          "subprocesses": [
+            {
+              "command": "parseltongue",
+              "op": "index",
+              "exit": 0,
+              "seconds": 1.665
+            }
+          ],
+          "input_tokens": 4982,
+          "output_tokens": 13,
+          "total_tokens": 4995,
+          "operation": "index",
+          "targets_succeeded": 1
+        }
+      ],
+      "patch_bytes": 0,
+      "successful_edits": 0,
+      "sop_present_in_requests": 5
+    }
+  ],
+  "excluded_infrastructure_attempts": [
+    {
+      "run": "first-chrono-B",
+      "completed_calls": 31,
+      "reported_tokens": 86849
+    },
+    {
+      "run": "first-chrono-C",
+      "completed_calls": 8,
+      "reported_tokens": 26819
+    },
+    {
+      "run": "first-clap-C",
+      "completed_calls": 3,
+      "reported_tokens": 6364
+    },
+    {
+      "run": "second-clap-C",
+      "completed_calls": 1,
+      "reported_tokens": 4279
+    }
+  ]
+}

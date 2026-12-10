@@ -19,6 +19,8 @@ These three issues were fixed in advance from three different repositories. Byte
 
 The separate pager check below answers a different question. For a follow-up intended to measure compiler-guided repairs, select issues from the public descriptions that turn on feature selection, implementation dispatch or implicit conversions. Give all three peers the same concrete question to resolve before editing and record the source span, graph result or build/test that answers it. Keep tool choice voluntary when measuring adoption. If compiler use is required, label that run as a guided workflow and keep its scores separate.
 
+A second run explicitly assigned the tools and required positive lookups before editing. All three combined agents used the compiler. [Directed replication](assigned/README.md)
+
 ## How the comparison worked
 
 | Setup | Navigation available before the first action |
