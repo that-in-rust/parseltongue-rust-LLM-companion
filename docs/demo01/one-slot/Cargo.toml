@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "one-slot"
+version = "0.1.0"
+edition = "2021"

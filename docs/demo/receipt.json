@@ -1,0 +1,99 @@
+{
+  "tools": [
+    "parseltongue 1.9.0",
+    "codebase-memory-mcp 0.12.1",
+    "rustc 1.90.0 (1159e78c4 2025-09-14)"
+  ],
+  "method": [
+    "shutdown_purge_task",
+    "Method",
+    "273-284"
+  ],
+  "file": "src/db.rs",
+  "mcp_in": [
+    {
+      "symbol": "DbDropGuard::drop",
+      "strategy": "heuristic",
+      "confidence": 0.75
+    }
+  ],
+  "mcp_out": [
+    {
+      "symbol": "DbDropGuard::drop",
+      "strategy": "heuristic",
+      "confidence": 0.75
+    }
+  ],
+  "source": {
+    "116": "self.db.shutdown_purge_task();",
+    "276": "let mut state = self.shared.state.lock().unwrap();",
+    "277": "state.shutdown = true;",
+    "282": "drop(state);",
+    "283": "self.shared.background_task.notify_one();"
+  },
+  "entry": {
+    "build_config_key": "default:mini-redis:lib",
+    "byte_range": [
+      4211,
+      4240
+    ],
+    "detail_label": null,
+    "evidence_source": "rustc_thir",
+    "file": "src/db.rs",
+    "guard_types": [],
+    "line_columns": [
+      116,
+      9,
+      116,
+      38
+    ],
+    "owner": "mini_redis[0503]::db::{impl#1}::drop",
+    "relation": "direct_fn_def",
+    "secondary_type": null,
+    "target": "mini_redis[0503]::db::{impl#2}::shutdown_purge_task"
+  },
+  "drop": {
+    "build_config_key": "default:mini-redis:lib",
+    "byte_range": [
+      10840,
+      10851
+    ],
+    "detail_label": null,
+    "evidence_source": "rustc_thir",
+    "file": "src/db.rs",
+    "guard_types": [],
+    "line_columns": [
+      282,
+      9,
+      282,
+      20
+    ],
+    "owner": "mini_redis[0503]::db::{impl#2}::shutdown_purge_task",
+    "relation": "direct_fn_def",
+    "secondary_type": null,
+    "target": "core[1e83]::mem::drop"
+  },
+  "wake": {
+    "build_config_key": "default:mini-redis:lib",
+    "byte_range": [
+      10861,
+      10901
+    ],
+    "detail_label": null,
+    "evidence_source": "rustc_thir",
+    "file": "src/db.rs",
+    "guard_types": [],
+    "line_columns": [
+      283,
+      9,
+      283,
+      49
+    ],
+    "owner": "mini_redis[0503]::db::{impl#2}::shutdown_purge_task",
+    "relation": "direct_fn_def",
+    "secondary_type": null,
+    "target": "tokio[ddba]::sync::notify::{impl#6}::notify_one"
+  },
+  "built": 3,
+  "discovered": 3
+}
