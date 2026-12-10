@@ -157,6 +157,16 @@ Selected large-repo highlights (warm single binary):
 
 Full evidence: [`docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md`](docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md) · [`docs/d04-phase-20261209/QUERY-REFERENCE.md`](docs/d04-phase-20261209/QUERY-REFERENCE.md)
 
+### One SWE-bench Rust repair: did Parseltongue help?
+
+On `burntsushi__ripgrep-2209`, a multiline replacement printed `apple` **and the next line, `banana`**, instead of just `apple`. Two fresh sessions of the same model tried the issue once. The session offered Codebase Memory used it; the session also offered Parseltongue used neither graph. **Both patches passed the benchmark regression and printed only `apple`. No extra fix from Parseltongue on this issue.**
+
+```sh
+uv run --script docs/eval01/ripgrep-smoke/replay.py
+```
+
+This regrades the [saved patches](docs/eval01/ripgrep-smoke/) with Git, Cargo and `uv`; it makes no model calls. Expected: unchanged **fail**, README-only edit **fail**, reference **pass**, both agents **pass**. One native replay, not an official Docker score or evidence about overall fix rate.
+
 ---
 
 ## Build from Source
