@@ -2,6 +2,15 @@
 
 Read this guide with `parseltongue sop` from any directory, including on a machine with only the binary. The CLI prints a reminder on stderr. Successful SQL queries and index reports also carry the command in the JSON field `agent_sop`. To include the complete guide on stderr for each call, set `PARSELTONGUE_SOP=full` in the calling environment. Capture stdout and stderr separately when consuming JSON or forwarding Codebase Memory output.
 
+## Use the bundled Codebase Memory MCP and compiler together
+
+The distributed Parseltongue binary includes Codebase Memory MCP (CBM). Use `parseltongue cbm` for CBM operations and `parseltongue index`, `schema` and `sql` for Rust build evidence. Run `parseltongue --version` to see which companion your binary resolved. A development build can use an external companion.
+
+1. **Find where a change could matter.** For a question about callers or definitions alone, run `parseltongue cbm index_repository --repo-path "$PWD" --mode full` from the project root. If you already need Rust build evidence, start with `parseltongue index .`. A true `cbm_indexed` field means that run also built the structural index.
+2. **Use CBM to choose the next file.** Search for the symbol, copy its qualified name, and trace one hop inbound for callers or outbound for callees. Read the definition and a relevant caller. If that answers the question, move on to the edit or test.
+3. **Ask the compiler the remaining question.** If CBM shows two possible callees and your edit depends on which one compiles, take the crate, file and function from the snippet. Index the relevant features. Query that build and inspect the returned source span. CBM names and compiler names can differ, even for the same Rust function.
+4. **Check the decision.** Use the CBM caller to choose a behavior to exercise and the compiler row to choose the target or features. Run the focused test. After editing, refresh any index you will rely on again.
+
 ## Choose the first question
 
 | What you need to know | First action | Evidence to keep |
@@ -31,6 +40,7 @@ The source shows `page()` and `log_only()` behind complementary `#[cfg]` conditi
 
 ```sh
 parseltongue cbm list_projects --format json
+parseltongue cbm index_status --project "$PWD" --format json
 parseltongue cbm search_graph --project "$PWD" --label Function --name-pattern '^alert$' --limit 10
 ```
 
@@ -39,10 +49,12 @@ Copy the exact qualified name from the result into `SYMBOL` in the commands belo
 ```sh
 SYMBOL='paste the qualified name returned above'
 parseltongue cbm trace_path --project "$PWD" --function-name "$SYMBOL" --direction outbound --depth 1
+parseltongue cbm trace_path --project "$PWD" --function-name "$SYMBOL" --direction inbound --depth 1
 parseltongue cbm get_code_snippet --project "$PWD" --qualified-name "$SYMBOL" --max-lines 30
+parseltongue cbm check_index_coverage --project "$PWD" --paths '["src/main.rs"]' --format json
 ```
 
-The pager trace has two candidate callees. Use `--direction inbound` for callers, and follow returned pagination when the question needs all matches. For important paths, use `parseltongue cbm check_index_coverage --help` to find the path and scope arguments. Read the source where coverage is partial or stale. To build only the structural graph in another repository, use `parseltongue cbm index_repository --repo-path "$PWD" --mode full`. Discover supported options with `parseltongue cbm search_graph --help` or the corresponding tool name.
+For the pager fixture, the inbound trace finds `main`, and the outbound trace finds both `page` and `log_only`. That gives you an executable entry point and two candidate call sites. The snippet shows the feature gates between them. A coverage result of `no_recorded_issue` is a best-effort check of that file. Read source directly for partial or stale ranges and follow pagination when you need all matches. Discover further options with `parseltongue cbm trace_path --help`.
 
 **Agent asks “Which candidate did rustc select for each build?”** Keep the default report, index the second configuration and inspect the database at this same root.
 
