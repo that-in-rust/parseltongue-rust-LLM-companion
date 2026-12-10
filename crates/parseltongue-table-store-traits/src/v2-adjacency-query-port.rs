@@ -2,7 +2,7 @@
 
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, SemanticRelationKind, V2BrokenOverlayCaseRecord, V2BuildCoverageRecord,
-    V2RaCrosscheckSummary, V2RaOverlayExtractionResult, V2SemanticEdgeRecord,
+    V2RaCrosscheckSummary, V2RaOverlayExtractionResult, V2SemanticEdgeRecord, WorkspaceFileStamp,
 };
 use std::path::Path;
 use thiserror::Error;
@@ -87,4 +87,11 @@ pub trait V2OverlayDiagnosticPort: Send + Sync {
         workspace_root: &Path,
         build_config: &BuildConfigIdentityKey,
     ) -> Result<V2RaOverlayExtractionResult, V2StoreQueryError>;
+}
+
+pub trait WorkspaceFingerprintProvider: Send + Sync {
+    fn compute_workspace_file_stamp(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<WorkspaceFileStamp, V2StoreQueryError>;
 }

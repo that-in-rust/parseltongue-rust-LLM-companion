@@ -1,7 +1,8 @@
 use duckdb::{Connection, params};
 use parseltongue_core_row_types::{
-    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, V2BuildCoverageRecord,
-    V2SemanticEdgeRecord, V2SourceSpanRange,
+    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, SnapshotFreshnessState,
+    V2BuildCoverageRecord, V2IndexMetadataRecord, V2SemanticEdgeRecord, V2SourceSpanRange,
+    WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
@@ -12,6 +13,7 @@ use std::path::Path;
 #[derive(Clone, Debug, Default)]
 pub struct V2IndexedAdjacencyStore {
     shards: BTreeMap<(String, String), Vec<V2SemanticEdgeRecord>>,
+    metadata_by_features: BTreeMap<String, V2IndexMetadataRecord>,
     edges: Vec<V2SemanticEdgeRecord>,
     outgoing_by_owner: HashMap<String, Vec<usize>>,
     incoming_by_target: HashMap<String, Vec<usize>>,
@@ -22,6 +24,21 @@ pub struct V2IndexedAdjacencyStore {
 impl V2IndexedAdjacencyStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn upsert_index_metadata_record(&mut self, record: V2IndexMetadataRecord) {
+        self.metadata_by_features
+            .insert(record.features_csv.clone(), record);
+    }
+
+    pub fn mark_index_metadata_stale(&mut self, features_csv: &str) {
+        if let Some(meta) = self.metadata_by_features.get_mut(features_csv) {
+            meta.freshness = SnapshotFreshnessState::Stale;
+        }
+    }
+
+    pub fn index_metadata_records(&self) -> Vec<V2IndexMetadataRecord> {
+        self.metadata_by_features.values().cloned().collect()
     }
 
     fn rebuild_indexes(&mut self) {
@@ -167,6 +184,40 @@ impl V2IndexedAdjacencyStore {
                     local_slot,
                     guard_types,
                 });
+        }
+        if let Ok(mut meta_stmt) = conn.prepare(
+            "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
+                    git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness
+             FROM v2_index_metadata",
+        ) && let Ok(meta_rows) = meta_stmt.query_map([], |row| {
+            let features_csv: String = row.get(0)?;
+            let file_count: i64 = row.get(1)?;
+            let max_mtime_str: String = row.get(2)?;
+            let total_bytes: i64 = row.get(3)?;
+            let rustc_version: String = row.get(4)?;
+            let git_rev: Option<String> = row.get(5)?;
+            let index_attempt_id: String = row.get(6)?;
+            let indexed_at_epoch_ms: i64 = row.get(7)?;
+            let cbm_indexed: bool = row.get(8)?;
+            let freshness_str: String = row.get(9)?;
+            Ok(V2IndexMetadataRecord {
+                features_csv,
+                file_stamp: WorkspaceFileStamp {
+                    file_count: file_count.max(0) as u64,
+                    max_mtime_ns: max_mtime_str.parse::<u128>().unwrap_or(0),
+                    total_bytes: total_bytes.max(0) as u64,
+                },
+                rustc_version,
+                git_rev,
+                index_attempt_id,
+                indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
+                cbm_indexed,
+                freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+            })
+        }) {
+            for meta in meta_rows.flatten() {
+                store.upsert_index_metadata_record(meta);
+            }
         }
         store.rebuild_indexes();
         Ok(store)
@@ -358,6 +409,46 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
             )
             .map_err(|e| V2StoreQueryError::IoFailure {
                 detail: format!("failed inserting v2_build_coverage: {e}"),
+            })?;
+        }
+
+        if !self.metadata_by_features.is_empty() {
+            conn.execute_batch(
+                "CREATE TABLE v2_index_metadata (
+                    features_csv VARCHAR NOT NULL,
+                    file_count BIGINT NOT NULL,
+                    max_mtime_ns VARCHAR NOT NULL,
+                    total_bytes BIGINT NOT NULL,
+                    rustc_version VARCHAR NOT NULL,
+                    git_rev VARCHAR,
+                    index_attempt_id VARCHAR NOT NULL,
+                    indexed_at_epoch_ms BIGINT NOT NULL,
+                    cbm_indexed BOOLEAN NOT NULL,
+                    freshness VARCHAR NOT NULL
+                );",
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed creating v2_index_metadata table: {e}"),
+            })?;
+        }
+        for meta in self.metadata_by_features.values() {
+            conn.execute(
+                "INSERT INTO v2_index_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    meta.features_csv,
+                    meta.file_stamp.file_count as i64,
+                    meta.file_stamp.max_mtime_ns.to_string(),
+                    meta.file_stamp.total_bytes as i64,
+                    meta.rustc_version,
+                    meta.git_rev,
+                    meta.index_attempt_id,
+                    meta.indexed_at_epoch_ms as i64,
+                    meta.cbm_indexed,
+                    meta.freshness.as_str(),
+                ],
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed inserting v2_index_metadata: {e}"),
             })?;
         }
 

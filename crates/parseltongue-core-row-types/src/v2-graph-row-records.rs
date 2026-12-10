@@ -121,3 +121,74 @@ pub struct V2RaOverlayExtractionResult {
     pub sample_diagnostics: Vec<String>,
     pub rust_analyzer_version: String,
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SnapshotFreshnessState {
+    Current,
+    Stale,
+    Unavailable,
+}
+
+impl SnapshotFreshnessState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Stale => "stale",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn parse_freshness_label(raw: &str) -> Self {
+        match raw {
+            "current" => Self::Current,
+            "stale" => Self::Stale,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum LookupMatchQuality {
+    ExactSymbolSpan,
+    ExactSymbol,
+    FileOnly,
+    NotFound,
+}
+
+impl LookupMatchQuality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactSymbolSpan => "exact_symbol_span",
+            Self::ExactSymbol => "exact_symbol",
+            Self::FileOnly => "file_only",
+            Self::NotFound => "not_found",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct WorkspaceFileStamp {
+    pub file_count: u64,
+    pub max_mtime_ns: u128,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2IndexMetadataRecord {
+    pub features_csv: String,
+    pub file_stamp: WorkspaceFileStamp,
+    pub rustc_version: String,
+    pub git_rev: Option<String>,
+    pub index_attempt_id: String,
+    pub indexed_at_epoch_ms: u64,
+    pub cbm_indexed: bool,
+    pub freshness: SnapshotFreshnessState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2SymbolLookupRequest {
+    pub symbol: String,
+    pub file_filter: Option<String>,
+    pub line_hint: Option<u32>,
+    pub limit: usize,
+}

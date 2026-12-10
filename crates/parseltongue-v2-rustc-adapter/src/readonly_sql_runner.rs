@@ -1,6 +1,10 @@
 //! Read-only DuckDB SQL query runner, schema card inspector, and short-name extraction.
 
 use duckdb::{AccessMode, Config, Connection, types::ValueRef};
+use parseltongue_core_row_types::{
+    LookupMatchQuality, SnapshotFreshnessState, V2IndexMetadataRecord, V2SymbolLookupRequest,
+    WorkspaceFileStamp,
+};
 use parseltongue_table_store_traits::V2StoreQueryError;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -197,4 +201,243 @@ pub fn inspect_database_schema_summary(db_path: &Path) -> Result<String, V2Store
         sources.join(", ")
     ));
     Ok(out)
+}
+
+fn normalize_lookup_path(raw: &str) -> String {
+    let slash = raw.trim().replace('\\', "/");
+    slash.strip_prefix("./").unwrap_or(&slash).to_string()
+}
+
+fn file_path_matches_suffix(row_path: &str, filter: &str) -> bool {
+    let norm_row = normalize_lookup_path(row_path);
+    let norm_filter = normalize_lookup_path(filter);
+    if norm_filter.is_empty() {
+        return true;
+    }
+    norm_row == norm_filter
+        || norm_row
+            .strip_suffix(&norm_filter)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+#[derive(Clone, Debug)]
+struct LookupRowCandidate {
+    crate_name: String,
+    build_config: String,
+    relation: String,
+    owner: String,
+    owner_short: String,
+    target: String,
+    target_short: String,
+    file_path: String,
+    line_start: u32,
+    line_end: u32,
+    evidence_source: String,
+    detail_label: Option<String>,
+    guard_types_json: String,
+}
+
+impl LookupRowCandidate {
+    fn to_json(&self) -> Value {
+        json!({
+            "crate_name": self.crate_name,
+            "build_config": self.build_config,
+            "relation": self.relation,
+            "owner": self.owner,
+            "owner_short": self.owner_short,
+            "target": self.target,
+            "target_short": self.target_short,
+            "file_path": self.file_path,
+            "line_start": self.line_start,
+            "line_end": self.line_end,
+            "evidence_source": self.evidence_source,
+            "detail_label": self.detail_label,
+            "guard_types_json": self.guard_types_json,
+        })
+    }
+
+    fn matches_exact_symbol(&self, symbol: &str) -> bool {
+        self.owner_short == symbol
+            || self.target_short == symbol
+            || self.owner == symbol
+            || self.target == symbol
+    }
+
+    fn line_distance(&self, line_hint: u32) -> u32 {
+        if line_hint >= self.line_start && line_hint <= self.line_end {
+            0
+        } else {
+            self.line_start.abs_diff(line_hint)
+        }
+    }
+}
+
+/// Ranked offline symbol + span lookup against `v2_edges` (REQ-RUST-021.2).
+pub fn execute_ranked_symbol_lookup(
+    db_path: &Path,
+    request: &V2SymbolLookupRequest,
+) -> Result<Value, V2StoreQueryError> {
+    let symbol = request.symbol.trim();
+    if symbol.is_empty() {
+        return Err(V2StoreQueryError::InvalidRequest {
+            detail: "lookup symbol must be non-empty".to_string(),
+        });
+    }
+    let limit = request.limit.max(1);
+    let conn = open_readonly_connection(db_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT crate_name, build_config, relation, owner, owner_short,
+                    target, target_short, file_path, line_start, line_end,
+                    evidence_source, detail_label, guard_types_json
+             FROM v2_edges",
+        )
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed preparing ranked lookup query: {e}"),
+        })?;
+
+    let all_rows = stmt
+        .query_map([], |row| {
+            Ok(LookupRowCandidate {
+                crate_name: row.get(0)?,
+                build_config: row.get(1)?,
+                relation: row.get(2)?,
+                owner: row.get(3)?,
+                owner_short: row.get(4)?,
+                target: row.get(5)?,
+                target_short: row.get(6)?,
+                file_path: row.get(7)?,
+                line_start: row.get::<_, i64>(8)?.max(0) as u32,
+                line_end: row.get::<_, i64>(9)?.max(0) as u32,
+                evidence_source: row.get(10)?,
+                detail_label: row.get(11)?,
+                guard_types_json: row.get(12)?,
+            })
+        })
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed querying v2_edges for lookup: {e}"),
+        })?;
+
+    let mut exact_matches: Vec<LookupRowCandidate> = Vec::new();
+    let mut file_only_matches: Vec<LookupRowCandidate> = Vec::new();
+
+    for row in all_rows.flatten() {
+        let file_ok = request
+            .file_filter
+            .as_deref()
+            .is_none_or(|f| file_path_matches_suffix(&row.file_path, f));
+        if !file_ok {
+            continue;
+        }
+        if row.matches_exact_symbol(symbol) {
+            exact_matches.push(row);
+        } else if request.file_filter.is_some() {
+            file_only_matches.push(row);
+        }
+    }
+
+    let (quality, mut chosen, diagnostic) = if !exact_matches.is_empty() {
+        let q = if request.file_filter.is_some() && request.line_hint.is_some() {
+            LookupMatchQuality::ExactSymbolSpan
+        } else {
+            LookupMatchQuality::ExactSymbol
+        };
+        (q, exact_matches, None)
+    } else if !file_only_matches.is_empty() {
+        (
+            LookupMatchQuality::FileOnly,
+            file_only_matches,
+            Some(format!(
+                "no direct compiler call edge matched symbol `{symbol}` (it may be a type, inherited trait default without a direct call site, or unindexed target); returning file-only rows for context"
+            )),
+        )
+    } else {
+        (
+            LookupMatchQuality::NotFound,
+            Vec::new(),
+            Some(format!(
+                "no direct compiler call edge matched symbol `{symbol}` (check spelling, active --features build, or whether it is a type/trait default with no direct call edge)"
+            )),
+        )
+    };
+
+    if let Some(hint) = request.line_hint {
+        chosen.sort_by(|a, b| {
+            a.line_distance(hint)
+                .cmp(&b.line_distance(hint))
+                .then_with(|| a.line_start.cmp(&b.line_start))
+                .then_with(|| a.owner.cmp(&b.owner))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+    } else {
+        chosen.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.line_start.cmp(&b.line_start))
+                .then_with(|| a.owner.cmp(&b.owner))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+    }
+
+    let total_matched = chosen.len();
+    let rows_json: Vec<Value> = chosen
+        .into_iter()
+        .take(limit)
+        .map(|r| r.to_json())
+        .collect();
+    Ok(json!({
+        "symbol": symbol,
+        "file_filter": request.file_filter,
+        "line_hint": request.line_hint,
+        "match_quality": quality.as_str(),
+        "diagnostic": diagnostic,
+        "total_matched": total_matched,
+        "row_count": rows_json.len(),
+        "rows": rows_json,
+    }))
+}
+
+/// Read persisted `v2_index_metadata` rows from a DuckDB snapshot (read-only).
+pub fn read_snapshot_index_metadata(
+    db_path: &Path,
+) -> Result<Vec<V2IndexMetadataRecord>, V2StoreQueryError> {
+    let conn = open_readonly_connection(db_path)?;
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
+                git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness
+         FROM v2_index_metadata",
+    ) else {
+        return Ok(Vec::new());
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            let features_csv: String = row.get(0)?;
+            let file_count: i64 = row.get(1)?;
+            let max_mtime_str: String = row.get(2)?;
+            let total_bytes: i64 = row.get(3)?;
+            let rustc_version: String = row.get(4)?;
+            let git_rev: Option<String> = row.get(5)?;
+            let index_attempt_id: String = row.get(6)?;
+            let indexed_at_epoch_ms: i64 = row.get(7)?;
+            let cbm_indexed: bool = row.get(8)?;
+            let freshness_str: String = row.get(9)?;
+            Ok(V2IndexMetadataRecord {
+                features_csv,
+                file_stamp: WorkspaceFileStamp {
+                    file_count: file_count.max(0) as u64,
+                    max_mtime_ns: max_mtime_str.parse::<u128>().unwrap_or(0),
+                    total_bytes: total_bytes.max(0) as u64,
+                },
+                rustc_version,
+                git_rev,
+                index_attempt_id,
+                indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
+                cbm_indexed,
+                freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+            })
+        })
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed querying v2_index_metadata: {e}"),
+        })?;
+    Ok(rows.flatten().collect())
 }

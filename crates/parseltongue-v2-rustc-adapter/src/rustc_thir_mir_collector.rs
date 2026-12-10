@@ -129,7 +129,7 @@ impl RustcThirMirCollector {
             cmd.arg("--features").arg(spec.features.join(","));
         }
         match spec.target_kind.as_str() {
-            "lib" => {
+            "lib" | "proc-macro" => {
                 cmd.arg("--lib");
             }
             "bin" => {
@@ -320,6 +320,7 @@ impl RustcThirMirCollector {
                         else {
                             continue;
                         };
+                        let is_proc_macro = kinds.iter().any(|k| k.as_str() == Some("proc-macro"));
                         let is_lib = kinds.iter().any(|k| {
                             matches!(
                                 k.as_str(),
@@ -332,7 +333,15 @@ impl RustcThirMirCollector {
                             .and_then(serde_json::Value::as_str)
                             .map(String::from);
 
-                        if is_lib {
+                        if is_proc_macro {
+                            targets.push(RustcBuildTargetSpec {
+                                package_name: Some(pkg_name.to_string()),
+                                features: pkg_features.clone(),
+                                target_kind: "proc-macro".to_string(),
+                                target_name: None,
+                                build_config_label: format!("{feat_prefix}:{pkg_name}:proc-macro"),
+                            });
+                        } else if is_lib {
                             targets.push(RustcBuildTargetSpec {
                                 package_name: Some(pkg_name.to_string()),
                                 features: pkg_features.clone(),
@@ -624,6 +633,7 @@ fn parse_thir_calls(
         .count();
     let lines: Vec<&str> = raw_thir.lines().collect();
     let mut rows = Vec::with_capacity(expected_calls);
+    let mut synthetic_skipped = 0usize;
     let mut current_owner: Option<String> = None;
     let mut i = 0usize;
 
@@ -687,9 +697,13 @@ fn parse_thir_calls(
                 }
             }
 
-            let span = span_opt.ok_or_else(|| V2StoreQueryError::ParseFailure {
-                detail: format!("missing span in THIR Call under {owner}"),
-            })?;
+            let Some(span) = span_opt else {
+                // Compiler-synthesized items (e.g. proc-macro _::_DECLS export shims) carry
+                // `no-location` spans with no source file; skip them cleanly.
+                synthetic_skipped += 1;
+                i = end + 1;
+                continue;
+            };
             let hir = from_hir_call.ok_or_else(|| V2StoreQueryError::ParseFailure {
                 detail: format!("missing from_hir_call in THIR Call under {owner}"),
             })?;
@@ -717,7 +731,7 @@ fn parse_thir_calls(
         i += 1;
     }
 
-    if rows.len() != expected_calls {
+    if rows.len() + synthetic_skipped != expected_calls {
         return Err(V2StoreQueryError::ParseFailure {
             detail: format!(
                 "THIR call count mismatch in {build_config}: parsed {} vs expected {expected_calls}",

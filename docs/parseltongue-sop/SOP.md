@@ -4,7 +4,7 @@ Read this guide with `parseltongue sop` from any directory, including on a machi
 
 ## Use the bundled Codebase Memory MCP and compiler together
 
-The distributed Parseltongue binary includes Codebase Memory MCP (CBM). Use `parseltongue cbm` for CBM operations and `parseltongue index`, `schema` and `sql` for Rust build evidence. Run `parseltongue --version` to see which companion your binary resolved. A development build can use an external companion.
+The distributed Parseltongue binary includes Codebase Memory MCP (CBM). Use `parseltongue cbm` for CBM operations and `parseltongue index`, `lookup`, `schema` and `sql` for Rust build evidence. Prefer `parseltongue lookup <SYMBOL> [--file PATH] [--line N]` for targeted symbol lookups (ranked with `match_quality` and `freshness`) before writing raw SQL. `parseltongue index` skips unchanged builds in milliseconds (`reused: true`; pass `--force` to rebuild). Run `parseltongue --version` to see which companion your binary resolved. A development build can use an external companion.
 
 1. **Find where a change could matter.** For a question about callers or definitions alone, run `parseltongue cbm index_repository --repo-path "$PWD" --mode full` from the project root. If you already need Rust build evidence, start with `parseltongue index .`. A true `cbm_indexed` field means that run also built the structural index.
 2. **Use CBM to choose the next file.** Search for the symbol, copy its qualified name, and trace one hop inbound for callers or outbound for callees. Read the definition and a relevant caller. If that answers the question, move on to the edit or test.

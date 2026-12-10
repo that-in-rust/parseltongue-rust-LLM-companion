@@ -4,14 +4,20 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use parseltongue_core_row_types::{BuildConfigIdentityKey, V2RaOverlayExtractionResult};
+use parseltongue_core_row_types::{
+    BuildConfigIdentityKey, SnapshotFreshnessState, V2IndexMetadataRecord,
+    V2RaOverlayExtractionResult, V2SymbolLookupRequest,
+};
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
 };
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
-    execute_readonly_sql_json, filter_workspace_only_edges, inspect_database_schema_summary,
-    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
+    compute_workspace_file_stamp, evaluate_workspace_metadata_freshness,
+    execute_ranked_symbol_lookup, execute_readonly_sql_json, filter_workspace_only_edges,
+    inspect_database_schema_summary, read_current_rustc_version, read_optional_git_revision,
+    read_snapshot_index_metadata, resolve_vendor_binary, resolve_vendor_binary_detailed,
+    third_party_licenses_text,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -19,7 +25,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
 const SOP_COMMAND: &str = "parseltongue sop";
@@ -34,7 +40,10 @@ fn usage_text() -> String {
         "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
 Usage:
-  parseltongue index [DIR] [--features F1,F2]   Index via CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
+  parseltongue index [DIR] [--features F1,F2] [--force]
+                                                Index via CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
+  parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] [DIR]
+                                                Ranked offline compiler lookup by symbol + source span
   parseltongue cbm <ARGS...>                    Forward arguments verbatim to vendored codebase-memory-mcp cli
   parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
   parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
@@ -126,9 +135,36 @@ fn run_cbm_index_step(workspace_root: &Path) -> (bool, Option<String>) {
     }
 }
 
-fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+fn normalize_features_csv(features: &[String]) -> String {
+    if features.is_empty() {
+        return "default".to_string();
+    }
+    let mut sorted: Vec<&str> = features.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.join(",")
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn compute_live_freshness_label(dir: &Path, db_path: &Path) -> &'static str {
+    let Ok(live_stamp) = compute_workspace_file_stamp(dir) else {
+        return SnapshotFreshnessState::Unavailable.as_str();
+    };
+    let Ok(records) = read_snapshot_index_metadata(db_path) else {
+        return SnapshotFreshnessState::Unavailable.as_str();
+    };
+    evaluate_workspace_metadata_freshness(&records, &live_stamp).as_str()
+}
+
+fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool), String> {
     let mut dir: Option<PathBuf> = None;
     let mut features: Vec<String> = Vec::new();
+    let mut force = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -144,6 +180,10 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
                 );
                 i += 2;
             }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option for index: {arg}"));
             }
@@ -156,11 +196,11 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
             }
         }
     }
-    Ok((dir.unwrap_or_else(|| PathBuf::from(".")), features))
+    Ok((dir.unwrap_or_else(|| PathBuf::from(".")), features, force))
 }
 
 fn run_index_command(args: &[String]) -> ExitCode {
-    let (workspace_root, features) = match parse_index_args(args) {
+    let (workspace_root, features, force) = match parse_index_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             let _ = writeln!(io::stderr(), "{msg}\n{}", usage_text());
@@ -186,6 +226,31 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let output_path = default_db_path(&workspace_root);
     let target_dir = isolated_cargo_target_dir(&workspace_root);
     let start = Instant::now();
+    let features_csv = normalize_features_csv(&features);
+    let live_stamp = compute_workspace_file_stamp(&workspace_root).ok();
+    let rustc_version = read_current_rustc_version();
+
+    if !force
+        && output_path.exists()
+        && let Some(ref stamp) = live_stamp
+        && let Ok(meta_rows) = read_snapshot_index_metadata(&output_path)
+        && let Some(existing_meta) = meta_rows.iter().find(|m| m.features_csv == features_csv)
+        && existing_meta.freshness == SnapshotFreshnessState::Current
+        && &existing_meta.file_stamp == stamp
+        && existing_meta.rustc_version == rustc_version
+    {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        write_json_response(json!({
+            "workspace_root": workspace_root.display().to_string(),
+            "output_db_path": output_path.display().to_string(),
+            "features": features_csv,
+            "reused": true,
+            "freshness": SnapshotFreshnessState::Current.as_str(),
+            "cbm_indexed": existing_meta.cbm_indexed,
+            "elapsed_ms": elapsed_ms,
+        }));
+        return ExitCode::SUCCESS;
+    }
 
     let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
     let discovery = match collector.discover_workspace_targets_detailed(&features) {
@@ -354,11 +419,37 @@ fn run_index_command(args: &[String]) -> ExitCode {
         );
     }
 
-    let should_persist = targets_succeeded > 0 || targets_ra_overlay > 0 || !had_existing_snapshot;
-    if should_persist
-        && (targets_succeeded > 0 || targets_ra_overlay > 0 || targets_prior_preserved > 0)
-        && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path)
-    {
+    let now_ms = current_epoch_ms();
+    let snapshot_freshness = if targets_succeeded > 0 || targets_ra_overlay > 0 {
+        SnapshotFreshnessState::Current
+    } else if targets_prior_preserved > 0 {
+        SnapshotFreshnessState::Stale
+    } else {
+        SnapshotFreshnessState::Unavailable
+    };
+    let post_stamp = compute_workspace_file_stamp(&workspace_root)
+        .ok()
+        .or(live_stamp);
+    if let Some(stamp) = post_stamp {
+        if snapshot_freshness == SnapshotFreshnessState::Current {
+            store.upsert_index_metadata_record(V2IndexMetadataRecord {
+                features_csv: features_csv.clone(),
+                file_stamp: stamp,
+                rustc_version,
+                git_rev: read_optional_git_revision(&workspace_root),
+                index_attempt_id: format!("attempt-{now_ms}"),
+                indexed_at_epoch_ms: now_ms,
+                cbm_indexed,
+                freshness: SnapshotFreshnessState::Current,
+            });
+        } else if targets_prior_preserved > 0 {
+            store.mark_index_metadata_stale(&features_csv);
+        }
+    }
+
+    let should_persist =
+        targets_succeeded > 0 || targets_ra_overlay > 0 || targets_prior_preserved > 0;
+    if should_persist && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path) {
         let _ = writeln!(io::stderr(), "{err}");
         return ExitCode::from(4);
     }
@@ -375,6 +466,9 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let payload = json!({
         "workspace_root": workspace_root.display().to_string(),
         "output_db_path": output_path.display().to_string(),
+        "features": features_csv,
+        "reused": false,
+        "freshness": snapshot_freshness.as_str(),
         "cbm_indexed": cbm_indexed,
         "cbm_error": cbm_error,
         "targets_discovered": targets.len(),
@@ -476,6 +570,98 @@ fn run_schema_command(args: &[String]) -> ExitCode {
     }
 }
 
+fn parse_lookup_args(args: &[String]) -> Result<(V2SymbolLookupRequest, PathBuf), String> {
+    let mut symbol: Option<String> = None;
+    let mut file_filter: Option<String> = None;
+    let mut line_hint: Option<u32> = None;
+    let mut limit: usize = 20;
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --file".to_string());
+                };
+                file_filter = Some(val.clone());
+                i += 2;
+            }
+            "--line" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --line".to_string());
+                };
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --line number: {val}"))?;
+                line_hint = Some(parsed);
+                i += 2;
+            }
+            "--limit" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --limit".to_string());
+                };
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit number: {val}"))?;
+                limit = parsed.max(1);
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option for lookup: {arg}"));
+            }
+            positional => {
+                if symbol.is_none() {
+                    symbol = Some(positional.to_string());
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(positional));
+                } else {
+                    return Err(format!(
+                        "unexpected extra argument for lookup: {positional}"
+                    ));
+                }
+                i += 1;
+            }
+        }
+    }
+    let Some(symbol) = symbol else {
+        return Err(
+            "missing symbol: parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] [DIR]"
+                .to_string(),
+        );
+    };
+    Ok((
+        V2SymbolLookupRequest {
+            symbol,
+            file_filter,
+            line_hint,
+            limit,
+        },
+        dir.unwrap_or_else(|| PathBuf::from(".")),
+    ))
+}
+
+fn run_lookup_command(args: &[String]) -> ExitCode {
+    let (request, dir) = match parse_lookup_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let db_path = default_db_path(&dir);
+    match execute_ranked_symbol_lookup(&db_path, &request) {
+        Ok(mut json_val) => {
+            json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
+            write_json_response(json_val);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            map_store_error_exit_code(&err)
+        }
+    }
+}
+
 fn run_sql_command(args: &[String]) -> ExitCode {
     let Some(query) = args.first() else {
         let _ = writeln!(
@@ -493,7 +679,8 @@ fn run_sql_command(args: &[String]) -> ExitCode {
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let db_path = default_db_path(&dir);
     match execute_readonly_sql_json(&db_path, query) {
-        Ok(json_val) => {
+        Ok(mut json_val) => {
+            json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
             write_json_response(json_val);
             ExitCode::SUCCESS
         }
@@ -531,6 +718,7 @@ fn dispatch(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
         "index" => run_index_command(&args[1..]),
+        "lookup" => run_lookup_command(&args[1..]),
         "cbm" => run_cbm_command(&args[1..]),
         "schema" => run_schema_command(&args[1..]),
         "sql" => run_sql_command(&args[1..]),
