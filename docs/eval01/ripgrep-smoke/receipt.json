@@ -1,0 +1,48 @@
+{
+  "instance_id": "burntsushi__ripgrep-2209",
+  "base": "4dc6c73c5a9203c5a8a89ce2161feca542329812",
+  "dataset_sha256": "92abca7cb527b41a9f66d03a26ce441ff7319e3a49f985998fd56be4bb9b08b2",
+  "native": true,
+  "results": [
+    {
+      "arm": "unchanged",
+      "test": "regression::r2208",
+      "result": "FAILED",
+      "example_stdout": "apple\nbanana\n",
+      "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "cargo_exit": 101
+    },
+    {
+      "arm": "docs-only",
+      "test": "regression::r2208",
+      "result": "FAILED",
+      "example_stdout": "apple\nbanana\n",
+      "patch_sha256": "fe669a56c99223fa90a30583ceca80efec63a68b34a401132cb98d1441b12589",
+      "cargo_exit": 101
+    },
+    {
+      "arm": "reference",
+      "test": "regression::r2208",
+      "result": "ok",
+      "example_stdout": "apple\n",
+      "patch_sha256": "84e86c16481a9eb12fdea679c2faa612d819f529e68a0521e5985178323ac676",
+      "cargo_exit": 0
+    },
+    {
+      "arm": "B",
+      "test": "regression::r2208",
+      "result": "ok",
+      "example_stdout": "apple\n",
+      "patch_sha256": "565a46453d510ab3c255b223ccf58ded23cb89cfa788829fa0f91b9a74f41866",
+      "cargo_exit": 0
+    },
+    {
+      "arm": "C",
+      "test": "regression::r2208",
+      "result": "ok",
+      "example_stdout": "apple\n",
+      "patch_sha256": "37f5b8fe4725bea560d66b60f2bbb8fa21022dfd2a52d0d6a927591548f612d8",
+      "cargo_exit": 0
+    }
+  ]
+}

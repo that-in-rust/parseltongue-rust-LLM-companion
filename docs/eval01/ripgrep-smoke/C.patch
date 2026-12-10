@@ -1,0 +1,96 @@
+diff --git a/crates/printer/src/standard.rs b/crates/printer/src/standard.rs
+index df4447ccc916ed3d3593140f472457df2d80f7a5..9f48967a0d882892d7ef89bb8d099b2e89118607 100644
+--- a/crates/printer/src/standard.rs
++++ b/crates/printer/src/standard.rs
+@@ -3268,6 +3268,24 @@ Holmeses, success in the province of detective work must always
+         assert_eq_printed!(expected, got);
+     }
+ 
++    #[test]
++    fn replacement_multi_line_stays_within_matching_lines() {
++        let matcher = RegexMatcher::new(r"head\n(?P<value>\w+)").unwrap();
++        let mut printer = StandardBuilder::new()
++            .replacement(Some(b"$value".to_vec()))
++            .build(NoColor::new(vec![]));
++        let input = b"before\nprefix head\none suffix\nskip\nhead\ntwo\nend\n";
++        SearcherBuilder::new()
++            .line_number(false)
++            .multi_line(true)
++            .build()
++            .search_reader(&matcher, &input[..], printer.sink(&matcher))
++            .unwrap();
++
++        let got = printer_contents(&mut printer);
++        assert_eq_printed!("prefix one suffix\ntwo\n", got);
++    }
++
+     #[test]
+     fn replacement_multi_line_diff_line_term() {
+         let matcher = RegexMatcherBuilder::new()
+diff --git a/crates/printer/src/util.rs b/crates/printer/src/util.rs
+index 434deec7ca4f31c129bffe4647372890e5b65138..ec1f936a38d7ab9fdd401b10cfa1eaa17a29675f 100644
+--- a/crates/printer/src/util.rs
++++ b/crates/printer/src/util.rs
+@@ -76,33 +76,37 @@ impl<M: Matcher> Replacer<M> {
+             trim_line_terminator(searcher, subject, &mut m);
+             subject = &subject[..m.end()];
+         }
+-        {
+-            let &mut Space { ref mut dst, ref mut caps, ref mut matches } =
+-                self.allocate(matcher)?;
+-            dst.clear();
+-            matches.clear();
+-
+-            matcher
+-                .replace_with_captures_at(
++        let &mut Space { ref mut dst, ref mut caps, ref mut matches } =
++            self.allocate(matcher)?;
++        dst.clear();
++        matches.clear();
++
++        // The matcher can inspect the look-ahead bytes, but they aren't
++        // part of the lines being replaced. Don't copy or replace them.
++        let end = range.end.min(subject.len());
++        let mut last = range.start;
++        matcher
++            .captures_iter_at(subject, range.start, caps, |caps| {
++                let m = caps.get(0).unwrap();
++                // An empty match at `end` is valid at the end of the
++                // subject, but not at the start of the look-ahead bytes.
++                if m.end() > end || (m.start() == end && end < subject.len()) {
++                    return false;
++                }
++                dst.extend_from_slice(&subject[last..m.start()]);
++                last = m.end();
++                let start = dst.len();
++                caps.interpolate(
++                    |name| matcher.capture_index(name),
+                     subject,
+-                    range.start,
+-                    caps,
++                    replacement,
+                     dst,
+-                    |caps, dst| {
+-                        let start = dst.len();
+-                        caps.interpolate(
+-                            |name| matcher.capture_index(name),
+-                            subject,
+-                            replacement,
+-                            dst,
+-                        );
+-                        let end = dst.len();
+-                        matches.push(Match::new(start, end));
+-                        true
+-                    },
+-                )
+-                .map_err(io::Error::error_message)?;
+-        }
++                );
++                matches.push(Match::new(start, dst.len()));
++                true
++            })
++            .map_err(io::Error::error_message)?;
++        dst.extend_from_slice(&subject[last..end]);
+         Ok(())
+     }
+ 
