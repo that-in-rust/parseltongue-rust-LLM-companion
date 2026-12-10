@@ -29,3 +29,11 @@ Indexing the default and `live` configurations separately gives `alert → log_o
 In a private Rust repair sweep, we inspected passing fixes made with Parseltongue available but never invoked. A passing test credits the patch; it cannot credit a tool the agent did not use. The useful change to the SOP is to record the choice, not to require a tool call.
 
 At handoff, leave one line: **question → tool used or reason skipped → finding and build/site → decision → test result**. If a query failed or merely confirmed a decision already made, say so. For the pager: “Which callee is in `live`? → rustc THIR → `page` at `src/main.rs:5` → inspect `page`, leave `log_only` alone → `live` printed `PAGE`; default still printed `LOG ONLY`.”
+
+## What the repair experiment taught me about testing this SOP
+
+I could grade the patches without establishing that I had tested this workflow. Both agents passed the named tests on three issues without querying either graph. Neither could run a visible test while editing, and the Parseltongue agent could neither choose features nor re-index its changes. Those ties describe the restricted setup; they do not tell us whether the SOP helps.
+
+For the next comparison, give both agents the same visible repair loop, keep hidden tests in a separate grader, and give the Parseltongue agent the real CLI and guide. Record whether a query changed an edit or test; do not require a query just to count it. Keep a failed grading setup separate from a failing patch.
+
+[Read the field journal or give it to another LLM for review](journal/2026-12-10-rust-repair-experiment.md). It includes the three cases, the missing-dependency replay, the limits of the evidence, and a reviewer prompt that needs no chat history.
