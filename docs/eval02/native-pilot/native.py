@@ -106,6 +106,9 @@ def run_box(argv, source, state, *, target=None, product=None, seconds=180):
         product and Path(product).name == "parseltongue"
     ):
         profile += '(allow file-read* file-write* (regex #"^/private/tmp/cbm-search-[A-Za-z0-9]+(/.*)?$"))'
+    if product and Path(product).name == "parseltongue":
+        # rust-analyzer drops its proc-macro helper by signalling and reaping its own child.
+        profile += "(allow signal (target children))"
     start = time.monotonic()
     with subprocess.Popen(
         ["/usr/bin/sandbox-exec", "-p", profile, *map(str, argv)],
