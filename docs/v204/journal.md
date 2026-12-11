@@ -73,3 +73,17 @@ flowchart LR
   - Synced `docs/parseltongue-sop/SOP.md` to lead with the 4-command interface and unified unconditional schema.
 - **Next Steps:** Checkpoint 3 — Fix Fixtures 1 & 2 (vendor clean Fixture 1 + build multi-feature/trait/proc-macro Fixture 2), add Fixture 3 v2.0.4 golden checks, and run E2E CLI + benchmark verification.
 
+
+---
+
+## Spec & Rubber-Duck Checkpoint (`a01-v204-executable-specs.md`)
+
+- **Action:** Paused Checkpoint 3 implementation to run a live rubber-duck audit against `rustc 1.100` THIR/MIR + `rust-analyzer 1.100` LSIF + `codebase-memory-mcp` (`3,324` nodes, `7,696` edges) and draft formal executable specifications (`REQ-RUST-230.1` – `REQ-RUST-238.1`).
+- **5 Real Bugs Caught by Rubber-Ducking:**
+  1. `rustc` THIR emits `{impl#N}` and MIR emits `<impl at file:line:col>` (not `<impl Trait for Type>`), requiring `line_end` span-containment joins in `v2_trait_impls` and `execute_unified_symbol_inspect` + `rustc_thir_macro_impl` classification.
+  2. `v2_workspace_files.package_name` was empty `""` instead of mapped from `cargo metadata`.
+  3. `inactive_code_files` showed false positives under `--features` because RA diagnostics run with default features.
+  4. `v2_index_metadata` needed `(features_csv, indexed_packages_csv)` composite key for `--package` shards.
+  5. `stage_timings_ms` needed all 6 fields (`rustc_ms`, `ra_lsif_ms`, `ra_diag_ms`, `cbm_ms`, `duckdb_write_ms`, `total_ms`).
+- **Status:** Awaiting user review/approval of `docs/v204/a01-v204-executable-specs.md` before applying the 5 fixes and finishing Checkpoint 3.
+
