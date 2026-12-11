@@ -1,7 +1,7 @@
 # Parseltongue v2.0.6 Backlog
 
 ## Implemented in v2.0.6
-- [x] **Persistent Seconds-Based Index Cooldown Config** (<ref_file file="/home/ubuntu/repos/parseltongue-rust-LLM-companion/docs/v206/a01-index-config-executable-specs.md"/>, commit `67ff01fc5`): `DEFAULT_INDEX_COOLDOWN_SECS = 300`, `parseltongue config [--cooldown-secs <SECS>] [DIR]`, `.parseltongue/config.json`, strict CLI > config > 300s precedence.
+- [x] **Persistent Seconds-Based Index Cooldown Config** ([`a01-index-config-executable-specs.md`](./a01-index-config-executable-specs.md), commit `67ff01fc5`): `DEFAULT_INDEX_COOLDOWN_SECS = 300`, `parseltongue config [--cooldown-secs <SECS>] [DIR]`, `.parseltongue/config.json`, strict CLI > config > 300s precedence.
 
 ---
 
