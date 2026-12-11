@@ -62,9 +62,10 @@ Shown below for `--features audit,serde_mode` (with default-feature differences 
 
 | crate_name | file_path | line_start | severity | code | message | evidence_source |
 |---|---|---|---|---|---|---|
-| `codec-core` | `codec-core/src/lib.rs` | 4 | `hint` | `inactive-code` | `code is inactive due to #[cfg] directives: serde_mode is disabled` | `rust_analyzer` |
-| `codec-core` | `codec-core/src/lib.rs` | 47 | `hint` | `inactive-code` | `code is inactive due to #[cfg] directives: audit is disabled` | `rust_analyzer` |
-| `codec-core` | `codec-core/src/lib.rs` | 71 | `hint` | `inactive-code` | `code is inactive due to #[cfg] directives: audit is disabled` | `rust_analyzer` |
+| `codec-core` | `codec-core/src/lib.rs` | 4 | `weak_warning` | `RaLint("inactive_code", WeakWarning)` | `code is inactive due to #[cfg] directives: serde_mode is disabled` | `rust_analyzer` |
+| `codec-core` | `codec-core/src/lib.rs` | 47 | `weak_warning` | `RaLint("inactive_code", WeakWarning)` | `code is inactive due to #[cfg] directives: audit is disabled` | `rust_analyzer` |
+| `codec-core` | `codec-core/src/lib.rs` | 71 | `weak_warning` | `RaLint("inactive_code", WeakWarning)` | `code is inactive due to #[cfg] directives: audit is disabled` | `rust_analyzer` |
+| `codec-core` | `codec-core/tests/smoke.rs` | 3 | `weak_warning` | `RaLint("inactive_code", WeakWarning)` | `code is inactive due to #[cfg] directives: audit is disabled` | `rust_analyzer` |
 
 *(On a broken mid-edit repo with `E0382` / `E0053`, `v2_diagnostics` additionally persists `evidence_source = 'rustc'` error rows even if all targets fail compilation.)*
 

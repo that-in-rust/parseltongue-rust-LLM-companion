@@ -2,7 +2,7 @@
 
 Source: [`mini-redis/`](./mini-redis/) (20 `src/*.rs` files, 3,384 frozen L1+L2 oracle rows in [`expected-dataset/`](./expected-dataset/)).
 
-## Table 1: `v2_edges` (3,384 total frozen rows; views `v2_call_edges` = 2,902, `v2_mir_control_flow` = 482)
+## Table 1: `v2_edges` (2,564 default-build rows; 3,384 full multi-target/feature frozen oracle rows: `v2_call_edges` = 2,902, `v2_mir_control_flow` = 482)
 
 | build_config | features_csv | crate_name | owner | relation | target_short | file_path | line_start | evidence_source |
 |---|---|---|---|---|---|---|---|---|
