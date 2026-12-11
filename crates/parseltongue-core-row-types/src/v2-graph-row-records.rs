@@ -417,3 +417,20 @@ pub struct CliGuidancePayload {
     pub sop_reminder: String,
     pub example_queries: Vec<String>,
 }
+
+/// Default routine re-index cooldown in seconds (`REQ-RUST-247.1`).
+pub const DEFAULT_INDEX_COOLDOWN_SECS: u64 = 300;
+
+/// Per-repository persistent indexing configuration stored at `.parseltongue/config.json` (`REQ-RUST-247.1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2WorkspaceIndexConfig {
+    pub cooldown_secs: u64,
+}
+
+impl Default for V2WorkspaceIndexConfig {
+    fn default() -> Self {
+        Self {
+            cooldown_secs: DEFAULT_INDEX_COOLDOWN_SECS,
+        }
+    }
+}

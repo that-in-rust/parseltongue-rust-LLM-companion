@@ -8,6 +8,7 @@
       "repo": "tokio-rs/tokio",
       "source": "multi-swe-bench:rust/tokio-rs__tokio_dataset.jsonl",
       "cargo_features": ["full"],
+      "test_args": ["--manifest-path", "tokio/Cargo.toml", "--features", "full", "--test", "coop_budget", "--test", "macros_select"],
       "differentiation_signals": ["multi_file(4)", "cfg_gate", "trait_impl", "drop_or_guard", "macro_or_derive", "dyn_or_async", "hidden_files(3/4)"],
       "why_hard_for_grep_and_cbm": "Proc-macro select! expansion + #[cfg] + Future/Poll budget paths invisible to literal grep and tree-sitter."
     },
@@ -17,6 +18,7 @@
       "repo": "tokio-rs/tracing",
       "source": "multi-swe-bench:rust/tokio-rs__tracing_dataset.jsonl",
       "cargo_features": ["std"],
+      "test_args": ["-p", "tracing-core", "--features", "std", "--test", "dispatch", "--test", "global_dispatch"],
       "differentiation_signals": ["multi_file(5)", "cfg_gate", "drop_or_guard", "hidden_files(5/5)"],
       "why_hard_for_grep_and_cbm": "Cross-crate Dispatch ref ripple + #[cfg] + Drop/guard spans across 5 files not named in the issue."
     },
@@ -26,6 +28,7 @@
       "repo": "tokio-rs/tracing",
       "source": "rustbench.parquet",
       "cargo_features": ["std"],
+      "test_args": ["-p", "tracing", "--features", "std", "--test", "span"],
       "differentiation_signals": ["multi_file(5)", "cfg_gate", "trait_impl", "drop_or_guard", "macro_or_derive"],
       "why_hard_for_grep_and_cbm": "Non-contextual span enter/leave with Entered guard Drop semantics and trait impls across 5 files."
     },
@@ -35,26 +38,29 @@
       "repo": "tokio-rs/tokio",
       "source": "multi-swe-bench:rust/tokio-rs__tokio_dataset.jsonl",
       "cargo_features": ["full"],
+      "test_args": ["--manifest-path", "tokio/Cargo.toml", "--features", "full", "--test", "io_async_fd", "--test", "io_panic"],
       "differentiation_signals": ["multi_file(4)", "trait_impl", "drop_or_guard", "macro_or_derive", "dyn_or_async", "hidden_files(4/4)"],
       "why_hard_for_grep_and_cbm": "AsyncFd::new error ownership + implicit_try (?) + Drop/guard + Pin/Future across 4 hidden files."
     },
     {
-      "slug": "serde-2709",
-      "instance_id": "serde-rs__serde-2709",
-      "repo": "serde-rs/serde",
-      "source": "multi-swe-bench:rust/serde-rs__serde_dataset.jsonl",
-      "cargo_features": ["std", "derive"],
-      "differentiation_signals": ["multi_file(4)", "cfg_gate", "trait_impl", "macro_or_derive", "hidden_files(4/4)"],
-      "why_hard_for_grep_and_cbm": "Serialize/Deserialize for Saturating<T> across #[cfg(feature)] / no_std and macro-generated trait impls."
+      "slug": "tracing-1017",
+      "instance_id": "tokio-rs__tracing-1017",
+      "repo": "tokio-rs/tracing",
+      "source": "multi-swe-bench:rust/tokio-rs__tracing_dataset.jsonl",
+      "cargo_features": ["std"],
+      "test_args": ["-p", "tracing-core", "--features", "std", "--test", "dispatch", "--test", "global_dispatch"],
+      "differentiation_signals": ["multi_file(11)", "cfg_gate", "trait_impl", "drop_or_guard", "macro_or_derive"],
+      "why_hard_for_grep_and_cbm": "Remove mandatory liballoc dependency under no_std across 11 files with #[cfg(feature = \"alloc\")] gates, trait impls, and Drop guards."
     },
     {
-      "slug": "boa-667",
-      "instance_id": "boa-dev__boa-667",
-      "repo": "boa-dev/boa",
-      "source": "rustbench.parquet",
-      "cargo_features": [],
-      "differentiation_signals": ["multi_file(10)", "cfg_gate", "trait_impl", "macro_or_derive", "hidden_files(6/10)"],
-      "why_hard_for_grep_and_cbm": "Live RefCell borrow/guard held across self-mutating call (live_guard_at_call / implicit_drop) across 10 files."
+      "slug": "clap-3455",
+      "instance_id": "clap-rs__clap-3455",
+      "repo": "clap-rs/clap",
+      "source": "multi-swe-bench:rust/clap-rs__clap_dataset.jsonl",
+      "cargo_features": ["derive"],
+      "test_args": ["--features", "derive", "--test", "builder", "app_settings"],
+      "differentiation_signals": ["multi_file(11)", "cfg_gate", "trait_impl", "macro_or_derive"],
+      "why_hard_for_grep_and_cbm": "ArgRequiredElseHelp vs SubcommandRequiredElseHelp propagation across 11 builder/parser/derive files with #[cfg] gates and macros."
     }
   ]
 }

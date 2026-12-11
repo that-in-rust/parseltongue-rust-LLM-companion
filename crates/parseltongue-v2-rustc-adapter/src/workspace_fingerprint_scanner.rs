@@ -278,3 +278,63 @@ pub fn evaluate_reindex_cooldown_gate(
         }
     }
 }
+
+/// Pure precedence resolver for effective routine re-index cooldown in seconds (`REQ-RUST-248.1`):
+/// explicit CLI flag > persisted `.parseltongue/config.json` > `DEFAULT_INDEX_COOLDOWN_SECS` (300s).
+pub fn resolve_effective_cooldown_secs(
+    cli_override: Option<u64>,
+    persisted: Option<&parseltongue_core_row_types::V2WorkspaceIndexConfig>,
+) -> u64 {
+    cli_override
+        .or_else(|| persisted.map(|cfg| cfg.cooldown_secs))
+        .unwrap_or(parseltongue_core_row_types::DEFAULT_INDEX_COOLDOWN_SECS)
+}
+
+/// Read `<workspace_root>/.parseltongue/config.json` if present (`REQ-RUST-247.1`).
+pub fn read_workspace_index_config(
+    workspace_root: &Path,
+) -> Result<Option<parseltongue_core_row_types::V2WorkspaceIndexConfig>, String> {
+    let path = workspace_root.join(".parseltongue").join("config.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("malformed config JSON in {}: {err}", path.display()))?;
+    let cooldown_secs = val
+        .get("cooldown_secs")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("missing or invalid `cooldown_secs` in {}", path.display()))?;
+    Ok(Some(parseltongue_core_row_types::V2WorkspaceIndexConfig {
+        cooldown_secs,
+    }))
+}
+
+/// Atomically persist `<workspace_root>/.parseltongue/config.json` (`REQ-RUST-247.1`).
+pub fn write_workspace_index_config(
+    workspace_root: &Path,
+    config: &parseltongue_core_row_types::V2WorkspaceIndexConfig,
+) -> Result<std::path::PathBuf, String> {
+    let dir = workspace_root.join(".parseltongue");
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("failed creating {}: {err}", dir.display()))?;
+    let gitignore = dir.join(".gitignore");
+    if !gitignore.exists() {
+        std::fs::write(&gitignore, "*\n")
+            .map_err(|err| format!("failed writing {}: {err}", gitignore.display()))?;
+    }
+    let path = dir.join("config.json");
+    let tmp = dir.join(".config.json.tmp");
+    let body = serde_json::to_string_pretty(&serde_json::json!({
+        "cooldown_secs": config.cooldown_secs,
+    }))
+    .map_err(|err| format!("failed serializing config: {err}"))?;
+    std::fs::write(&tmp, format!("{body}\n"))
+        .map_err(|err| format!("failed writing {}: {err}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed committing {}: {err}", path.display()));
+    }
+    Ok(path)
+}

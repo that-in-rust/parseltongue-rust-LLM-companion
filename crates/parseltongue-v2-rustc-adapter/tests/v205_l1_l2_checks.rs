@@ -170,3 +170,46 @@ fn test_normalize_ra_diagnostic_source() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0].evidence_source, EVIDENCE_SOURCE_RUST_ANALYZER);
 }
+
+#[test]
+fn test_resolve_cooldown_precedence_default() {
+    use parseltongue_core_row_types::{DEFAULT_INDEX_COOLDOWN_SECS, V2WorkspaceIndexConfig};
+    use parseltongue_v2_rustc_adapter::resolve_effective_cooldown_secs;
+
+    assert_eq!(DEFAULT_INDEX_COOLDOWN_SECS, 300);
+    assert_eq!(V2WorkspaceIndexConfig::default().cooldown_secs, 300);
+    assert_eq!(resolve_effective_cooldown_secs(None, None), 300);
+    let persisted = V2WorkspaceIndexConfig { cooldown_secs: 1 };
+    assert_eq!(resolve_effective_cooldown_secs(None, Some(&persisted)), 1);
+    assert_eq!(
+        resolve_effective_cooldown_secs(Some(45), Some(&persisted)),
+        45
+    );
+}
+
+#[test]
+fn test_persist_workspace_cooldown_config() {
+    use parseltongue_core_row_types::V2WorkspaceIndexConfig;
+    use parseltongue_v2_rustc_adapter::{
+        read_workspace_index_config, write_workspace_index_config,
+    };
+
+    let tmp = std::env::temp_dir().join("pt-v206-config-roundtrip");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    assert_eq!(read_workspace_index_config(&tmp).expect("read empty"), None);
+    let saved_path =
+        write_workspace_index_config(&tmp, &V2WorkspaceIndexConfig { cooldown_secs: 1 })
+            .expect("write config");
+    assert!(saved_path.ends_with(".parseltongue/config.json"));
+    assert_eq!(
+        read_workspace_index_config(&tmp).expect("read persisted"),
+        Some(V2WorkspaceIndexConfig { cooldown_secs: 1 })
+    );
+
+    std::fs::write(&saved_path, "{broken json").expect("corrupt");
+    assert!(read_workspace_index_config(&tmp).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

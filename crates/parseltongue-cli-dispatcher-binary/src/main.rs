@@ -5,8 +5,9 @@
 )]
 
 use parseltongue_core_row_types::{
-    BuildConfigIdentityKey, SnapshotFreshnessState, V2CooldownEvaluationResult,
-    V2IndexMetadataRecord, V2RaOverlayExtractionResult, V2SymbolLookupRequest,
+    BuildConfigIdentityKey, DEFAULT_INDEX_COOLDOWN_SECS, SnapshotFreshnessState,
+    V2CooldownEvaluationResult, V2IndexMetadataRecord, V2RaOverlayExtractionResult,
+    V2SymbolLookupRequest, V2WorkspaceIndexConfig,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
@@ -19,8 +20,9 @@ use parseltongue_v2_rustc_adapter::{
     execute_trait_impl_audit, execute_unified_symbol_inspect, extract_workspace_ra_diagnostics,
     filter_workspace_only_edges, inspect_database_schema_summary, is_pure_reexport_barrel_file,
     materialize_workspace_trait_impls, merge_zero_call_macro_impls, read_current_rustc_version,
-    read_optional_git_revision, read_snapshot_index_metadata, resolve_vendor_binary,
-    resolve_vendor_binary_detailed, third_party_licenses_text, validate_cbm_tool_name,
+    read_optional_git_revision, read_snapshot_index_metadata, read_workspace_index_config,
+    resolve_effective_cooldown_secs, resolve_vendor_binary, resolve_vendor_binary_detailed,
+    third_party_licenses_text, validate_cbm_tool_name, write_workspace_index_config,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -43,9 +45,10 @@ fn usage_text() -> String {
         "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
 Usage:
-  parseltongue index [DIR] [--features F1,F2] [--all-features] [--package PKG] [--cooldown-secs 180] [--force]
+  parseltongue index [DIR] [--features F1,F2] [--all-features] [--package PKG] [--cooldown-secs 300] [--force] [--no-hints]
                                                 Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <DIR>/.parseltongue/graph.duckdb
-  parseltongue reindex [DIR] [FLAGS...]         Manual immediate rebuild (bypasses 3-minute cooldown)
+  parseltongue reindex [DIR] [FLAGS...]         Manual immediate rebuild (bypasses cooldown)
+  parseltongue config [--cooldown-secs N] [DIR] Show or persist per-repo index settings in <DIR>/.parseltongue/config.json (default cooldown: 300s)
   parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR]
                                                 One-shot offline context card (defs, verified/structural impls, calls, MIR hazards, cfg, diagnostics)
   parseltongue cbm <TOOL> <ARGS...>             Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
@@ -220,7 +223,7 @@ struct ParsedIndexArgs {
     packages: Vec<String>,
     force: bool,
     ra_timeout_secs: u64,
-    cooldown_secs: u64,
+    cooldown_secs: Option<u64>,
     no_hints: bool,
 }
 
@@ -241,7 +244,7 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
     let mut packages: Vec<String> = Vec::new();
     let mut force = force_default;
     let mut ra_timeout_secs: u64 = 60;
-    let mut cooldown_secs: u64 = 180;
+    let mut cooldown_secs: Option<u64> = None;
     let mut no_hints = false;
     let mut i = 0;
     while i < args.len() {
@@ -286,9 +289,10 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
                 let Some(val) = args.get(i + 1) else {
                     return Err("missing value for --cooldown-secs".to_string());
                 };
-                cooldown_secs = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --cooldown-secs value: {val}"))?;
+                cooldown_secs = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --cooldown-secs value: {val}"))?,
+                );
                 i += 2;
             }
             "--no-hints" => {
@@ -346,7 +350,9 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let packages = parsed.packages;
     let force = parsed.force;
     let ra_timeout_secs = parsed.ra_timeout_secs;
-    let cooldown_secs = parsed.cooldown_secs;
+    let persisted_config = read_workspace_index_config(&workspace_root).ok().flatten();
+    let cooldown_secs =
+        resolve_effective_cooldown_secs(parsed.cooldown_secs, persisted_config.as_ref());
     let no_hints = parsed.no_hints;
     if !workspace_root.exists() {
         let _ = writeln!(
@@ -1337,6 +1343,96 @@ fn run_sop_command(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_config_command(args: &[String]) -> ExitCode {
+    let mut set_cooldown_secs: Option<u64> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cooldown-secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(io::stderr(), "missing value for --cooldown-secs");
+                    return ExitCode::from(2);
+                };
+                let Ok(parsed) = val.parse::<u64>() else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "invalid --cooldown-secs value (must be non-negative integer seconds): {val}"
+                    );
+                    return ExitCode::from(2);
+                };
+                set_cooldown_secs = Some(parsed);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                let _ = writeln!(io::stderr(), "unknown option for config: {other}");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if dir.is_some() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "unexpected extra argument for config: {positional}"
+                    );
+                    return ExitCode::from(2);
+                }
+                dir = Some(PathBuf::from(positional));
+                i += 1;
+            }
+        }
+    }
+    let workspace_root = dir.unwrap_or_else(|| PathBuf::from("."));
+    if !workspace_root.exists() {
+        let _ = writeln!(
+            io::stderr(),
+            "workspace directory not found: {}",
+            workspace_root.display()
+        );
+        return ExitCode::from(3);
+    }
+    if let Some(secs) = set_cooldown_secs {
+        let cfg = V2WorkspaceIndexConfig {
+            cooldown_secs: secs,
+        };
+        match write_workspace_index_config(&workspace_root, &cfg) {
+            Ok(path) => {
+                write_json_response(json!({
+                    "config_path": path.display().to_string(),
+                    "cooldown_secs": cfg.cooldown_secs,
+                    "source": "config_file",
+                }));
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                return ExitCode::from(4);
+            }
+        }
+    }
+    match read_workspace_index_config(&workspace_root) {
+        Ok(Some(cfg)) => {
+            write_json_response(json!({
+                "config_path": workspace_root.join(".parseltongue").join("config.json").display().to_string(),
+                "cooldown_secs": cfg.cooldown_secs,
+                "source": "config_file",
+            }));
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            write_json_response(json!({
+                "config_path": workspace_root.join(".parseltongue").join("config.json").display().to_string(),
+                "cooldown_secs": DEFAULT_INDEX_COOLDOWN_SECS,
+                "source": "default",
+            }));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            ExitCode::from(4)
+        }
+    }
+}
+
 fn dispatch(args: &[String]) -> ExitCode {
     let Some(cmd) = args.first().map(String::as_str) else {
         let _ = write!(io::stderr(), "{}", usage_text());
@@ -1358,6 +1454,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         "sop" => run_sop_command(&args[1..]),
         "index" => run_index_command(&args[1..], false),
         "reindex" => run_index_command(&args[1..], true),
+        "config" => run_config_command(&args[1..]),
         "inspect" => run_inspect_command(&args[1..]),
         "lookup" => run_lookup_command(&args[1..]),
         "impls" => run_impls_command(&args[1..]),

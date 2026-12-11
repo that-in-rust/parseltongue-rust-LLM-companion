@@ -266,3 +266,53 @@ fn test_fixture3_excludes_barrel_files_inactive() {
         "expected >= 4 executable SQL queries in SOP.md, ran {executed}"
     );
 }
+
+#[test]
+fn test_cli_config_sets_cooldown_seconds() {
+    let tmp = std::env::temp_dir().join("pt-v206-cli-config");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    // Default config reports 300 seconds
+    let (ok, stdout, stderr) = run_pt(&["config", tmp.to_str().expect("utf8")], &tmp);
+    assert!(ok, "config default failed: {stderr}");
+    let j: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(j["cooldown_secs"].as_u64(), Some(300));
+    assert_eq!(j["source"].as_str(), Some("default"));
+
+    // Persist cooldown_secs = 1 (immediate reindex on code change)
+    let (ok, stdout, stderr) = run_pt(
+        &[
+            "config",
+            "--cooldown-secs",
+            "1",
+            tmp.to_str().expect("utf8"),
+        ],
+        &tmp,
+    );
+    assert!(ok, "config set failed: {stderr}");
+    let j2: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(j2["cooldown_secs"].as_u64(), Some(1));
+    assert_eq!(j2["source"].as_str(), Some("config_file"));
+
+    // Subsequent read reflects persisted value
+    let (ok, stdout, stderr) = run_pt(&["config", tmp.to_str().expect("utf8")], &tmp);
+    assert!(ok, "config readback failed: {stderr}");
+    let j3: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(j3["cooldown_secs"].as_u64(), Some(1));
+    assert_eq!(j3["source"].as_str(), Some("config_file"));
+
+    // Invalid value fails with non-zero exit and preserves persisted file
+    let (ok_bad, _, _) = run_pt(
+        &[
+            "config",
+            "--cooldown-secs",
+            "-5",
+            tmp.to_str().expect("utf8"),
+        ],
+        &tmp,
+    );
+    assert!(!ok_bad, "negative cooldown must fail");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

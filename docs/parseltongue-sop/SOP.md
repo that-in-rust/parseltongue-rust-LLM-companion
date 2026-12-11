@@ -75,8 +75,9 @@ Run `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] .` for the primary symb
 ## 3. CLI Reference
 
 ```bash
-parseltongue index [DIR] [--features F1,F2] [--package P] [--force] [--no-hints]
+parseltongue index [DIR] [--features F1,F2] [--package P] [--cooldown-secs N] [--force] [--no-hints]
 parseltongue reindex [DIR] [--features F1,F2] [--package P] [--no-hints]
+parseltongue config [--cooldown-secs N] [DIR]
 parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR] [--no-hints]
 parseltongue sql "<READ_ONLY_SELECT>" [DIR] [--no-hints]
 parseltongue schema [DIR]
