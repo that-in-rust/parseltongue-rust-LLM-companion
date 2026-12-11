@@ -1,177 +1,352 @@
-# Parseltongue v2.0.1
+# Parseltongue
 
-**Parseltongue is the Rust compiler-grounded sidekick to [Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp).**
+**The Rust compiler layer for [Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp).**
 
-Codebase Memory MCP is an outstanding multi-language agentic code graph for repository mapping, search, architecture views, and change detection. Parseltongue bundles it with `rustc` THIR/MIR extraction, `rust-analyzer` broken-code fallback, and DuckDB into **one single binary** (macOS & Linux) so Rust systems programmers and coding agents get both broad repository navigation and compiler-proven Rust semantics.
+AI coding agents work better when they have a map of the code. Codebase Memory builds that map. Parseltongue adds what only the Rust compiler knows, and ships with Codebase Memory inside, in one binary.
 
-- **Who it is for:** Rust systems programmers and coding agents (Claude Code, Codex, Devin, Cursor) working on real workspaces where `#[cfg]` gates, implicit `?` conversions, held lock guards, panic unwind drops, and `dyn Trait` dispatch matter.
-- **Why one binary:** Zero companion install steps — `codebase-memory-mcp`, `rust-analyzer`, and DuckDB are embedded inside `parseltongue` and unpacked atomically on first run.
-- **Proven at scale (`v2.0.1`):** **20 / 20** real Rust repositories (`114,597` edges, `0` failures, `0` external macro leaks, `0` NULL byte ranges) and **6 / 6** deliberate code-breakage/deletion mutations degraded gracefully without corrupting DuckDB.
+> **Note.** Version v2.0.3, with v2.0.4 work in progress on `main`. Built during my AI residency at Lossfunk. You do not need to know Rust to read this page.
+
+**The story in four lines**
+
+| | |
+|---|---|
+| **Situation** | AI agents now edit large codebases. To do it well they need a map of the code. |
+| **Complication** | In Rust, part of what a program does is decided by the compiler and never written in the source. A map made from source cannot show it. |
+| **Question** | Can we hand agents the compiler's own answers, without making them run the compiler every time they have a question? |
+| **Answer** | Parseltongue: ask the compiler once, store its answers in a small database next to the Codebase Memory map. |
 
 ---
 
-## Architecture: How the Sidekick Works
+## 1. Situation: agents need a map
+
+An AI agent that fixes a bug does not read the whole codebase. It looks things up. The better its lookups, the fewer files it reads and the fewer wrong edits it makes.
+
+There are three levels of lookup:
 
 ```text
-                    Rust Systems Programmer / Coding Agent
-                                      |
-                        +-------------+-------------+
-                        |   parseltongue (1 binary) |
-                        +-------------+-------------+
-                                      |
-              +-----------------------+-----------------------+
-              |                                               |
-              v                                               v
-   +---------------------+                       +-------------------------+
-   |  parseltongue cbm   |                       |   parseltongue index    |
-   | (Embedded CBM MCP)  |                       |  (Concurrent w/ CBM)    |
-   +----------+----------+                       +------------+------------+
-              |                                               |
-              v                                               v
-   Broad multi-language                          +-------------------------+
-   repo map, search,                             |   rustc THIR + MIR      |
-   architecture, AST                             |  (per Cargo target ID)  |
-   candidate call graph                          +-----+--------------+----+
-                                                       |              |
-                                                  compiles       compile error
-                                                       |              |
-                                                       v              v
-                                              Exact L1 + L2     Embedded rust-analyzer
-                                              (calls, ?, drop,  (ra-hir + exact byte
-                                               guards, vtable)   ranges + diagnostics)
-                                                       |              |
-                                                       +------+-------+
-                                                              |
-                                                              v
-                                               <DIR>/.parseltongue/graph.duckdb
-                                                  (prior-build preserved on
-                                                   corrupted Cargo.toml)
-                                                              |
-                                                              v
-                                               parseltongue sql "<QUERY>" [DIR]
-                                               parseltongue schema [DIR]
+  Level 1: grep                Level 2: a code graph          Level 3: the compiler
+  finds TEXT                   knows STRUCTURE                knows WHAT GOT BUILT
+  "where is this word?"        "how is the code wired?"       "what will this build do?"
 ```
+
+### Codebase Memory: the best map we know of
+
+[Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp) (CBM for short) is the tool that made Level 2 practical for agents. It reads a repository and turns it into a graph: every file, function and type becomes a dot, and every "calls", "defines" or "imports" becomes an arrow. An agent can then ask "who calls this?" and get the answer from the graph, instead of opening twenty files.
+
+What makes it excellent:
+
+- **It works on almost anything.** Its README lists 165 languages and file formats.
+- **It is fast and local.** A single native program written in C. No server, no API key, your code never leaves your machine.
+- **It remembers.** The graph is saved, so the agent does not rebuild its understanding in every session.
+- **It is built for agents.** 17 tools exposed through the Model Context Protocol (MCP), the standard way agents talk to tools.
+
+Parseltongue exists because CBM is this good. We did not want to build another map. We wanted to add one layer to the best one.
 
 ---
 
-## Where Codebase Memory MCP reaches vs. where Parseltongue reaches
+## 2. Complication: in Rust, the source is not the whole program
 
-### 1. Feature-gated builds (`#[cfg(feature = "...")]`)
+Rust is a language used for systems that must not fail: browsers, databases, operating systems. To make that possible, the Rust compiler does a lot of work on the programmer's behalf. Two examples matter here:
+
+- **Build switches.** Rust code can be marked "only include this when a switch is on". The same source file produces different programs depending on the switches.
+- **Inserted code.** The compiler adds steps the programmer never typed, such as releasing a lock when a function ends.
+
+A map drawn from source text cannot show either. Here is the smallest example we could find.
+
+### One tiny program
+
+A pager. When something breaks at night it either wakes a person up, or just writes a log line. A switch called `live`, chosen when the program is built, decides which.
 
 ```rust
-// docs/fixtures/pager/src/main.rs
 fn alert() {
-    #[cfg(feature = "live")]
-    page();
-    #[cfg(not(feature = "live"))]
-    log_only();
+    #[cfg(feature = "live")]        // keep the next line only when the switch is ON
+    page();                         // wake someone up
+    #[cfg(not(feature = "live"))]   // keep the next line only when the switch is OFF
+    log_only();                     // just write a log line
 }
 ```
 
+The question an engineer or agent needs answered: **"In the build we are shipping, does `alert` wake anyone up?"**
+
+### Three tools, three answers
+
 ```text
-Codebase Memory MCP (AST)       Parseltongue (rustc THIR -> DuckDB)
--------------------------       -----------------------------------
-alert ──> page                  default:pager:bin:pager  =>  alert ──> log_only
-      └──> log_only             live:pager:bin:pager     =>  alert ──> page
-(both candidate calls)          (exact compiled-in vs compiled-out truth)
+grep "page\|log_only"           finds text
+------------------------------------------------------------
+  5:    page();
+  7:    log_only();
+  "Both words appear inside alert."
+
+
+Codebase Memory (CBM)           understands structure
+------------------------------------------------------------
+  alert ──> page
+        └─> log_only
+  "alert is a function. It can call these two functions."
+
+
+Parseltongue                    asks the Rust compiler
+------------------------------------------------------------
+  switch OFF (default):   alert ──> log_only
+  switch ON  (live):      alert ──> page
+  "In each build, alert calls exactly one. Here is which."
 ```
 
-### 2. Implicit `?`, held lock guards, and panic unwind drops
+```mermaid
+flowchart LR
+    subgraph PT["Parseltongue: asks the compiler"]
+        A2["alert<br/>switch OFF"] --> L2[log_only]
+        A3["alert<br/>switch ON"] --> P3[page]
+    end
+    subgraph CBM["Codebase Memory: reads the source"]
+        A1[alert] --> P1[page]
+        A1 --> L1[log_only]
+    end
+```
+
+> **Note.** Nobody is wrong. grep is right that both words are there. CBM is right that both calls are in the source, and it tells you they are calls between functions, which grep cannot. Parseltongue adds the last fact: which one is in the program you ship.
+
+### What the stored data looks like
+
+Both tools save what they learn as rows. These are the real rows for the pager program.
+
+**Codebase Memory stores things and arrows between them.**
+
+```text
+THINGS (nodes)                               ARROWS (edges)
+kind       name       file         lines     from      relation   to
+--------   --------   ----------   -----     -------   --------   --------
+Function   main       src/main.rs  1-1       main.rs   DEFINES    alert
+Function   alert      src/main.rs  3-8       main      CALLS      alert
+Function   page       src/main.rs  10-10     alert     CALLS      page
+Function   log_only   src/main.rs  11-11     alert     CALLS      log_only
+```
+
+Read it as: "there is a function called `alert` on lines 3 to 8, and it calls `page` and `log_only`". CBM stored 18 things and 20 arrows for this tiny project, including the files, the folder and the settings in `Cargo.toml`. Four of each are shown.
+
+**Parseltongue stores one row per call the compiler actually kept, per build.**
+
+```text
+build     caller   calls      file         line   proof
+-------   ------   --------   ----------   ----   ----------
+default   main     alert      src/main.rs  1      rustc_thir
+default   alert    log_only   src/main.rs  7      rustc_thir
+live      main     alert      src/main.rs  1      rustc_thir
+live      alert    page       src/main.rs  5      rustc_thir
+```
+
+Read it as: "in the `live` build, `alert` calls `page` on line 5, and the Rust compiler is the witness". These are all four rows in the database. Column names are shortened here; the real ones are `build_config`, `owner_short`, `target_short`, `file_path`, `line_start`, `evidence_source`.
+
+> **Notes.**
+> - The two extra columns are the whole idea: **build** (which program is this true for) and **proof** (who says so).
+> - `rustc_thir` means the row came from the Rust compiler after it resolved every name and type.
+> - CBM's rows are broader: files, folders, settings, any language. Parseltongue's rows are narrower and deeper: Rust only, checked by the compiler.
+
+---
+
+## 3. Question
+
+The compiler already knows all of this. But asking it is slow, it has to be asked again for every question, and it answers nothing when the code is half-edited and does not compile.
+
+**Can we give agents the compiler's answers as rows they can look up instantly, next to the CBM map they already use?**
+
+---
+
+## 4. Answer: Parseltongue
+
+```mermaid
+flowchart TD
+    U["Coding agent or Rust programmer"] --> B["parseltongue<br/>one binary"]
+    B --> I["parseltongue index"]
+    I --> C["Codebase Memory<br/>the map: files, functions, calls"]
+    I --> R["Rust compiler<br/>what was built, and what it inserted"]
+    I --> RA["rust-analyzer<br/>names, references, error messages"]
+    C --> CS[("CBM graph")]
+    R --> D[("graph.duckdb")]
+    RA --> D
+    CS --> Q1["parseltongue cbm ..."]
+    D --> Q2["parseltongue inspect / sql"]
+```
+
+> **Notes.**
+> - One command, `parseltongue index`, runs all three at the same time.
+> - CBM keeps its own graph. Parseltongue does not copy or change it. `parseltongue cbm ...` hands the command straight to CBM.
+> - rust-analyzer is the engine behind Rust support in code editors. It still works when the code does not compile, so it is the fallback.
+> - Everything is stored on your machine and can be queried without running the compiler again.
+
+### Which tool for which question
+
+```mermaid
+flowchart LR
+    Q{"What do I<br/>need to know?"}
+    Q -->|"Where is it? Who might call it?"| C["Codebase Memory"]
+    Q -->|"Which call is in this build?"| P1["Parseltongue<br/>inspect / sql"]
+    Q -->|"What happens that the source does not show?"| P2["Parseltongue<br/>compiler rows"]
+    Q -->|"Who implements this interface?"| P3["Parseltongue<br/>inspect"]
+    C --> T["Then: edit, and run the tests"]
+    P1 --> T
+    P2 --> T
+    P3 --> T
+```
+
+> **Note.** Start with CBM. Reach for Parseltongue when the answer depends on the build or on something the compiler inserted. Tests still decide whether the change is right.
+
+---
+
+## 5. Demo
+
+Two demos on tiny programs in this repository. Each takes about a minute. The output is what v2.0.3 printed, trimmed to the relevant columns.
+
+### Demo A: same function, different build, different call
+
+```sh
+cd docs/fixtures/pager
+
+parseltongue index .                    # the default build
+parseltongue index . --features live    # the build with the switch on
+
+# Ask Codebase Memory
+parseltongue cbm trace_path --project <cbm-project-name> \
+    --function-name alert --direction outbound --depth 1
+
+# Ask Parseltongue
+parseltongue sql "SELECT build_config, owner_short, target_short, evidence_source
+                  FROM v2_edges WHERE owner_short = 'alert' ORDER BY build_config" .
+```
+
+Codebase Memory:
+
+```text
+function: alert
+callees: 2
+  src.main.page
+  src.main.log_only
+```
+
+Parseltongue:
+
+```text
+build_config               owner   target     evidence_source
+default:pager:bin:pager    alert   log_only   rustc_thir
+live:pager:bin:pager       alert   page       rustc_thir
+```
+
+Running the program confirms it:
+
+```text
+cargo run                   prints  LOG ONLY
+cargo run --features live   prints  PAGE
+```
+
+> **Note.** `parseltongue index` prints the CBM project name as `cbm_project_name`.
+
+### Demo B: the unlock nobody wrote
+
+A worker takes a lock (a "one at a time" ticket), checks the job, and returns.
 
 ```rust
-fn update(mu: &Mutex<State>) -> Result<(), AppError> {
-    let mut guard = mu.lock()?; // hidden FromResidual::from_residual + MutexGuard
-    remote_io(&mut guard)?;     // guard is STILL LIVE across remote_io; unwind drops it
-    Ok(())
-}
+// docs/fixtures/one-slot/src/worker.rs
+pub fn run_job(slot: &Mutex<()>, valid: bool) -> &'static str {
+    let Ok(_ticket) = slot.try_lock() else {   // take the ticket
+        return "busy";
+    };
+    if !valid {
+        return "rejected";                     // leave early
+    }
+    "accepted"                                 // leave normally
+}                                              // line 11
 ```
+
+The word "unlock" does not appear in this file. So when is the ticket given back?
 
 ```text
-Codebase Memory MCP (AST)       Parseltongue (rustc MIR -> DuckDB)
--------------------------       ----------------------------------
-update ──> lock                 implicit_try            => ? -> FromResidual::from_residual
-       └──> remote_io           live_guard_at_call      => MutexGuard held across remote_io
-(explicit source calls)         unwind_cleanup / drop   => exact panic vs normal drop glue
-                                vtable_unsize           => exact dyn Trait coercion site
+grep "unlock"            no matches
+
+Codebase Memory          run_job: 0 callees
+                         (correct: the source contains no call to release the lock)
+
+Parseltongue             relation         owner     target       line
+                         implicit_drop    run_job   MutexGuard   11
+                         implicit_drop    run_job   MutexGuard   11
+                         unwind_cleanup   run_job   MutexGuard   11
 ```
 
-### 3. Mid-edit broken code & deleted files
-
-```rust
-fn handle_request(key: String) {
-    let moved = key.clone();
-    drop(moved);
-    let _bad = moved.len(); // E0382 use-after-move: rustc cannot compile
-}
+```sh
+cd docs/fixtures/one-slot
+parseltongue index .
+parseltongue sql "SELECT relation, owner_short, target_short, line_start
+                  FROM v2_edges
+                  WHERE relation IN ('implicit_drop','unwind_cleanup') AND target_short = 'MutexGuard'" .
 ```
 
-```text
-Code state                 Parseltongue behavior (never panics, never corrupts DB)
-------------------------   -------------------------------------------------------
-1. Clean Rust workspace    rustc THIR + MIR -> full L1 + L2 edges + exact byte ranges
-2. Syntax / E0382 / E0308  rustc fails -> embedded rust-analyzer (ra-hir + byte ranges)
-   / deleted fn / del file   + compiler diagnostics + level2_status = "unavailable"
-3. Corrupted Cargo.toml    Explicit exit 1 -> prior clean DuckDB snapshot preserved
-```
+> **Notes.**
+> - `MutexGuard` is the ticket. `implicit_drop` means "the compiler gives it back here". `unwind_cleanup` means "and also here if the program crashes mid-way".
+> - All three rows point at line 11, the closing brace. The compiler releases the lock on every way out of the function.
+> - This is the kind of fact behind real bugs: a lock held longer than the programmer thought.
 
 ---
 
-## CLI commands
+## 6. Commands
 
 ```sh
-parseltongue index [DIR] [--features F1,F2]   # Concurrent CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
-parseltongue cbm <ARGS...>                    # Verbatim passthrough to embedded Codebase Memory MCP CLI
-parseltongue schema [DIR]                     # Print DuckDB tables, columns, and distinct enum values
-parseltongue sql "<QUERY>" [DIR]              # Run read-only SQL against <DIR>/.parseltongue/graph.duckdb
-parseltongue sop                              # Read the built-in agent operating guide, even offline
+parseltongue index [DIR] [--features F1,F2]   # build the database (CBM + Rust compiler + rust-analyzer)
+parseltongue reindex [DIR]                    # rebuild it now, after an edit
+parseltongue inspect <SYMBOL_OR_FILE> [DIR]   # one summary: callers, calls per build, implementations, inserted code
+parseltongue sql "<QUERY>" [DIR]              # read-only SQL on the database
+parseltongue schema [DIR]                     # tables, columns and allowed values
+parseltongue cbm <ARGS...>                    # pass a command straight to Codebase Memory
+parseltongue sop                              # the built-in guide for coding agents
 ```
 
-Meta flags: `--help`, `--version` (truthful provenance: `embedded`, `cache:<path>`, `external:<path>`, or `missing`), `--licenses`.
-
-The [Parseltongue agent SOP](docs/parseltongue-sop/SOP.md) walks through choosing a command, checking build coverage, and verifying a finding. Every invocation points to `parseltongue sop` on stderr. The `index` and `sql` JSON responses also carry the command in `agent_sop`. Set `PARSELTONGUE_SOP=full` to receive the guide on stderr with each response. The `sop` command itself prints the guide once on stdout.
-
-### 60-Second Quickstart
+Build from source:
 
 ```sh
-parseltongue index docs/fixtures/pager
-parseltongue index docs/fixtures/pager --features live
-
-parseltongue sql \
-  "SELECT build_config, owner_short, target_short, relation FROM v2_edges WHERE owner_short = 'alert'" \
-  docs/fixtures/pager
-```
-
----
-
-## Verified v2.0.1 Field Results (20 Repositories + 6 Breakage Mutations)
-
-Tested with the standalone single binary (`codebase-memory-mcp v0.12.1` + `rust-analyzer 2026-12-07` + DuckDB embedded) in an isolated empty `HOME` with zero external companions installed:
-
-| Suite | Scope | Result | Compiler Edges | External Leaks / NULL Bytes |
-| --- | --- | --- | ---: | ---: |
-| **20 real Rust repositories** | `tokio` (`--features full`), `regex`, `ripgrep`, `serde`, `serde_json`, `hashbrown`, `bstr`, `memchr`, `flate2`, `bytes`, `anyhow`, `thiserror`, `log`, `semver`, `walkdir`, `same-file`, `ryu`, `itoa`, `one-slot`, `pager` | **20 / 20** `exit 0` (`0` failed targets, `20 / 20` CBM) | **114,597** | **0** leaks / **0** NULL bytes |
-| **6 breakage / deletion mutations** | Missing `;`, borrowck `E0382`, type `E0308`, deleted fn `E0425`, deleted `src/worker.rs`, corrupted `Cargo.toml` | **6 / 6** graceful (`M1`–`M5` `ra-hir` w/ 100% byte ranges; `M6` prior DB preserved) | `100%` readable | **0** DB corruptions |
-
-Selected large-repo highlights (warm single binary):
-- **`tokio`** (`feddb7f`, `--features full`): `7 / 7` targets in **`13.5 s`** -> `19,834` edges (`345` `implicit_try`, `3,701` MIR lifecycle)
-- **`ripgrep`** (`3e85c6c`): `10 / 10` targets in **`9.5 s`** -> `13,867` edges (`507` `implicit_try`, `3,224` MIR lifecycle)
-- **`serde`** (`0233d41`): `3 / 3` targets in **`8.5 s`** -> `32,440` edges (`53` `implicit_try`, `24,846` MIR lifecycle)
-- **`regex`** (`fde4946`): `7 / 7` targets in **`27.6 s`** -> `31,990` edges (`1,652` `implicit_try`, `5,472` MIR lifecycle)
-
-Full evidence: [`docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md`](docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md) · [`docs/d04-phase-20261209/QUERY-REFERENCE.md`](docs/d04-phase-20261209/QUERY-REFERENCE.md)
-
----
-
-## Build from Source
-
-```sh
-# Dev build (uses local/PATH companions)
 cargo build --release --bin parseltongue
-
-# Self-contained single binary (embeds pinned CBM + standalone rust-analyzer)
-PARSELTongue_BUNDLE_CBM_PATH=/path/to/codebase-memory-mcp \
-PARSELTongue_BUNDLE_RA_PATH=/path/to/rust-analyzer \
-cargo build --release --features bundle-vendor-bins --bin parseltongue
 ```
 
-[D04 Master Spec](docs/d04-phase-20261209/D04-MASTER-SPEC.md) · [v2.0.1 Hardening Spec](docs/d04-phase-20261209/D04-V201-HARDENING-SPEC.md) · [SQL Query Reference](docs/d04-phase-20261209/QUERY-REFERENCE.md) · [20-Repo Audit Journal](docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md) · [Backlog](docs/d04-phase-20261209/BACKLOG.md)
+> **Note.** A source build uses the `codebase-memory-mcp` and `rust-analyzer` found on your `PATH`. The release binaries carry both inside.
+
+---
+
+## 7. What we measured
+
+| Check | Result |
+|---|---|
+| Real Rust repositories indexed (v2.0.1) | 20 of 20, including `tokio`, `ripgrep`, `serde`, `regex` |
+| Deliberately broken code (v2.0.1) | 6 of 6 handled without damaging the database |
+| Agent bug-fixing benchmark (v2.0.3, 4 tasks, 3 setups) | Each setup fixed 2 of 4 |
+
+The benchmark gave the same AI model the same four real bugs under three setups: grep only, CBM, and CBM + Parseltongue.
+
+- **One clear win.** On `bincode-217`, the Parseltongue setup fixed the bug with the fewest tokens (98.5k, against 109.5k and 123.4k) and in the shortest time (70.5 s, against 86.4 s and 112.9 s).
+- **One costly pass.** On `clap-2529` it fixed the bug, and used the most tokens of the three.
+- **Two shared failures.** All three setups failed the same two tasks.
+
+> **Note.** Four tasks, one run each, is a small sample. It shows where the tool helps. It is not yet proof that it raises fix rates. Details: [benchmark results](docs/v203/journal/003-v203-swe-benchmark-results.md), [postmortem](docs/v204/analysis-v203-postmortem-and-schema-critique.md), [20-repository audit](docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md).
+
+---
+
+## 8. Honest limits
+
+- **You must name the switches.** A build you did not index is unknown, not empty. One benchmark failure came from indexing without the needed switch.
+- **rust-analyzer rows cover the default build only.** The per-build precision comes from the compiler rows.
+- **Compiler facts are read from the compiler's printed output.** A new compiler version can change that output.
+- **Two stores today.** CBM's graph and Parseltongue's database sit side by side and are queried separately.
+
+---
+
+## 9. Where this is going: into the Codebase Memory ecosystem
+
+The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a separate product.
+
+| Today | Next |
+|---|---|
+| CBM ships inside the Parseltongue binary | Parseltongue as the Rust layer CBM users can switch on |
+| `parseltongue cbm` passes commands through, and the database records the CBM project name | One answer that merges both stores |
+| Agents learn when to use which tool from `parseltongue sop` | Compiler rows that CBM itself can read |
+
+Plan: [v2.0.4 backlog](docs/v204/backlog.md) · Agent guide: [SOP](docs/parseltongue-sop/SOP.md)
+
+---
+
+License: MIT OR Apache-2.0
