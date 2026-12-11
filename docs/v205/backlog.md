@@ -22,7 +22,7 @@ Prioritized follow-up items grounded in the v2.0.4 live Fixture 1–3 audit, the
 - **Why:** Keep `SOP.md` rich and comprehensive (do **not** gut or over-compress it), ensure agents are reminded to use it, and ship it as an installable skill so any coding agent gets the full v2.0.5 workflow automatically.
 - **Scope:**
   - Upgrade `.agents/skills/parseltongue-rust-navigation/SKILL.md` to mirror the full v2.0.5 SOP (strict 6-table + 2-view schema, `inspect`-first, feature shards, L2 MIR queries, unified diagnostics, CBM companion verbs, and edit-then-test discipline).
-  - Add a `parseltongue install-skill` (or setup script) path so users/agents can install the skill cleanly into `~/.agents/skills/` or repo `.agents/skills/` without trimming the SOP.
+  - Add `parseltongue sop --install [--repo | --global]` (single source of truth from `docs/parseltongue-sop/SOP.md`, keeping the minimal CLI surface) writing valid `SKILL.md` YAML frontmatter + full `SOP.md` body atomically.
 
 ## 3. Systematic SOP Improvement Methods
 - **Why:** Evolve `SOP.md` using trace evidence instead of guesswork.
@@ -50,8 +50,18 @@ Prioritized follow-up items grounded in the v2.0.4 live Fixture 1–3 audit, the
   - `v2_diagnostics.evidence_source` emits `"ra_diagnostics"` while the v2.0.4 spec documents `"rust_analyzer"` (paired with `"rustc"`).
   - `v2_index_metadata.features_csv` stores `"default"` for default builds while the spec documents `""`.
   - Fixture 1 `expected-6-table-spec.md` expected 0 rows in `v2_diagnostics`, whereas RA legitimately reports 1 `inactive_code` diagnostic at `src/lib.rs:63` (`#[cfg(feature = "no-panic")]`).
-- **Fix:** Align label constants and update Fixture 1–3 `expected-6-table-spec.md` snapshots so expected and live DuckDB outputs match 100%.
+- **Fix:** Standardize `v2_diagnostics.evidence_source` to `"rust_analyzer"` (symmetric with `"rustc"`) and default `v2_index_metadata.features_csv` to `""` (empty string for default features), and keep Fixture 1–3 `expected-6-table-spec.md` snapshots 100% synced.
 
-## 7. Multi-Model 3×3 SWE-Bench Evaluation (Hybrid Arm C)
-- **Observed (`bytes-361` Arms B & C):** On Arm C, `pt_inspect('rebuild_vec')` and `pt_inspect('promotable_odd_drop')` located the exact drop path in 0.07s on Turn 2, then `glm-4.7` returned empty completions (`content=""`, `tool_calls=[]`) across all 3 retries on Turn 4 (same on Arm B at Turn 10).
-- **Fix:** Re-run the 3×3 comparison on a second model without `glm-4.7`'s empty-completion abort, keep the fair `bincode-475` grader (`uuid`/`chrono` test dev-deps), and give Arm C `grep_search` alongside CBM + Parseltongue to benchmark realistic hybrid usage.
+## 7. Checked-In High-Differentiation Rust SWE-Bench Runner (`benchmarks/swe-bench-rust/`)
+- **Why:** Replace throwaway `/tmp` scripts and small single-file tasks (where literal `grep` gets a 0.01s hit) with Rust SWE-bench tasks that are genuinely hard for both `grep` and tree-sitter CBM (hidden multi-file targets, `#[cfg]` feature gates, proc-macros/derives, trait dispatch, and `Drop`/guard/async MIR hazards).
+- **6 High-Differentiation Candidate Tasks:**
+  1. `tokio-rs__tokio-7111` (Multi-SWE-bench, 4 files, 3/4 hidden) — proc-macro `select!` budget-aware + `#[cfg]` + `Future`/`Poll`.
+  2. `tokio-rs__tracing-1045` (Multi-SWE-bench, 5 files, 5/5 hidden) — cross-crate `Dispatch` ref ripple + `#[cfg]` + `Drop`/guard.
+  3. `tokio-rs__tracing-1252` (RustBench, 5 files) — non-contextual span enter/leave (`Entered` guard / `Drop` + trait impls + `#[cfg]`).
+  4. `tokio-rs__tokio-6345` (RustBench + Multi-SWE-bench, 4 files, 4/4 hidden) — `AsyncFd::new` return inner on error (`Drop`/guard + `?` `implicit_try` + `Pin`/`Future`).
+  5. `serde-rs__serde-2709` (RustBench + Multi-SWE-bench, 4 files, 4/4 hidden) — `Serialize`/`Deserialize` for `Saturating<T>` (`#[cfg(feature)]` / `no_std` + macro trait impls).
+  6. `boa-dev__boa-667` (RustBench, 10 files, 6/10 hidden) — self-mutating call borrow panic (live borrow/guard held across call).
+- **Runner Design:**
+  - Declarative `suite.json` + pre-flight gold-patch sanity check (`base + test_patch` fails, `base + patch + test_patch` passes before any LLM call).
+  - Realistic hybrid 3-arm matrix: Arm A (`grep`), Arm B (`grep` + CBM), Arm C (`grep` + CBM + Parseltongue).
+  - Isolated `git worktree` per run, shared `CARGO_TARGET_DIR`, and automatic trace-bucket classification (`pass`, `missed_feature`, `sql_loop`, `missed_mir`, `api_empty_abort`).
