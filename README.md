@@ -383,34 +383,16 @@ cargo build --release --bin parseltongue
 
 ---
 
-## 7. What we measured
+## 7. Honest limits
 
-| Check | Result |
-|---|---|
-| Real Rust repositories indexed (v2.0.1) | 20 of 20, including `tokio`, `ripgrep`, `serde`, `regex` |
-| Deliberately broken code (v2.0.1) | 6 of 6 handled without damaging the database |
-| Agent bug-fixing benchmark (v2.0.3, 4 tasks, 3 setups) | Each setup fixed 2 of 4 |
-
-The benchmark gave the same AI model the same four real bugs under three setups: grep only, CBM, and CBM + Parseltongue.
-
-- **One clear win.** On `bincode-217`, the Parseltongue setup fixed the bug with the fewest tokens (98.5k, against 109.5k and 123.4k) and in the shortest time (70.5 s, against 86.4 s and 112.9 s).
-- **One costly pass.** On `clap-2529` it fixed the bug, and used the most tokens of the three.
-- **Two shared failures.** All three setups failed the same two tasks.
-
-> **Note.** Four tasks, one run each, is a small sample. It shows where the tool helps. It is not yet proof that it raises fix rates. Details: [benchmark results](docs/v203/journal/003-v203-swe-benchmark-results.md), [postmortem](docs/v204/analysis-v203-postmortem-and-schema-critique.md), [20-repository audit](docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md).
-
----
-
-## 8. Honest limits
-
-- **You must name the switches.** A build you did not index is unknown, not empty. One benchmark failure came from indexing without the needed switch.
+- **You must name the switches.** A build you did not index is unknown, not empty.
 - **rust-analyzer rows cover the default build only.** The per-build precision comes from the compiler rows.
 - **Compiler facts are read from the compiler's printed output.** A new compiler version can change that output.
 - **Two stores today.** CBM's graph and Parseltongue's database sit side by side and are queried separately.
 
 ---
 
-## 9. Where this is going: into the Codebase Memory ecosystem
+## 8. Where this is going: into the Codebase Memory ecosystem
 
 The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a separate product.
 
@@ -421,6 +403,12 @@ The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a sepa
 | Agents learn when to use which tool from `parseltongue sop` | Compiler rows that CBM itself can read |
 
 Plan: [v2.0.4 backlog](docs/v204/backlog.md) · Agent guide: [SOP](docs/parseltongue-sop/SOP.md)
+
+---
+
+## 9. Benchmarks
+
+_To be added._
 
 ---
 

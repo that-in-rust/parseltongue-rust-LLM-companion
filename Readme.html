@@ -344,46 +344,15 @@ parseltongue sop                              # the built-in guide for coding ag
 <p><strong>Note.</strong> A source build uses the <code>codebase-memory-mcp</code> and <code>rust-analyzer</code> found on your <code>PATH</code>. The release binaries carry both inside.</p>
 </blockquote>
 <hr>
-<h2>7. What we measured</h2>
-<table>
-<thead>
-<tr>
-<th>Check</th>
-<th>Result</th>
-</tr>
-</thead>
-<tbody><tr>
-<td>Real Rust repositories indexed (v2.0.1)</td>
-<td>20 of 20, including <code>tokio</code>, <code>ripgrep</code>, <code>serde</code>, <code>regex</code></td>
-</tr>
-<tr>
-<td>Deliberately broken code (v2.0.1)</td>
-<td>6 of 6 handled without damaging the database</td>
-</tr>
-<tr>
-<td>Agent bug-fixing benchmark (v2.0.3, 4 tasks, 3 setups)</td>
-<td>Each setup fixed 2 of 4</td>
-</tr>
-</tbody></table>
-<p>The benchmark gave the same AI model the same four real bugs under three setups: grep only, CBM, and CBM + Parseltongue.</p>
+<h2>7. Honest limits</h2>
 <ul>
-<li><strong>One clear win.</strong> On <code>bincode-217</code>, the Parseltongue setup fixed the bug with the fewest tokens (98.5k, against 109.5k and 123.4k) and in the shortest time (70.5 s, against 86.4 s and 112.9 s).</li>
-<li><strong>One costly pass.</strong> On <code>clap-2529</code> it fixed the bug, and used the most tokens of the three.</li>
-<li><strong>Two shared failures.</strong> All three setups failed the same two tasks.</li>
-</ul>
-<blockquote class="note">
-<p><strong>Note.</strong> Four tasks, one run each, is a small sample. It shows where the tool helps. It is not yet proof that it raises fix rates. Details: <a href="docs/v203/journal/003-v203-swe-benchmark-results.md">benchmark results</a>, <a href="docs/v204/analysis-v203-postmortem-and-schema-critique.md">postmortem</a>, <a href="docs/journal/2026-12-09-v2.0.1-20-repo-and-mutation-audit.md">20-repository audit</a>.</p>
-</blockquote>
-<hr>
-<h2>8. Honest limits</h2>
-<ul>
-<li><strong>You must name the switches.</strong> A build you did not index is unknown, not empty. One benchmark failure came from indexing without the needed switch.</li>
+<li><strong>You must name the switches.</strong> A build you did not index is unknown, not empty.</li>
 <li><strong>rust-analyzer rows cover the default build only.</strong> The per-build precision comes from the compiler rows.</li>
 <li><strong>Compiler facts are read from the compiler&#39;s printed output.</strong> A new compiler version can change that output.</li>
 <li><strong>Two stores today.</strong> CBM&#39;s graph and Parseltongue&#39;s database sit side by side and are queried separately.</li>
 </ul>
 <hr>
-<h2>9. Where this is going: into the Codebase Memory ecosystem</h2>
+<h2>8. Where this is going: into the Codebase Memory ecosystem</h2>
 <p>The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a separate product.</p>
 <table>
 <thead>
@@ -406,6 +375,9 @@ parseltongue sop                              # the built-in guide for coding ag
 </tr>
 </tbody></table>
 <p>Plan: <a href="docs/v204/backlog.md">v2.0.4 backlog</a> · Agent guide: <a href="docs/parseltongue-sop/SOP.md">SOP</a></p>
+<hr>
+<h2>9. Benchmarks</h2>
+<p><em>To be added.</em></p>
 <hr>
 <p>License: MIT OR Apache-2.0</p>
 
