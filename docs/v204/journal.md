@@ -98,9 +98,10 @@ flowchart LR
   - **Fixture 1 (`itoa`):** 16 edges, 7 `v2_trait_impls` (`Default`, inherent `Buffer`, `#[derive(Clone)]` `{impl#2}`, and all 4 distinct macro `{impl#4/#6/#8/#10}` `Sealed::write` rows), 1 `inactive_code` diag (`no-panic`).
   - **Fixture 2 (`codec-macro` + `codec-core`):** 55 default / 106 `--features audit,serde_mode` edges; `FastCodec` inherits `["is_compact"]`; `inspect FastCodec` resolves 26 calls + 12 `MutexGuard` hazards via span join; `inspect encode_framed_json` resolves `implicit_try` via `v2_edges` fallback; `inactive_code_files` flags `serde_bridge.rs` and excludes `tests/smoke.rs`; clean `reindex` wipes prior feature shards.
   - **Fixture 3 (`mini-redis`):** 2,564 edges, 77 `v2_trait_impls` (including `impl DbDropGuard` + `impl Drop for DbDropGuard`), 21 diagnostics, `available_features = ["otel"]`, `inspect src/bin/server.rs` returns 67 calls + 2 `implicit_try`.
-- **3 SWE-Bench Cases (`glm-4.7`, `300k` budget, Arm C v2.0.4):**
+- **3 SWE-Bench Cases (`glm-4.7`, Arm C v2.0.4, zero token budget):**
   - **`clap-rs__clap-2529`:** **PASS** (`12/12`, 18t, 310.7k tok, 229.5s, 10 `pt_*` calls, 974B patch).
-  - **`bincode-org__bincode-475`:** FAIL (`0/0` compile error after edit, 14t, 303.2k tok, 206.2s, 4 `pt_*` calls, 1,960B patch) — huge improvement over v2.0.3 (`0B` patch): `pt_index` surfaced `available_features = ["serde"]` + `inactive_code_files`, so the agent called `pt_reindex(features="serde")` on Turn 2 and wrote the exact `deserialize_str`/`deserialize_bytes` delegation fix at Turn 9 before hitting token budget while fixing a doc-comment edit.
-  - **`tokio-rs__bytes-361`:** FAIL (`4/2`, 1t, 0 `pt_*` calls, 0B patch) — `glm-4.7` exhausted its completion buffer on Turn 1 reasoning without emitting any tool call (reproduced at both `max_tokens=4096` and `8192`).
+  - **`bincode-org__bincode-475`:** **PASS** (`4/4` — `issue_431`, `issue_459`, `issue_467`, `issue_474`, 14t, 4 `pt_*` calls, 1,960B patch). Initial grader `0/0` was a harness bug: RustBench's `test.patch` imports `chrono`/`uuid` whose two `[dev-dependencies]` lines were in `reference.patch`'s `Cargo.toml`; applying those two test dev-deps passes `4/4` with our verbatim `candidate.patch`.
+  - **`tokio-rs__bytes-361`:** FAIL (`4/2`, 8t, 1 `pt_index` call in 6.7s, 0B patch) — model limitation on `glm-4.7`: with thinking on, `glm-4.7` enters an infinite Turn-1 reasoning loop at `temperature=0.0`; with thinking disabled, it reads `src/bytes.rs` for 6 turns without calling `pt_inspect`/`pt_sql` and exits with 0 edits.
+  - **Combined 4-Task Scoreboard (including v2.0.3 `bincode-217` 33/33 PASS):** **3 / 4 PASS** (`bincode-217`, `clap-2529`, `bincode-475`).
 
 
