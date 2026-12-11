@@ -67,13 +67,25 @@ Stress-testing our own proposed fixes above against real Rust workspaces (`binco
 - **WHEN** `parseltongue index [DIR]` runs on an already-indexed `(features_csv, indexed_packages_csv)` after a `.rs` edit,
 - **THEN**:
   1. If `!force`, `cooldown_secs > 0` (default `180`), `Cargo.toml`/`Cargo.lock` mtime did not change, and `elapsed < cooldown_secs`, it **SHALL** skip re-indexing in `< 100 ms`, returning `cooldown_skipped: true`, `freshness: "stale"`, `age_secs`, and `next_reindex_in_secs`.
-  2. If `force` (`parseltongue reindex` or `index --force`), `elapsed >= cooldown_secs`, first index, new `--features`, or `Cargo.toml`/`Cargo.lock` changed, it **SHALL** run a full end-to-end re-index and — **only after `targets_succeeded > 0`** — **SHALL** drop any carried-over feature shards whose `file_stamp` differs from the current workspace stamp, reporting `dropped_stale_feature_shards`. If all targets fail to compile, prior shards **SHALL** be preserved as `prior-build` and `rustc` diagnostics **SHALL** still be persisted into `v2_diagnostics`.
+  2. If `parseltongue reindex` (manual full reset) runs, it **SHALL** build into a **fresh empty in-memory store** (zero carried-over shards from the previous DB) and **SHALL** atomically swap the new temp DB over `.parseltongue/graph.duckdb` once the build completes — leaving the old DB untouched only if the build fails with zero edges AND zero diagnostics.
+  3. If `parseltongue index` runs (normal/cooldown-elapsed/new-feature), it **SHALL** run a full end-to-end build and — **only after `targets_succeeded > 0`** — **SHALL** drop any carried-over feature shards whose `file_stamp` differs from the current workspace stamp, reporting `dropped_stale_feature_shards`. If all targets fail to compile, prior shards **SHALL** be preserved as `prior-build` and `rustc` diagnostics **SHALL** still be persisted into `v2_diagnostics`.
 - **Negative case:** Query commands (`inspect`, `sql`, `schema`, `lookup`, `impls`) **SHALL** remain strictly read-only (`< 50 ms`) and never spawn `rustc`.
 
 ### REQ-RUST-232.2 — Package-Scoped & Opt-In All-Features Indexing
 - **WHEN** the caller passes `--package <PKG>` / `-p <PKG>` (repeatable) or opt-in `--all-features`,
 - **THEN** `RustcThirMirCollector::discover_workspace_targets_filtered` **SHALL** restrict `rustc` THIR/MIR extraction to the requested package(s) / feature set,
 - **AND** `v2_index_metadata` **SHALL** key rows by `(features_csv, indexed_packages_csv)` and store `cbm_project_name`, `ra_lsif_status`, `ra_diagnostics_status`, and `manifest_mtime_ns`.
+
+### REQ-RUST-232.3 — Per-Repo Artifact Isolation & Multi-Repo Storage Contract
+- **WHEN** `parseltongue index [DIR]` or `parseltongue reindex [DIR]` runs on one or more repositories on the same machine,
+- **THEN** each repository **SHALL** persist its DuckDB graph locally at `<DIR>/.parseltongue/graph.duckdb` with an auto-generated `<DIR>/.parseltongue/.gitignore` containing `*`,
+- **AND** `rustc` THIR/MIR build artifacts **SHALL** be isolated outside the repo at `/tmp/parseltongue-target-<canonical-path-hash>` (configurable via `PARSELTONGUE_TARGET_DIR`),
+- **AND** CBM's central SQLite store (`~/.cache/codebase-memory-mcp/`) **SHALL** be linked via `v2_index_metadata.cbm_project_name`.
+- **Known Downsides & Tradeoffs (Explicitly Documented):**
+  1. **Fresh-store `reindex` wipes other `--features` shards:** Running `parseltongue reindex .` after indexing `--features serde` drops the `serde` shard unless `--features serde` is passed again (deliberate trade for zero stale state).
+  2. **Fresh-store `reindex` on a broken mid-edit repo loses `prior-build` L2 MIR edges:** If `rustc` fails during a manual `reindex`, the new DB contains RA overlay + `rustc` `E0382`/`E0053` diagnostics, NOT stale pre-edit L2 MIR edges.
+  3. **Per-repo `.parseltongue/` cannot do cross-repo SQL joins** and fails on read-only mounted repos (until an optional `--db-path` / `~/.cache/parseltongue/` override is added).
+  4. **`/tmp/parseltongue-target-<hash>` is wiped on OS reboot**, causing one cold dependency rebuild after a restart (avoidable by pointing `PARSELTONGUE_TARGET_DIR` to `~/.cache/parseltongue/targets/`).
 
 ### REQ-RUST-233.1 — 4-Command Primary CLI Surface + Backward-Compatible Aliases
 - **WHEN** an agent invokes `parseltongue`,
