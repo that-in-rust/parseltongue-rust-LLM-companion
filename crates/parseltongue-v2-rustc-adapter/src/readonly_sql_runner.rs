@@ -1576,25 +1576,46 @@ pub fn execute_unified_symbol_inspect(
                         .as_str()
                         .is_some_and(|c| c.contains("inactive_code"))
                     {
-                        inactive_regions.push(item.clone());
+                        inactive_regions.push(item);
+                    } else {
+                        diagnostics.push(item);
                     }
-                    diagnostics.push(item);
                 }
             }
         }
     }
 
-    let query_hits_inactive_file = inactive_code_files
-        .iter()
-        .any(|f| f.contains(trimmed) || related_files.iter().any(|rf| f.contains(rf.as_str())));
+    let workspace_inactive_file_count = inactive_code_files.len();
+    let scoped_inactive_code_files: Vec<String> = inactive_code_files
+        .into_iter()
+        .filter(|f| {
+            f.contains(trimmed)
+                || related_files
+                    .iter()
+                    .any(|rf| f == rf || f.ends_with(rf.as_str()) || rf.ends_with(f.as_str()))
+        })
+        .collect();
+    let query_hits_inactive_file = !scoped_inactive_code_files.is_empty();
     let inactive_feature_hint = if (query_hits_inactive_file || !inactive_regions.is_empty())
         && !available_features.is_empty()
     {
-        Some(format!(
-            "Code in this file/symbol is inactive under current features; try parseltongue index --features {} (available: {})",
-            available_features.join(","),
-            available_features.join(", ")
-        ))
+        let sample: Vec<&str> = available_features
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        if available_features.len() > 5 {
+            Some(format!(
+                "Code in this file/symbol is inactive under current features; try parseltongue index --features {} ({} workspace features total; run `parseltongue index` to list all)",
+                sample.join(","),
+                available_features.len()
+            ))
+        } else {
+            Some(format!(
+                "Code in this file/symbol is inactive under current features; try parseltongue index --features {}",
+                sample.join(",")
+            ))
+        }
     } else {
         None
     };
@@ -1613,7 +1634,7 @@ pub fn execute_unified_symbol_inspect(
         "query_kind": query_kind,
         "freshness": freshness.as_str(),
         "features_indexed": features_indexed,
-        "available_features": available_features,
+        "available_feature_count": available_features.len(),
         "cbm_project_name": cbm_project_name,
         "definitions": definitions,
         "trait_impls": {
@@ -1632,7 +1653,8 @@ pub fn execute_unified_symbol_inspect(
             "vtables": vtables,
         },
         "cfg_status": {
-            "inactive_code_files": inactive_code_files,
+            "inactive_code_files": scoped_inactive_code_files,
+            "workspace_inactive_file_count": workspace_inactive_file_count,
             "inactive_regions": inactive_regions,
             "inactive_feature_hint": inactive_feature_hint,
         },
@@ -1899,7 +1921,12 @@ pub fn build_cli_guidance_payload(
     let mut example_queries = Vec::with_capacity(6);
     if let Some(first_feat) = available_features.first() {
         let feat_arg = if !inactive_code_files.is_empty() && available_features.len() > 1 {
-            available_features.join(",")
+            available_features
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
         } else {
             first_feat.clone()
         };

@@ -459,3 +459,87 @@ fn test_validate_cbm_tool_guardrails() {
     assert!(err.contains("search_graph"));
     assert!(err.contains("search_code"));
 }
+
+#[test]
+fn test_inspect_scopes_cfg_and_features() {
+    let dir = temp_dir("inspect-scope-v207");
+    let db = dir.join("graph.duckdb");
+    let mut store = V2IndexedAdjacencyStore::new();
+    let many_features: Vec<String> = (1..=12).map(|i| format!("feat_{i}")).collect();
+    store.upsert_index_metadata_record(V2IndexMetadataRecord {
+        features_csv: String::new(),
+        file_stamp: WorkspaceFileStamp {
+            file_count: 10,
+            max_mtime_ns: 10,
+            total_bytes: 100,
+        },
+        rustc_version: "rustc 1.100.0".into(),
+        git_rev: None,
+        index_attempt_id: "a1".into(),
+        indexed_at_epoch_ms: 1000,
+        cbm_indexed: true,
+        freshness: SnapshotFreshnessState::Current,
+        available_features_json: serde_json::to_string(&many_features).unwrap(),
+        indexed_packages_csv: "demo".into(),
+        cbm_project_name: None,
+        ra_lsif_status: "ok".into(),
+        ra_diagnostics_status: "ok".into(),
+        manifest_mtime_ns: 0,
+        inactive_code_files_json:
+            "[\"src/target.rs\",\"src/unrelated_a.rs\",\"src/unrelated_b.rs\"]".into(),
+    });
+    store.set_ra_diagnostics(vec![
+        V2RaDiagnosticRecord {
+            crate_name: "demo".into(),
+            file_path: "src/target.rs".into(),
+            line_start: 10,
+            line_end: 20,
+            col_start: 1,
+            severity: V2RaDiagnosticSeverity::WeakWarning,
+            code: "inactive_code".into(),
+            message: "code is inactive due to #[cfg] directives".into(),
+            evidence_source: "rust_analyzer".into(),
+        },
+        V2RaDiagnosticRecord {
+            crate_name: "demo".into(),
+            file_path: "src/target.rs".into(),
+            line_start: 30,
+            line_end: 30,
+            col_start: 1,
+            severity: V2RaDiagnosticSeverity::Warning,
+            code: "dead_code".into(),
+            message: "unused function".into(),
+            evidence_source: "rustc".into(),
+        },
+    ]);
+    store
+        .persist_indexed_dataset_snapshot(&db)
+        .expect("persist");
+
+    let card = execute_unified_symbol_inspect(&db, &dir, "src/target.rs", None).expect("inspect");
+    assert_eq!(card["available_feature_count"], 12);
+    assert!(card.get("available_features").is_none());
+    assert_eq!(card["cfg_status"]["workspace_inactive_file_count"], 3);
+    assert_eq!(
+        card["cfg_status"]["inactive_code_files"],
+        serde_json::json!(["src/target.rs"])
+    );
+    assert_eq!(
+        card["cfg_status"]["inactive_regions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // `inactive_code` must not be duplicated into `diagnostics`
+    let diags = card["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0]["code"], "dead_code");
+    let hint = card["cfg_status"]["inactive_feature_hint"]
+        .as_str()
+        .unwrap();
+    assert!(hint.contains("feat_1,feat_2,feat_3,feat_4,feat_5"));
+    assert!(!hint.contains("feat_6"));
+    assert!(hint.contains("12 workspace features total"));
+    let _ = fs::remove_dir_all(&dir);
+}
