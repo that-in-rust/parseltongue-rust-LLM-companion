@@ -385,6 +385,14 @@ pub fn execute_ranked_symbol_lookup(
         .take(limit)
         .map(|r| r.to_json())
         .collect();
+    let (semantic_symbols, semantic_references) = query_ra_semantic_matches(
+        &conn,
+        symbol,
+        request.file_filter.as_deref(),
+        request.line_hint,
+        limit,
+    );
+
     Ok(json!({
         "symbol": symbol,
         "file_filter": request.file_filter,
@@ -394,6 +402,8 @@ pub fn execute_ranked_symbol_lookup(
         "total_matched": total_matched,
         "row_count": rows_json.len(),
         "rows": rows_json,
+        "semantic_symbols": semantic_symbols,
+        "semantic_references": semantic_references,
     }))
 }
 
@@ -440,4 +450,136 @@ pub fn read_snapshot_index_metadata(
             detail: format!("failed querying v2_index_metadata: {e}"),
         })?;
     Ok(rows.flatten().collect())
+}
+
+fn symbol_matches_ra_entry(
+    query: &str,
+    symbol_short: &str,
+    symbol_id: &str,
+    module_path: &str,
+) -> bool {
+    let q = query.trim();
+    if symbol_short == q || symbol_id == q {
+        return true;
+    }
+    if let Some(tail) = q.rsplit("::").next()
+        && !tail.is_empty()
+        && symbol_short == tail
+    {
+        if let Some((prefix, _)) = q.rsplit_once("::") {
+            let prefix_tail = prefix.rsplit("::").next().unwrap_or(prefix);
+            return module_path.contains(prefix_tail) || symbol_id.contains(prefix_tail);
+        }
+        return true;
+    }
+    false
+}
+
+fn query_ra_semantic_matches(
+    conn: &Connection,
+    symbol: &str,
+    file_filter: Option<&str>,
+    line_hint: Option<u32>,
+    limit: usize,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut matched_symbol_ids: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut symbols_out: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature,
+                def_file, def_line, ref_count, evidence_source
+         FROM v2_ra_symbols",
+    ) && let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, String>(8)?,
+        ))
+    }) {
+        for (sid, sshort, mpath, skind, sig, dfile, dline, rcount, ev) in rows.flatten() {
+            if symbol_matches_ra_entry(symbol, &sshort, &sid, &mpath) {
+                matched_symbol_ids.insert(sid.clone());
+                if symbols_out.len() < limit {
+                    symbols_out.push(json!({
+                        "symbol_id": sid,
+                        "symbol_short": sshort,
+                        "module_path": mpath,
+                        "symbol_kind": skind,
+                        "signature": sig,
+                        "def_file": dfile,
+                        "def_line": dline,
+                        "ref_count": rcount,
+                        "evidence_source": ev,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut refs_candidates: Vec<(u32, String, u32, Value)> = Vec::new();
+    if !matched_symbol_ids.is_empty()
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT symbol_id, symbol_short, symbol_kind, ref_kind, file_path,
+                    line_start, col_start, evidence_source
+             FROM v2_ra_references",
+        )
+        && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })
+    {
+        for (sid, sshort, skind, rkind, fpath, lstart, cstart, ev) in rows.flatten() {
+            if !matched_symbol_ids.contains(&sid) {
+                continue;
+            }
+            if let Some(ff) = file_filter
+                && !file_path_matches_suffix(&fpath, ff)
+            {
+                continue;
+            }
+            let ln = lstart.max(0) as u32;
+            let dist = line_hint.map_or(0, |h| ln.abs_diff(h));
+            refs_candidates.push((
+                dist,
+                fpath.clone(),
+                ln,
+                json!({
+                    "symbol_id": sid,
+                    "symbol_short": sshort,
+                    "symbol_kind": skind,
+                    "ref_kind": rkind,
+                    "file_path": fpath,
+                    "line_start": ln,
+                    "col_start": cstart.max(0),
+                    "evidence_source": ev,
+                }),
+            ));
+        }
+    }
+
+    refs_candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let refs_out: Vec<Value> = refs_candidates
+        .into_iter()
+        .take(limit * 4)
+        .map(|(_, _, _, v)| v)
+        .collect();
+    (symbols_out, refs_out)
 }

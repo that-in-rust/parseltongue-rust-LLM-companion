@@ -1,8 +1,8 @@
 use duckdb::{Connection, params};
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, SnapshotFreshnessState,
-    V2BuildCoverageRecord, V2IndexMetadataRecord, V2SemanticEdgeRecord, V2SourceSpanRange,
-    WorkspaceFileStamp,
+    V2BuildCoverageRecord, V2IndexMetadataRecord, V2RaReferenceRecord, V2RaSymbolRecord,
+    V2SemanticEdgeRecord, V2SourceSpanRange, WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
@@ -14,6 +14,8 @@ use std::path::Path;
 pub struct V2IndexedAdjacencyStore {
     shards: BTreeMap<(String, String), Vec<V2SemanticEdgeRecord>>,
     metadata_by_features: BTreeMap<String, V2IndexMetadataRecord>,
+    ra_symbols: Vec<V2RaSymbolRecord>,
+    ra_references: Vec<V2RaReferenceRecord>,
     edges: Vec<V2SemanticEdgeRecord>,
     outgoing_by_owner: HashMap<String, Vec<usize>>,
     incoming_by_target: HashMap<String, Vec<usize>>,
@@ -39,6 +41,23 @@ impl V2IndexedAdjacencyStore {
 
     pub fn index_metadata_records(&self) -> Vec<V2IndexMetadataRecord> {
         self.metadata_by_features.values().cloned().collect()
+    }
+
+    pub fn set_ra_semantic_enrichment(
+        &mut self,
+        symbols: Vec<V2RaSymbolRecord>,
+        references: Vec<V2RaReferenceRecord>,
+    ) {
+        self.ra_symbols = symbols;
+        self.ra_references = references;
+    }
+
+    pub fn ra_symbol_records(&self) -> &[V2RaSymbolRecord] {
+        &self.ra_symbols
+    }
+
+    pub fn ra_reference_records(&self) -> &[V2RaReferenceRecord] {
+        &self.ra_references
     }
 
     fn rebuild_indexes(&mut self) {
@@ -218,6 +237,47 @@ impl V2IndexedAdjacencyStore {
             for meta in meta_rows.flatten() {
                 store.upsert_index_metadata_record(meta);
             }
+        }
+        if let Ok(mut sym_stmt) = conn.prepare(
+            "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature,
+                    def_file, def_line, ref_count, evidence_source
+             FROM v2_ra_symbols",
+        ) && let Ok(sym_rows) = sym_stmt.query_map([], |row| {
+            let def_line: Option<i64> = row.get(6)?;
+            let ref_count: i64 = row.get(7)?;
+            Ok(V2RaSymbolRecord {
+                symbol_id: row.get(0)?,
+                symbol_short: row.get(1)?,
+                module_path: row.get(2)?,
+                symbol_kind: row.get(3)?,
+                signature: row.get(4)?,
+                def_file: row.get(5)?,
+                def_line: def_line.map(|v| v.max(0) as u32),
+                ref_count: ref_count.max(0) as u32,
+                evidence_source: row.get(8)?,
+            })
+        }) {
+            store.ra_symbols = sym_rows.flatten().collect();
+        }
+        if let Ok(mut ref_stmt) = conn.prepare(
+            "SELECT symbol_id, symbol_short, symbol_kind, ref_kind, file_path,
+                    line_start, col_start, evidence_source
+             FROM v2_ra_references",
+        ) && let Ok(ref_rows) = ref_stmt.query_map([], |row| {
+            let line_start: i64 = row.get(5)?;
+            let col_start: i64 = row.get(6)?;
+            Ok(V2RaReferenceRecord {
+                symbol_id: row.get(0)?,
+                symbol_short: row.get(1)?,
+                symbol_kind: row.get(2)?,
+                ref_kind: row.get(3)?,
+                file_path: row.get(4)?,
+                line_start: line_start.max(0) as u32,
+                col_start: col_start.max(0) as u32,
+                evidence_source: row.get(7)?,
+            })
+        }) {
+            store.ra_references = ref_rows.flatten().collect();
         }
         store.rebuild_indexes();
         Ok(store)
@@ -450,6 +510,86 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
             .map_err(|e| V2StoreQueryError::IoFailure {
                 detail: format!("failed inserting v2_index_metadata: {e}"),
             })?;
+        }
+
+        if !self.ra_symbols.is_empty() {
+            conn.execute_batch(
+                "CREATE TABLE v2_ra_symbols (
+                    symbol_id VARCHAR NOT NULL,
+                    symbol_short VARCHAR NOT NULL,
+                    module_path VARCHAR NOT NULL,
+                    symbol_kind VARCHAR NOT NULL,
+                    signature VARCHAR NOT NULL,
+                    def_file VARCHAR,
+                    def_line BIGINT,
+                    ref_count BIGINT NOT NULL,
+                    evidence_source VARCHAR NOT NULL
+                );",
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed creating v2_ra_symbols table: {e}"),
+            })?;
+            let mut appender =
+                conn.appender("v2_ra_symbols")
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed opening v2_ra_symbols appender: {e}"),
+                    })?;
+            for sym in &self.ra_symbols {
+                appender
+                    .append_row(params![
+                        sym.symbol_id,
+                        sym.symbol_short,
+                        sym.module_path,
+                        sym.symbol_kind,
+                        sym.signature,
+                        sym.def_file,
+                        sym.def_line.map(i64::from),
+                        i64::from(sym.ref_count),
+                        sym.evidence_source,
+                    ])
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed appending v2_ra_symbols row: {e}"),
+                    })?;
+            }
+        }
+
+        if !self.ra_references.is_empty() {
+            conn.execute_batch(
+                "CREATE TABLE v2_ra_references (
+                    symbol_id VARCHAR NOT NULL,
+                    symbol_short VARCHAR NOT NULL,
+                    symbol_kind VARCHAR NOT NULL,
+                    ref_kind VARCHAR NOT NULL,
+                    file_path VARCHAR NOT NULL,
+                    line_start BIGINT NOT NULL,
+                    col_start BIGINT NOT NULL,
+                    evidence_source VARCHAR NOT NULL
+                );",
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed creating v2_ra_references table: {e}"),
+            })?;
+            let mut appender =
+                conn.appender("v2_ra_references")
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed opening v2_ra_references appender: {e}"),
+                    })?;
+            for r in &self.ra_references {
+                appender
+                    .append_row(params![
+                        r.symbol_id,
+                        r.symbol_short,
+                        r.symbol_kind,
+                        r.ref_kind,
+                        r.file_path,
+                        i64::from(r.line_start),
+                        i64::from(r.col_start),
+                        r.evidence_source,
+                    ])
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed appending v2_ra_references row: {e}"),
+                    })?;
+            }
         }
 
         conn.execute_batch(

@@ -1,7 +1,8 @@
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind,
     V2BrokenOverlayCaseRecord, V2RaCrosscheckSummary, V2RaOverlayExtractionResult,
-    V2SemanticEdgeRecord, V2SourceSpanRange,
+    V2RaReferenceRecord, V2RaSemanticEnrichment, V2RaSymbolRecord, V2SemanticEdgeRecord,
+    V2SourceSpanRange,
 };
 use parseltongue_table_store_traits::{V2OverlayDiagnosticPort, V2StoreQueryError};
 use serde_json::Value;
@@ -673,4 +674,378 @@ fn compute_utf8_byte_range(lines: &[String], lc: [u32; 4]) -> Option<[u64; 2]> {
     let byte_start = u64::try_from(start_prefix.checked_add(start_off)?).ok()?;
     let byte_end = u64::try_from(end_prefix.checked_add(end_off)?).ok()?;
     (byte_end >= byte_start).then_some([byte_start, byte_end])
+}
+
+fn parse_hover_signature_metadata(hover_markdown: &str) -> (String, String, String, String) {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut in_rust = false;
+    let mut current = Vec::new();
+    for line in hover_markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```rust") {
+            in_rust = true;
+            current.clear();
+        } else if trimmed == "```" && in_rust {
+            in_rust = false;
+            let joined = current.join("\n").trim().to_string();
+            if !joined.is_empty() {
+                blocks.push(joined);
+            }
+        } else if in_rust {
+            current.push(line.trim_end());
+        }
+    }
+
+    let (module_path, signature) = match blocks.len() {
+        0 => (String::new(), hover_markdown.trim().to_string()),
+        1 => (String::new(), blocks[0].clone()),
+        _ => (blocks[0].clone(), blocks[1].clone()),
+    };
+
+    let first_line = signature.lines().next().unwrap_or("").trim();
+    let (symbol_kind, symbol_short) = extract_kind_and_ident_from_sig(first_line);
+    (module_path, symbol_kind, symbol_short, signature)
+}
+
+fn extract_kind_and_ident_from_sig(line: &str) -> (String, String) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let keywords = [
+        ("trait", "trait"),
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("type", "type"),
+        ("fn", "fn"),
+        ("const", "const"),
+        ("static", "static"),
+        ("mod", "mod"),
+        ("macro_rules!", "macro"),
+        ("union", "union"),
+    ];
+    for (idx, tok) in tokens.iter().enumerate() {
+        for (kw, kind) in keywords {
+            if *tok == kw
+                && let Some(next_tok) = tokens.get(idx + 1)
+            {
+                let ident: String = next_tok
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    return (kind.to_string(), ident);
+                }
+            }
+        }
+    }
+    if let Some((lhs, _)) = line.split_once(':') {
+        let ident = lhs
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if !ident.is_empty() {
+            return ("field".to_string(), ident.to_string());
+        }
+    }
+    ("unknown".to_string(), String::new())
+}
+
+fn strip_workspace_relative_uri(uri: &str, workspace_root: &Path) -> Option<String> {
+    let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+    let doc_path = Path::new(path_str);
+    let canonical_ws = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    if let Ok(rel) = doc_path.strip_prefix(&canonical_ws) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    if let Ok(rel) = doc_path.strip_prefix(workspace_root) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    None
+}
+
+/// Parse rust-analyzer LSIF JSONL output into semantic symbols (with type-resolved hover
+/// signatures) and workspace-local definition/reference sites (V203-01).
+pub fn parse_lsif_semantic_enrichment(
+    lsif_stdout: &str,
+    workspace_root: &Path,
+) -> Result<(Vec<V2RaSymbolRecord>, Vec<V2RaReferenceRecord>), V2StoreQueryError> {
+    let mut doc_rel_by_id: HashMap<i64, String> = HashMap::new();
+    let mut range_pos_by_id: HashMap<i64, (u32, u32)> = HashMap::new();
+    let mut range_doc_by_id: HashMap<i64, i64> = HashMap::new();
+    let mut hover_by_id: HashMap<i64, String> = HashMap::new();
+    let mut moniker_by_id: HashMap<i64, String> = HashMap::new();
+    let mut rs_hover: HashMap<i64, i64> = HashMap::new();
+    let mut rs_moniker: HashMap<i64, i64> = HashMap::new();
+    let mut rs_ref_result: HashMap<i64, i64> = HashMap::new();
+    let mut rs_def_result: HashMap<i64, i64> = HashMap::new();
+    let mut ref_items_by_result: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
+    let mut def_items_by_result: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut result_sets: BTreeSet<i64> = BTreeSet::new();
+
+    for line in lsif_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let label = v.get("label").and_then(Value::as_str).unwrap_or("");
+        if kind == "vertex" {
+            let Some(id) = v.get("id").and_then(Value::as_i64) else {
+                continue;
+            };
+            match label {
+                "document" => {
+                    if let Some(uri) = v.get("uri").and_then(Value::as_str)
+                        && let Some(rel) = strip_workspace_relative_uri(uri, workspace_root)
+                    {
+                        doc_rel_by_id.insert(id, rel);
+                    }
+                }
+                "range" => {
+                    let ln = v
+                        .pointer("/start/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32
+                        + 1;
+                    let col = v
+                        .pointer("/start/character")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32
+                        + 1;
+                    range_pos_by_id.insert(id, (ln, col));
+                }
+                "resultSet" => {
+                    result_sets.insert(id);
+                }
+                "hoverResult" => {
+                    if let Some(val) = v.pointer("/result/contents/value").and_then(Value::as_str) {
+                        hover_by_id.insert(id, val.to_string());
+                    }
+                }
+                "moniker" => {
+                    if let Some(ident) = v.get("identifier").and_then(Value::as_str) {
+                        moniker_by_id.insert(id, ident.to_string());
+                    }
+                }
+                _ => {}
+            }
+        } else if kind == "edge" {
+            let out_v = v.get("outV").and_then(Value::as_i64);
+            let in_v = v.get("inV").and_then(Value::as_i64);
+            match label {
+                "contains" => {
+                    if let (Some(doc_id), Some(in_vs)) =
+                        (out_v, v.get("inVs").and_then(Value::as_array))
+                        && doc_rel_by_id.contains_key(&doc_id)
+                    {
+                        for iv in in_vs.iter().filter_map(Value::as_i64) {
+                            range_doc_by_id.insert(iv, doc_id);
+                        }
+                    }
+                }
+                "textDocument/hover" => {
+                    if let (Some(rs), Some(hid)) = (out_v, in_v) {
+                        rs_hover.insert(rs, hid);
+                    }
+                }
+                "moniker" => {
+                    if let (Some(rs), Some(mid)) = (out_v, in_v) {
+                        rs_moniker.insert(rs, mid);
+                    }
+                }
+                "textDocument/references" => {
+                    if let (Some(rs), Some(rid)) = (out_v, in_v) {
+                        rs_ref_result.insert(rs, rid);
+                    }
+                }
+                "textDocument/definition" => {
+                    if let (Some(rs), Some(did)) = (out_v, in_v) {
+                        rs_def_result.insert(rs, did);
+                    }
+                }
+                "item" => {
+                    if let (Some(res_id), Some(in_vs)) =
+                        (out_v, v.get("inVs").and_then(Value::as_array))
+                    {
+                        let prop = v.get("property").and_then(Value::as_str).unwrap_or("");
+                        if prop == "references" || prop == "definitions" {
+                            let ref_kind = if prop == "definitions" {
+                                "definition".to_string()
+                            } else {
+                                "reference".to_string()
+                            };
+                            let entry = ref_items_by_result.entry(res_id).or_default();
+                            for iv in in_vs.iter().filter_map(Value::as_i64) {
+                                entry.push((ref_kind.clone(), iv));
+                            }
+                        } else {
+                            let entry = def_items_by_result.entry(res_id).or_default();
+                            for iv in in_vs.iter().filter_map(Value::as_i64) {
+                                entry.push(iv);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut symbols: Vec<V2RaSymbolRecord> = Vec::new();
+    let mut references: Vec<V2RaReferenceRecord> = Vec::new();
+
+    for rs in result_sets {
+        let Some(hover_md) = rs_hover.get(&rs).and_then(|hid| hover_by_id.get(hid)) else {
+            continue;
+        };
+        let (module_path, symbol_kind, mut symbol_short, signature) =
+            parse_hover_signature_metadata(hover_md);
+        let moniker = rs_moniker
+            .get(&rs)
+            .and_then(|mid| moniker_by_id.get(mid))
+            .cloned();
+        if symbol_short.is_empty()
+            && let Some(ref mon) = moniker
+        {
+            symbol_short = mon
+                .rsplit("::")
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .to_string();
+        }
+        if symbol_short.is_empty() {
+            continue;
+        }
+        let symbol_id = moniker.unwrap_or_else(|| {
+            if module_path.is_empty() {
+                format!("{symbol_short}#rs{rs}")
+            } else {
+                format!("{module_path}::{symbol_short}#rs{rs}")
+            }
+        });
+
+        let mut def_file: Option<String> = None;
+        let mut def_line: Option<u32> = None;
+        if let Some(def_res) = rs_def_result.get(&rs)
+            && let Some(def_rids) = def_items_by_result.get(def_res)
+        {
+            for rid in def_rids {
+                if let Some(doc_id) = range_doc_by_id.get(rid)
+                    && let Some(rel) = doc_rel_by_id.get(doc_id)
+                    && let Some((ln, _)) = range_pos_by_id.get(rid)
+                {
+                    def_file = Some(rel.clone());
+                    def_line = Some(*ln);
+                    break;
+                }
+            }
+        }
+
+        let mut local_refs: BTreeSet<(String, u32, u32, String)> = BTreeSet::new();
+        if let Some(ref_res) = rs_ref_result.get(&rs)
+            && let Some(items) = ref_items_by_result.get(ref_res)
+        {
+            for (rk, rid) in items {
+                if let Some(doc_id) = range_doc_by_id.get(rid)
+                    && let Some(rel) = doc_rel_by_id.get(doc_id)
+                    && let Some((ln, col)) = range_pos_by_id.get(rid)
+                {
+                    if rk == "definition" && def_file.is_none() {
+                        def_file = Some(rel.clone());
+                        def_line = Some(*ln);
+                    }
+                    local_refs.insert((rel.clone(), *ln, *col, rk.clone()));
+                }
+            }
+        }
+
+        if def_file.is_none() && local_refs.is_empty() {
+            continue;
+        }
+
+        let ref_count = local_refs.len() as u32;
+        for (file_path, line_start, col_start, ref_kind) in local_refs {
+            references.push(V2RaReferenceRecord {
+                symbol_id: symbol_id.clone(),
+                symbol_short: symbol_short.clone(),
+                symbol_kind: symbol_kind.clone(),
+                ref_kind,
+                file_path,
+                line_start,
+                col_start,
+                evidence_source: "ra_lsif".to_string(),
+            });
+        }
+
+        symbols.push(V2RaSymbolRecord {
+            symbol_id,
+            symbol_short,
+            module_path,
+            symbol_kind,
+            signature,
+            def_file,
+            def_line,
+            ref_count,
+            evidence_source: "ra_lsif".to_string(),
+        });
+    }
+
+    symbols.sort_by(|a, b| {
+        a.symbol_short
+            .cmp(&b.symbol_short)
+            .then_with(|| a.symbol_id.cmp(&b.symbol_id))
+    });
+    references.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line_start.cmp(&b.line_start))
+            .then_with(|| a.col_start.cmp(&b.col_start))
+            .then_with(|| a.symbol_id.cmp(&b.symbol_id))
+    });
+    Ok((symbols, references))
+}
+
+/// Run external `rust-analyzer lsif` against a workspace (clean or broken) to extract
+/// semantic symbols, type signatures, and cross-file references into DuckDB (V203-01).
+pub fn extract_workspace_semantic_enrichment(
+    workspace_root: &Path,
+) -> Result<V2RaSemanticEnrichment, V2StoreQueryError> {
+    let version_out = rust_analyzer_command()
+        .arg("--version")
+        .output()
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed running rust-analyzer --version: {e}"),
+        })?;
+    let rust_analyzer_version = String::from_utf8_lossy(&version_out.stdout)
+        .trim()
+        .to_string();
+
+    let lsif_out = rust_analyzer_command()
+        .arg("lsif")
+        .arg(workspace_root)
+        .output()
+        .map_err(|e| V2StoreQueryError::IoFailure {
+            detail: format!("failed running rust-analyzer lsif: {e}"),
+        })?;
+    if !lsif_out.status.success() {
+        return Err(V2StoreQueryError::IoFailure {
+            detail: format!(
+                "rust-analyzer lsif failed ({}): {}",
+                lsif_out.status,
+                String::from_utf8_lossy(&lsif_out.stderr)
+            ),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&lsif_out.stdout);
+    let (symbols, references) = parse_lsif_semantic_enrichment(&stdout, workspace_root)?;
+    Ok(V2RaSemanticEnrichment {
+        symbols,
+        references,
+        rust_analyzer_version,
+    })
 }

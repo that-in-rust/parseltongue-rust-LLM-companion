@@ -287,12 +287,25 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let mut ra_fallback_error: Option<String> = None;
     let mut ra_overlaid_packages = std::collections::BTreeSet::new();
 
-    let (cbm_indexed, cbm_error) = std::thread::scope(|scope| {
+    let ((cbm_indexed, cbm_error), ra_enrichment_res) = std::thread::scope(|scope| {
         let ws_ref = &workspace_root;
         let cbm_handle = scope.spawn(move || {
             let _ = writeln!(io::stderr(), "[cbm] indexing {}", ws_ref.display());
             let res = run_cbm_index_step(ws_ref);
             let _ = writeln!(io::stderr(), "[cbm] done (indexed={})", res.0);
+            res
+        });
+        let ra_enrich_handle = scope.spawn(move || {
+            let _ = writeln!(io::stderr(), "[ra-lsif] enriching semantic symbols/refs");
+            let res = parseltongue_v2_rustc_adapter::extract_workspace_semantic_enrichment(ws_ref);
+            if let Ok(ref ok) = res {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[ra-lsif] done (symbols={}, refs={})",
+                    ok.symbols.len(),
+                    ok.references.len()
+                );
+            }
             res
         });
 
@@ -400,13 +413,26 @@ fn run_index_command(args: &[String]) -> ExitCode {
             }
         }
 
-        cbm_handle.join().unwrap_or_else(|_| {
+        let cbm_out = cbm_handle.join().unwrap_or_else(|_| {
             (
                 false,
                 Some("codebase-memory-mcp thread panicked".to_string()),
             )
-        })
+        });
+        let ra_out = ra_enrich_handle.join().ok().and_then(Result::ok);
+        (cbm_out, ra_out)
     });
+
+    let mut ra_symbols_indexed = 0usize;
+    let mut ra_references_indexed = 0usize;
+    if let Some(enriched) = ra_enrichment_res {
+        if ra_version.is_none() && !enriched.rust_analyzer_version.is_empty() {
+            ra_version = Some(enriched.rust_analyzer_version);
+        }
+        ra_symbols_indexed = enriched.symbols.len();
+        ra_references_indexed = enriched.references.len();
+        store.set_ra_semantic_enrichment(enriched.symbols, enriched.references);
+    }
 
     if let Some(ref err) = cbm_error {
         let _ = writeln!(io::stderr(), "warning: {err}");
@@ -483,6 +509,8 @@ fn run_index_command(args: &[String]) -> ExitCode {
         "level2_mir_lifecycle": level2_mir_lifecycle,
         "level2_status": level2_status,
         "rust_analyzer_version": ra_version,
+        "ra_symbols_indexed": ra_symbols_indexed,
+        "ra_references_indexed": ra_references_indexed,
         "ra_fallback_error": ra_fallback_error,
         "ra_diagnostics_count": ra_diagnostics_count,
         "ra_sample_diagnostics": ra_sample_diagnostics,

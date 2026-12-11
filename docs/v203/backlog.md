@@ -2,22 +2,26 @@
 
 Trace-backed follow-ups from the `v2.0.2` 3-arm × 3-task `glm-4.7` SWE-bench run (`docs/v202/journal/002-v202-swe-benchmark-tracking.md`).
 
-| ID | Priority | Item | Evidence from `v2.0.2` Traces | Expected Benchmark Impact |
-|---|---|---|---|---|
-| **V203-01** | **P0** | **Compiler-grounded `v2_trait_impls` table + `lookup` trait support** | On `bincode-C` T04, the agent queried `pt lookup serde::Serializer` and got `file_only`, missing the third `impl serde::Serializer` on `SizeChecker` (32/33 tests). | Lifts Arm C on `bincode #217` from **32/33 → 33/33** (`3/3` overall, beating both GNU grep and CBM). |
-| **V203-02** | **P1** | **Inherited trait-default / overridden-method listing per `impl`** | In `bincode #217` (`is_human_readable`) and `tracing #1619` (`downcast_raw`), the bug is an un-overridden trait default method. Listing which methods each `impl Trait for Type` explicitly overrides vs inherits answers the exact bug question in one query. | Eliminates guesswork when auditing multiple trait impls for missing overrides. |
-| **V203-03** | **P1** | **Focused test-target hint & compact edit-to-test guidance in SOP/lookup** | On `tracing-C`, the agent wrote the passing fix on **T05** (20.3k tok) after `pt lookup` hit `exact_symbol_span`, then burned **T06–T20 (+85k tok)** chasing unrelated `cargo test --lib` failures without feature flags. | Cuts wasted post-edit turns and token spend by ~70% on multi-crate / feature-gated workspaces. |
-| **V203-04** | **P2** | **Fix `d02_broken_overlay_checks` debug timing flake & release `v2.0.2`/`v2.0.3`** | `test_query_overlay_edges_offline` measures ~67 ms in unoptimized debug builds vs its `< 50 ms` assertion (`V210-08`); `Cargo.toml` is still `2.0.1`. | 100% green `cargo test --workspace` gate and clean versioned release binaries. |
+## Product Principle — Deep Work Over Token Minimalism
 
-## Detailed Notes
+- **Token efficiency is NOT a constraint for deep engineering work.** Do not shrink or strip technical depth, schema documentation, or SOP guidance to chase token savings.
+- Optimize for **truthfulness, semantic depth, and completeness**: give coding agents full compiler + `rust-analyzer` ground truth (calls, types, traits, references, `#[cfg]` active builds, MIR `?`/`Drop`/unwind edges) and a **deep, thorough SOP** so they can solve hard Rust bugs accurately on the first pass.
 
-### V203-01: `v2_trait_impls` (`impl Trait for Type` extraction)
-- **What to store:** `(build_config, crate_name, trait_full, trait_short, self_type_full, self_type_short, file_path, line_start, overridden_methods, evidence_source)`.
-- **How `parseltongue lookup <SYMBOL>` should use it:** When `<SYMBOL>` matches a trait or type in `v2_trait_impls` (e.g., `serde::Serializer`, `Layer`, `SizeChecker`), return matching `impl` rows alongside or ahead of `file_only` fallback so an agent sees **every** implementing type in the compiled build (including `#[cfg]`-gated impls) in one shot.
+## Prioritized Items
 
-### V203-02: Overridden vs. Inherited Methods
-- For each `impl Trait for Type`, record the set of explicitly defined methods in that `impl` block.
-- When an agent asks about a trait + method (e.g., `serde::Serializer` + `is_human_readable`), Parseltongue can immediately highlight which impls override it and which inherit the default.
+| ID | Priority | Item | Evidence & Rationale |
+|---|---|---|---|
+| **V203-01** | **P0** | **Always-on `rust-analyzer lsif` graph enrichment (`v2_ra_symbols` + `v2_ra_references`)** | On clean builds we previously threw away `rust-analyzer lsif`. On `bincode #217`, `rust-analyzer lsif` emits 1,305 resolved type/trait hovers and links `serde_core::ser::Serializer` directly to **both** `src/ser/mod.rs:34` (`Serializer`) and `src/ser/mod.rs:227` (`SizeChecker`) in < 3 s. Persist these into DuckDB on every index and surface them in `parseltongue lookup` and `sql`. |
+| **V203-02** | **P0** | **Deep, comprehensive `SOP.md` covering all 5 DuckDB tables & `rust-analyzer` + `rustc` workflows** | The current SOP only covers call edges (`v2_edges`). Upgrade `docs/parseltongue-sop/SOP.md` (and embedded `parseltongue sop`) with full schemas and SQL recipes for `v2_ra_symbols`, `v2_ra_references`, `v2_edges` (L1 THIR + L2 `?`/MIR `Drop`/unwind), `v2_build_coverage`, and `v2_index_metadata`. |
+| **V203-03** | **P1** | **Deeper `rust-analyzer` enrichment: `diagnostics`, `unresolved-references`, and macro/trait-default audits** | Persist `rust-analyzer diagnostics` and `unresolved-references` into DuckDB for both clean (warnings/unused) and broken workspaces; add explicit overridden-vs-inherited trait-method inspection. |
+| **V203-04** | **P1** | **Evaluate on compiler-only Rust SWE-bench tasks from `user2f86/rustbench`** | Benchmark against real pinned `rustbench` instances where `grep`/tree-sitter miss compiler truth (see list below). |
+| **V203-05** | **P2** | **Fix `d02_broken_overlay_checks` debug timing flake & release `v2.0.3`** | `test_query_overlay_edges_offline` measures ~67 ms in debug builds vs `< 50 ms` (`V210-08`); bump `Cargo.toml` and cut a clean release. |
 
-### V203-03: Preventing Post-Fix Test-Loop Burn
-- Surface the crate's discovered targets/features (already known from `cargo metadata`) cleanly in `parseltongue index` / `SOP.md`, and remind agents to run the narrowest matching test target rather than broad unflagged `cargo test --lib` loops.
+## Real `user2f86/rustbench` SWE-bench Candidates (Compiler-Only Bug Classes)
+
+Verified in pinned `user2f86/rustbench` (500 Rust SWE-bench instances, commit `25020a91`):
+
+1. **`#[cfg(feature = ...)]` / target-gated compilation:** `bincode-org__bincode-261`, `starkware-libs__cairo-4909`, `rust-lang__cc-rs-1181`
+2. **Trait-impl / default-method / blanket-impl completeness:** `bincode-org__bincode-217`, `bincode-org__bincode-434`, `bincode-org__bincode-470`, `aya-rs__aya-253`
+3. **Macro / derive expansion:** `dtolnay__async-trait-100`, `dtolnay__async-trait-105`, `dtolnay__async-trait-233`, `mozilla__cbindgen-293`
+4. **Drop / lock / panic / hidden control flow:** `tokio-rs__bytes-361`, `aya-rs__aya-253`, `tokio-rs__axum-529`

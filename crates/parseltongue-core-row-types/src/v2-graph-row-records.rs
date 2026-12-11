@@ -192,3 +192,35 @@ pub struct V2SymbolLookupRequest {
     pub line_hint: Option<u32>,
     pub limit: usize,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2RaSymbolRecord {
+    pub symbol_id: String,
+    pub symbol_short: String,
+    pub module_path: String,
+    pub symbol_kind: String,
+    pub signature: String,
+    pub def_file: Option<String>,
+    pub def_line: Option<u32>,
+    pub ref_count: u32,
+    pub evidence_source: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2RaReferenceRecord {
+    pub symbol_id: String,
+    pub symbol_short: String,
+    pub symbol_kind: String,
+    pub ref_kind: String,
+    pub file_path: String,
+    pub line_start: u32,
+    pub col_start: u32,
+    pub evidence_source: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct V2RaSemanticEnrichment {
+    pub symbols: Vec<V2RaSymbolRecord>,
+    pub references: Vec<V2RaReferenceRecord>,
+    pub rust_analyzer_version: String,
+}
