@@ -87,3 +87,20 @@ flowchart LR
   5. `stage_timings_ms` needed all 6 fields (`rustc_ms`, `ra_lsif_ms`, `ra_diag_ms`, `cbm_ms`, `duckdb_write_ms`, `total_ms`).
 - **Status:** Awaiting user review/approval of `docs/v204/a01-v204-executable-specs.md` before applying the 5 fixes and finishing Checkpoint 3.
 
+---
+
+## Checkpoint 3 — Strict 6-Table GREEN/REFACTOR, Fixtures 1–3 & 3 SWE-Bench Cases (`441eb092c`)
+
+- **TDD Phase:** `GREEN -> REFACTOR -> VERIFY` complete.
+- **Quality Gates:** `73/73` workspace tests passing (`18` CLI E2E + `55` adapter), `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` zero warnings.
+- **Strict Schema Verified Live:** Exactly 6 tables (`v2_edges`, `v2_ra_symbols`, `v2_ra_references`, `v2_trait_impls`, `v2_diagnostics`, `v2_index_metadata`) + 2 views (`v2_call_edges`, `v2_mir_control_flow`); zero legacy tables (`v2_build_coverage`, `v2_workspace_files`, `v2_ra_diagnostics` removed).
+- **Live Fixture 1–3 Comparison:**
+  - **Fixture 1 (`itoa`):** 16 edges, 7 `v2_trait_impls` (`Default`, inherent `Buffer`, `#[derive(Clone)]` `{impl#2}`, and all 4 distinct macro `{impl#4/#6/#8/#10}` `Sealed::write` rows), 1 `inactive_code` diag (`no-panic`).
+  - **Fixture 2 (`codec-macro` + `codec-core`):** 55 default / 106 `--features audit,serde_mode` edges; `FastCodec` inherits `["is_compact"]`; `inspect FastCodec` resolves 26 calls + 12 `MutexGuard` hazards via span join; `inspect encode_framed_json` resolves `implicit_try` via `v2_edges` fallback; `inactive_code_files` flags `serde_bridge.rs` and excludes `tests/smoke.rs`; clean `reindex` wipes prior feature shards.
+  - **Fixture 3 (`mini-redis`):** 2,564 edges, 77 `v2_trait_impls` (including `impl DbDropGuard` + `impl Drop for DbDropGuard`), 21 diagnostics, `available_features = ["otel"]`, `inspect src/bin/server.rs` returns 67 calls + 2 `implicit_try`.
+- **3 SWE-Bench Cases (`glm-4.7`, `300k` budget, Arm C v2.0.4):**
+  - **`clap-rs__clap-2529`:** **PASS** (`12/12`, 18t, 310.7k tok, 229.5s, 10 `pt_*` calls, 974B patch).
+  - **`bincode-org__bincode-475`:** FAIL (`0/0` compile error after edit, 14t, 303.2k tok, 206.2s, 4 `pt_*` calls, 1,960B patch) — huge improvement over v2.0.3 (`0B` patch): `pt_index` surfaced `available_features = ["serde"]` + `inactive_code_files`, so the agent called `pt_reindex(features="serde")` on Turn 2 and wrote the exact `deserialize_str`/`deserialize_bytes` delegation fix at Turn 9 before hitting token budget while fixing a doc-comment edit.
+  - **`tokio-rs__bytes-361`:** FAIL (`4/2`, 1t, 0 `pt_*` calls, 0B patch) — `glm-4.7` exhausted its completion buffer on Turn 1 reasoning without emitting any tool call (reproduced at both `max_tokens=4096` and `8192`).
+
+
