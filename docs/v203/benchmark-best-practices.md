@@ -74,3 +74,8 @@ After grading, inspect `trace.jsonl` and tag every non-pass or anomaly with exac
 - **Symptom:** An empty (`0B`) candidate patch falsely passes grading after the `reference` control passes.
 - **Cause:** Sharing a single `CARGO_TARGET_DIR` across grading runs when `shutil.copytree` preserves original base-repo file mtimes causes Cargo to consider the `reference` control's compiled test binary still up to date.
 - **Fix:** Always use a fresh, isolated `CARGO_TARGET_DIR` per grade invocation (inside the temporary grade workdir) and assert `patch_bytes > 0` for any passing candidate.
+
+### Pitfall 7 — Reasoning-model `max_tokens` truncation misread as task completion
+- **Symptom:** A run stops after 3–6 turns with `stop_reason = "completed"`, `patch_bytes = 0`, `content = ""`, and `tool_calls = []` right after reading a dense source file (observed across all 3 arms of `tokio-rs__bytes-361`).
+- **Cause:** Reasoning models (`glm-4.7`, `glm-5.x`) consume `max_tokens` inside `reasoning_content`. With `max_tokens = 4096`, deep analysis hits `finish_reason = "length"` before emitting a tool call; a naive `if not tool_calls: break` loop mistakes truncation for normal completion.
+- **Fix:** Set `max_tokens >= 16384`, log `finish_reason` in every `trace.jsonl` turn, and explicitly retry or flag `stop_reason = "output_truncated"` whenever `finish_reason == "length"` and `tool_calls` is empty.
