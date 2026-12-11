@@ -7,7 +7,6 @@
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, SnapshotFreshnessState, V2CooldownEvaluationResult,
     V2IndexMetadataRecord, V2RaOverlayExtractionResult, V2SymbolLookupRequest,
-    V2WorkspaceFileRecord,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
@@ -46,7 +45,8 @@ Usage:
   parseltongue index [DIR] [--features F1,F2] [--all-features] [--package PKG] [--cooldown-secs 180] [--force]
                                                 Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <DIR>/.parseltongue/graph.duckdb
   parseltongue reindex [DIR] [FLAGS...]         Manual immediate rebuild (bypasses 3-minute cooldown)
-  parseltongue inspect <SYMBOL_OR_FILE> [DIR]   One-shot offline context card (defs, verified/structural impls, calls, MIR hazards, cfg, diagnostics)
+  parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR]
+                                                One-shot offline context card (defs, verified/structural impls, calls, MIR hazards, cfg, diagnostics)
   parseltongue cbm <TOOL> <ARGS...>             Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
   parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
   parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
@@ -79,6 +79,12 @@ fn default_db_path(dir: &Path) -> PathBuf {
 }
 
 fn isolated_cargo_target_dir(workspace_root: &Path) -> PathBuf {
+    if let Ok(override_dir) = std::env::var("PARSELTONGUE_TARGET_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     let canonical = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -263,8 +269,21 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
     })
 }
 
-fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
-    let parsed = match parse_index_args(args, force_default) {
+fn is_non_target_source_path(file_path: &str) -> bool {
+    let norm = file_path.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    norm == "build.rs"
+        || norm.ends_with("/build.rs")
+        || norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("benches/")
+        || norm.contains("/benches/")
+        || norm.starts_with("examples/")
+        || norm.contains("/examples/")
+}
+
+fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
+    let parsed = match parse_index_args(args, clean_reindex) {
         Ok(parsed) => parsed,
         Err(msg) => {
             let _ = writeln!(io::stderr(), "{msg}\n{}", usage_text());
@@ -391,16 +410,11 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
     let targets_skipped = discovery.skipped;
 
     let had_existing_snapshot = output_path.exists();
-    let mut store = if had_existing_snapshot {
+    let mut store = if !clean_reindex && had_existing_snapshot {
         V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&output_path)
             .unwrap_or_else(|_| V2IndexedAdjacencyStore::new())
     } else {
         V2IndexedAdjacencyStore::new()
-    };
-    let dropped_stale_feature_shards = if let Some(ref stamp) = live_stamp {
-        store.drop_stale_feature_shards(stamp, &features_csv)
-    } else {
-        Vec::new()
     };
 
     let mut targets_succeeded = 0usize;
@@ -609,7 +623,18 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
         0
     };
 
-    // Populate v2_workspace_files manifest from on-disk .rs files + edge & inactive_code counts
+    // Drop stale feature shards only AFTER current-target compilation succeeds (REQ-RUST-232.3)
+    let dropped_stale_feature_shards = if !clean_reindex && targets_succeeded > 0 {
+        if let Some(ref stamp) = live_stamp {
+            store.drop_stale_feature_shards(stamp, &features_csv)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Compute truthful inactive_code_files (exclude active shards and tests/benches/examples/build.rs)
     let rs_files = collect_workspace_rs_files(&workspace_root).unwrap_or_default();
     let mut edge_counts_by_file: std::collections::HashMap<String, u64> =
         std::collections::HashMap::new();
@@ -618,37 +643,17 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
             .entry(edge.span.relative_file_path.clone())
             .or_insert(0) += 1;
     }
-    let mut inactive_counts_by_file: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
-    for diag in store.ra_diagnostic_records() {
-        if diag.code.contains("inactive_code") {
-            *inactive_counts_by_file
-                .entry(diag.file_path.clone())
-                .or_insert(0) += 1;
-        }
-    }
-    let mut inactive_code_files: Vec<String> = Vec::new();
-    let ws_file_records: Vec<V2WorkspaceFileRecord> = rs_files
+    let mut inactive_code_files: Vec<String> = rs_files
         .into_iter()
-        .map(|file_path| {
-            let edge_count = edge_counts_by_file.get(&file_path).copied().unwrap_or(0);
-            let inactive_diag_count = inactive_counts_by_file
-                .get(&file_path)
-                .copied()
-                .unwrap_or(0);
-            if inactive_diag_count > 0 {
-                inactive_code_files.push(file_path.clone());
-            }
-            V2WorkspaceFileRecord {
-                file_path,
-                package_name: String::new(),
-                indexed_in_features_csv: features_csv.clone(),
-                edge_count,
-                inactive_diag_count,
-            }
+        .filter(|file_path| {
+            !is_non_target_source_path(file_path)
+                && edge_counts_by_file.get(file_path).copied().unwrap_or(0) == 0
         })
         .collect();
-    store.set_workspace_files(ws_file_records);
+    inactive_code_files.sort();
+    inactive_code_files.dedup();
+    let inactive_code_files_json =
+        serde_json::to_string(&inactive_code_files).unwrap_or_else(|_| "[]".to_string());
 
     let trait_impls = materialize_workspace_trait_impls(
         &workspace_root,
@@ -678,11 +683,19 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
     } else {
         SnapshotFreshnessState::Unavailable
     };
+    let should_persist = targets_succeeded > 0
+        || targets_ra_overlay > 0
+        || targets_prior_preserved > 0
+        || rustc_diagnostics_indexed > 0
+        || ra_diagnostics_indexed > 0;
     let post_stamp = compute_workspace_file_stamp(&workspace_root)
         .ok()
         .or(live_stamp);
+    let post_manifest_mtime_ns = compute_manifest_max_mtime_ns(&workspace_root);
     if let Some(stamp) = post_stamp {
-        if snapshot_freshness == SnapshotFreshnessState::Current {
+        if snapshot_freshness == SnapshotFreshnessState::Current
+            || (should_persist && targets_prior_preserved == 0)
+        {
             store.upsert_index_metadata_record(V2IndexMetadataRecord {
                 features_csv: features_csv.clone(),
                 file_stamp: stamp,
@@ -691,7 +704,7 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
                 index_attempt_id: format!("attempt-{now_ms}"),
                 indexed_at_epoch_ms: now_ms,
                 cbm_indexed,
-                freshness: SnapshotFreshnessState::Current,
+                freshness: snapshot_freshness,
                 available_features_json: serde_json::to_string(&available_features)
                     .unwrap_or_else(|_| "[]".to_string()),
                 indexed_packages_csv: indexed_packages_csv.clone(),
@@ -702,21 +715,18 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
                 },
                 ra_lsif_status: ra_lsif_status.clone(),
                 ra_diagnostics_status: ra_diagnostics_status.clone(),
-                manifest_mtime_ns: live_manifest_mtime_ns,
+                manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
+                inactive_code_files_json: inactive_code_files_json.clone(),
             });
         } else if targets_prior_preserved > 0 {
             store.mark_index_metadata_stale(&features_csv);
         }
     }
 
-    let write_start = Instant::now();
-    let should_persist =
-        targets_succeeded > 0 || targets_ra_overlay > 0 || targets_prior_preserved > 0;
     if should_persist && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path) {
         let _ = writeln!(io::stderr(), "{err}");
         return ExitCode::from(4);
     }
-    let duckdb_write_ms = write_start.elapsed().as_millis() as u64;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let level2_status = if targets_ra_overlay == 0 && targets_failed.is_empty() {
@@ -738,10 +748,6 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
             })
         })
         .collect();
-    let stage_timings_json = json!({
-        "duckdb_write_ms": duckdb_write_ms,
-        "total_ms": elapsed_ms,
-    });
     let payload = json!({
         "workspace_root": workspace_root.display().to_string(),
         "output_db_path": output_path.display().to_string(),
@@ -775,7 +781,6 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
         "ra_symbols_indexed": ra_symbols_indexed,
         "ra_references_indexed": ra_references_indexed,
         "ra_diagnostics_indexed": ra_diagnostics_indexed,
-        "stage_timings_ms": stage_timings_json,
         "ra_diagnostics_timed_out": ra_diagnostics_timed_out,
         "ra_fallback_error": ra_fallback_error,
         "ra_diagnostics_count": ra_diagnostics_count,
@@ -941,30 +946,48 @@ fn parse_lookup_args(args: &[String]) -> Result<(V2SymbolLookupRequest, PathBuf)
 fn run_inspect_command(args: &[String]) -> ExitCode {
     let mut query: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
-    for arg in args {
-        if arg.starts_with('-') {
-            let _ = writeln!(io::stderr(), "unknown option for inspect: {arg}");
-            return ExitCode::from(2);
-        }
-        if query.is_none() {
-            query = Some(arg.clone());
-        } else if dir.is_none() {
-            dir = Some(PathBuf::from(arg));
-        } else {
-            let _ = writeln!(io::stderr(), "unexpected extra argument for inspect: {arg}");
-            return ExitCode::from(2);
+    let mut file_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(io::stderr(), "missing value for --file");
+                    return ExitCode::from(2);
+                };
+                file_filter = Some(val.clone());
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                let _ = writeln!(io::stderr(), "unknown option for inspect: {arg}");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if query.is_none() {
+                    query = Some(positional.to_string());
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(positional));
+                } else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "unexpected extra argument for inspect: {positional}"
+                    );
+                    return ExitCode::from(2);
+                }
+                i += 1;
+            }
         }
     }
     let Some(query) = query else {
         let _ = writeln!(
             io::stderr(),
-            "missing symbol or file: parseltongue inspect <SYMBOL_OR_FILE> [DIR]"
+            "missing symbol or file: parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR]"
         );
         return ExitCode::from(2);
     };
     let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     let db_path = default_db_path(&dir);
-    match execute_unified_symbol_inspect(&db_path, &dir, &query) {
+    match execute_unified_symbol_inspect(&db_path, &dir, &query, file_filter.as_deref()) {
         Ok(card) => {
             write_json_response(card);
             ExitCode::SUCCESS

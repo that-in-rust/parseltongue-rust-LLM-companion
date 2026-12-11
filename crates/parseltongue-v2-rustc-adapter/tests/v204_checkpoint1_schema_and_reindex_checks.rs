@@ -4,8 +4,7 @@ use duckdb::Connection;
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, SnapshotFreshnessState,
     V2CooldownEvaluationResult, V2IndexMetadataRecord, V2RaDiagnosticRecord,
-    V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange, V2WorkspaceFileRecord,
-    WorkspaceFileStamp,
+    V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange, WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::{V2AdjacencyQueryPort, V2AdjacencyWritePort};
 use parseltongue_v2_rustc_adapter::{
@@ -65,6 +64,7 @@ fn sample_meta(
         ra_lsif_status: "ok".to_string(),
         ra_diagnostics_status: "ok".to_string(),
         manifest_mtime_ns: manifest_ns,
+        inactive_code_files_json: "[]".to_string(),
     }
 }
 
@@ -79,13 +79,10 @@ fn test_create_unconditional_empty_tables() {
     let conn = Connection::open(&db).expect("open");
     for table in [
         "v2_edges",
-        "v2_build_coverage",
         "v2_index_metadata",
         "v2_ra_symbols",
         "v2_ra_references",
         "v2_diagnostics",
-        "v2_ra_diagnostics",
-        "v2_workspace_files",
         "v2_trait_impls",
         "v2_call_edges",
         "v2_mir_control_flow",
@@ -94,6 +91,16 @@ fn test_create_unconditional_empty_tables() {
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap_or_else(|e| panic!("table/view {table} must exist unconditionally: {e}"));
         assert_eq!(count, 0);
+    }
+    for removed in [
+        "v2_build_coverage",
+        "v2_workspace_files",
+        "v2_ra_diagnostics",
+    ] {
+        assert!(
+            conn.prepare(&format!("SELECT 1 FROM {removed}")).is_err(),
+            "legacy table/view {removed} must NOT exist in strict 6-table schema"
+        );
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -133,8 +140,12 @@ fn test_persist_unified_diagnostics_sources() {
         .query_row("SELECT COUNT(*) FROM v2_diagnostics", [], |r| r.get(0))
         .expect("v2_diagnostics");
     let ra_only: i64 = conn
-        .query_row("SELECT COUNT(*) FROM v2_ra_diagnostics", [], |r| r.get(0))
-        .expect("v2_ra_diagnostics view");
+        .query_row(
+            "SELECT COUNT(*) FROM v2_diagnostics WHERE evidence_source = 'rust_analyzer'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v2_diagnostics ra_only");
     assert_eq!(total, 2);
     assert_eq!(ra_only, 1);
     let _ = fs::remove_dir_all(&dir);
@@ -269,18 +280,26 @@ fn test_extract_features_and_files() {
     let dir = temp_test_dir("ws-files");
     let db = dir.join("graph.duckdb");
     let mut store = V2IndexedAdjacencyStore::new();
-    store.set_workspace_files(vec![V2WorkspaceFileRecord {
-        file_path: "src/bin/server.rs".to_string(),
-        package_name: "mini-redis".to_string(),
-        indexed_in_features_csv: String::new(),
-        edge_count: 12,
-        inactive_diag_count: 5,
-    }]);
+    let mut meta = sample_meta(
+        "",
+        WorkspaceFileStamp {
+            file_count: 1,
+            max_mtime_ns: 10,
+            total_bytes: 100,
+        },
+        1000,
+        0,
+    );
+    meta.inactive_code_files_json = "[\"src/serde_bridge.rs\"]".to_string();
+    store.upsert_index_metadata_record(meta);
     store
         .persist_indexed_dataset_snapshot(&db)
         .expect("persist");
     let reloaded = V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&db).expect("reload");
-    assert_eq!(reloaded.workspace_file_records().len(), 1);
-    assert_eq!(reloaded.workspace_file_records()[0].inactive_diag_count, 5);
+    assert_eq!(reloaded.index_metadata_records().len(), 1);
+    assert_eq!(
+        reloaded.index_metadata_records()[0].inactive_code_files_json,
+        "[\"src/serde_bridge.rs\"]"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

@@ -2,9 +2,9 @@
 
 use duckdb::{AccessMode, Config, Connection, types::ValueRef};
 use parseltongue_core_row_types::{
-    LookupMatchQuality, SnapshotFreshnessState, V2DefaultMethodsStatus, V2IndexMetadataRecord,
-    V2RaReferenceRecord, V2RaSymbolRecord, V2SemanticEdgeRecord, V2SymbolLookupRequest,
-    V2TraitImplRecord, V2TraitRefKind, WorkspaceFileStamp,
+    EvidenceProvenanceKind, LookupMatchQuality, SnapshotFreshnessState, V2DefaultMethodsStatus,
+    V2ImplKind, V2IndexMetadataRecord, V2RaReferenceRecord, V2RaSymbolRecord, V2SemanticEdgeRecord,
+    V2SymbolLookupRequest, V2TraitImplRecord, V2TraitRefKind, WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use serde_json::{Map, Value, json};
@@ -160,7 +160,14 @@ pub fn inspect_database_schema_summary(db_path: &Path) -> Result<String, V2Store
     let mut out = String::new();
     out.push_str(&format!("Database: {}\n\n", db_path.display()));
 
-    for table in ["v2_edges", "v2_build_coverage"] {
+    for table in [
+        "v2_edges",
+        "v2_ra_symbols",
+        "v2_ra_references",
+        "v2_trait_impls",
+        "v2_diagnostics",
+        "v2_index_metadata",
+    ] {
         out.push_str(&format!("Table: {table}\n"));
         let mut stmt = conn.prepare(&format!("DESCRIBE {table}")).map_err(|e| {
             V2StoreQueryError::IoFailure {
@@ -413,60 +420,12 @@ pub fn read_snapshot_index_metadata(
     db_path: &Path,
 ) -> Result<Vec<V2IndexMetadataRecord>, V2StoreQueryError> {
     let conn = open_readonly_connection(db_path)?;
-    if let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare(
         "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
                 git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
                 available_features_json, indexed_packages_csv, cbm_project_name,
-                ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns
-         FROM v2_index_metadata",
-    ) {
-        let rows = stmt
-            .query_map([], |row| {
-                let features_csv: String = row.get(0)?;
-                let file_count: i64 = row.get(1)?;
-                let max_mtime_str: String = row.get(2)?;
-                let total_bytes: i64 = row.get(3)?;
-                let rustc_version: String = row.get(4)?;
-                let git_rev: Option<String> = row.get(5)?;
-                let index_attempt_id: String = row.get(6)?;
-                let indexed_at_epoch_ms: i64 = row.get(7)?;
-                let cbm_indexed: bool = row.get(8)?;
-                let freshness_str: String = row.get(9)?;
-                let available_features_json: String = row.get(10)?;
-                let indexed_packages_csv: String = row.get(11)?;
-                let cbm_project_name: Option<String> = row.get(12)?;
-                let ra_lsif_status: String = row.get(13)?;
-                let ra_diagnostics_status: String = row.get(14)?;
-                let manifest_mtime_str: String = row.get(15)?;
-                Ok(V2IndexMetadataRecord {
-                    features_csv,
-                    file_stamp: WorkspaceFileStamp {
-                        file_count: file_count.max(0) as u64,
-                        max_mtime_ns: max_mtime_str.parse::<u128>().unwrap_or(0),
-                        total_bytes: total_bytes.max(0) as u64,
-                    },
-                    rustc_version,
-                    git_rev,
-                    index_attempt_id,
-                    indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
-                    cbm_indexed,
-                    freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
-                    available_features_json,
-                    indexed_packages_csv,
-                    cbm_project_name,
-                    ra_lsif_status,
-                    ra_diagnostics_status,
-                    manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
-                })
-            })
-            .map_err(|e| V2StoreQueryError::IoFailure {
-                detail: format!("failed querying v2_index_metadata: {e}"),
-            })?;
-        return Ok(rows.flatten().collect());
-    }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
-                git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness
+                ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns,
+                inactive_code_files_json
          FROM v2_index_metadata",
     ) else {
         return Ok(Vec::new());
@@ -483,6 +442,13 @@ pub fn read_snapshot_index_metadata(
             let indexed_at_epoch_ms: i64 = row.get(7)?;
             let cbm_indexed: bool = row.get(8)?;
             let freshness_str: String = row.get(9)?;
+            let available_features_json: String = row.get(10)?;
+            let indexed_packages_csv: String = row.get(11)?;
+            let cbm_project_name: Option<String> = row.get(12)?;
+            let ra_lsif_status: String = row.get(13)?;
+            let ra_diagnostics_status: String = row.get(14)?;
+            let manifest_mtime_str: String = row.get(15)?;
+            let inactive_code_files_json: String = row.get(16)?;
             Ok(V2IndexMetadataRecord {
                 features_csv,
                 file_stamp: WorkspaceFileStamp {
@@ -496,12 +462,13 @@ pub fn read_snapshot_index_metadata(
                 indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
                 cbm_indexed,
                 freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
-                available_features_json: "[]".to_string(),
-                indexed_packages_csv: String::new(),
-                cbm_project_name: None,
-                ra_lsif_status: "unknown".to_string(),
-                ra_diagnostics_status: "unknown".to_string(),
-                manifest_mtime_ns: 0,
+                available_features_json,
+                indexed_packages_csv,
+                cbm_project_name,
+                ra_lsif_status,
+                ra_diagnostics_status,
+                manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
+                inactive_code_files_json,
             })
         })
         .map_err(|e| V2StoreQueryError::IoFailure {
@@ -908,13 +875,118 @@ pub fn execute_trait_impl_audit(
     }))
 }
 
-/// Extract compiler-verified trait impl records directly from rustc THIR/MIR DefPaths
-/// (capturing macro-expanded impls such as `<impl Sealed for u64>::write`).
+fn extract_impl_block_with_span(
+    lines: &[&str],
+    impl_start_idx: usize,
+) -> (String, u32, Vec<String>) {
+    let block = collect_brace_block_lines(lines, impl_start_idx);
+    let line_end = (impl_start_idx + block.len().max(1)) as u32;
+    let (header, methods) = extract_methods_from_impl_block(lines, impl_start_idx);
+    (header, line_end, methods)
+}
+
+fn strip_leading_generic_params(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('<') {
+        return trimmed;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return trimmed[idx + 1..].trim();
+                }
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+fn parse_impl_header_parts(impl_header: &str) -> (V2ImplKind, String, String) {
+    let without_unsafe = impl_header
+        .trim()
+        .strip_prefix("unsafe ")
+        .unwrap_or(impl_header.trim())
+        .trim();
+    let after_impl = without_unsafe
+        .strip_prefix("impl")
+        .unwrap_or(without_unsafe)
+        .trim();
+    let after_generics = strip_leading_generic_params(after_impl);
+    if let Some((lhs, rhs)) = after_generics.split_once(" for ") {
+        let trait_name = lhs.trim().to_string();
+        let impl_type = rhs
+            .split(" where ")
+            .next()
+            .unwrap_or(rhs)
+            .split('{')
+            .next()
+            .unwrap_or(rhs)
+            .trim()
+            .to_string();
+        (V2ImplKind::Trait, trait_name, impl_type)
+    } else {
+        let impl_type = after_generics
+            .split(" where ")
+            .next()
+            .unwrap_or(after_generics)
+            .split('{')
+            .next()
+            .unwrap_or(after_generics)
+            .trim()
+            .to_string();
+        (V2ImplKind::Inherent, String::new(), impl_type)
+    }
+}
+
+fn extract_compiler_impl_id_and_method(owner: &str) -> Option<(String, String)> {
+    let marker = "::{impl#";
+    let start = owner.find(marker)?;
+    let rest = &owner[start + 2..];
+    let close = rest.find('}')?;
+    let impl_id = rest[..=close].to_string();
+    let after = rest[close + 1..].trim_start_matches("::");
+    let method = after.split("::").next().unwrap_or("").trim().to_string();
+    Some((impl_id, method))
+}
+
+fn find_narrowest_enclosing_impl_index(
+    impls: &[V2TraitImplRecord],
+    file_path: &str,
+    line: u32,
+) -> Option<usize> {
+    impls
+        .iter()
+        .enumerate()
+        .filter(|(_, imp)| {
+            imp.impl_kind != V2ImplKind::MacroExpanded
+                && imp.file_path == file_path
+                && imp.line_start > 0
+                && imp.line_start <= line
+                && line <= imp.line_end
+        })
+        .min_by_key(|(_, imp)| imp.line_end.saturating_sub(imp.line_start))
+        .map(|(idx, _)| idx)
+}
+
+fn is_compiler_verified_edge(edge: &V2SemanticEdgeRecord) -> bool {
+    matches!(
+        edge.evidence_source,
+        EvidenceProvenanceKind::RustcThir | EvidenceProvenanceKind::RustcMir
+    )
+}
+
+type ImplSpanAndMethods = (u32, u32, std::collections::BTreeSet<String>);
+
+/// Extract compiler-verified trait impl records directly from explicit `<impl Trait for Type>`
+/// DefPaths when present in edges.
 pub fn extract_thir_trait_impls(edges: &[V2SemanticEdgeRecord]) -> Vec<V2TraitImplRecord> {
-    let mut grouped: std::collections::BTreeMap<
-        (String, String, String),
-        (u32, std::collections::BTreeSet<String>),
-    > = std::collections::BTreeMap::new();
+    let mut grouped: std::collections::BTreeMap<(String, String, String), ImplSpanAndMethods> =
+        std::collections::BTreeMap::new();
 
     for edge in edges {
         let Some(impl_start) = edge.owner.find("<impl ") else {
@@ -936,47 +1008,54 @@ pub fn extract_thir_trait_impls(edges: &[V2SemanticEdgeRecord]) -> Vec<V2TraitIm
         let after = rest[impl_end + 1..].trim_start_matches("::");
         let method_name = after.split("::").next().unwrap_or("").trim().to_string();
         let key = (trait_name, impl_type, edge.span.relative_file_path.clone());
+        let line_s = edge.span.line_columns[0];
+        let line_e = edge.span.line_columns[2].max(line_s);
         let entry = grouped
             .entry(key)
-            .or_insert_with(|| (edge.span.line_columns[0], std::collections::BTreeSet::new()));
-        if edge.span.line_columns[0] > 0 && (entry.0 == 0 || edge.span.line_columns[0] < entry.0) {
-            entry.0 = edge.span.line_columns[0];
+            .or_insert_with(|| (line_s, line_e, std::collections::BTreeSet::new()));
+        if line_s > 0 && (entry.0 == 0 || line_s < entry.0) {
+            entry.0 = line_s;
+        }
+        if line_e > entry.1 {
+            entry.1 = line_e;
         }
         if !method_name.is_empty() && !method_name.starts_with('{') {
-            entry.1.insert(method_name);
+            entry.2.insert(method_name);
         }
     }
 
     grouped
         .into_iter()
         .map(
-            |((trait_name, impl_type, file_path), (line_start, methods))| {
+            |((trait_name, impl_type, file_path), (line_start, line_end, methods))| {
                 let impl_header = format!("impl {trait_name} for {impl_type}");
                 V2TraitImplRecord {
                     trait_name,
                     impl_type,
+                    impl_kind: V2ImplKind::Trait,
                     impl_header,
                     file_path,
                     line_start,
+                    line_end: line_end.max(line_start),
                     overridden_methods: methods.into_iter().collect(),
                     inherited_default_methods: Vec::new(),
-                    default_methods_status: V2DefaultMethodsStatus::TraitDefinitionNotFound,
-                    evidence_source: "rustc_thir_impl".to_string(),
+                    default_methods_status: V2DefaultMethodsStatus::NotApplicable,
+                    evidence_source: "rustc_thir_verified".to_string(),
                 }
             },
         )
         .collect()
 }
 
-/// Merge compiler-verified THIR trait impls with source-scanned RA impl blocks.
+/// Materialize span-resolved trait, inherent, and macro-expanded impls (`REQ-RUST-234.1`).
 pub fn materialize_workspace_trait_impls(
     workspace_root: &Path,
     edges: &[V2SemanticEdgeRecord],
     ra_symbols: &[V2RaSymbolRecord],
     ra_references: &[V2RaReferenceRecord],
 ) -> Vec<V2TraitImplRecord> {
-    let mut records = extract_thir_trait_impls(edges);
-    let mut seen_structural: std::collections::HashSet<(String, usize)> =
+    let mut records: Vec<V2TraitImplRecord> = Vec::new();
+    let mut seen_literal: std::collections::HashSet<(String, usize)> =
         std::collections::HashSet::new();
     let mut file_cache: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -991,75 +1070,173 @@ pub fn materialize_workspace_trait_impls(
                 std::fs::read_to_string(workspace_root.join(def_file)).unwrap_or_default()
             });
             let lines: Vec<&str> = content.lines().collect();
-            let defaults =
-                extract_default_methods_from_trait(&lines, def_line.saturating_sub(1) as usize);
-            trait_defaults_by_short.insert(sym.symbol_short.clone(), defaults);
+            let line_idx = def_line.saturating_sub(1) as usize;
+            let def_src = lines.get(line_idx).copied().unwrap_or("").trim();
+            if !def_src.contains("trait ") {
+                continue;
+            }
+            let defaults = extract_default_methods_from_trait(&lines, line_idx);
+            let entry = trait_defaults_by_short
+                .entry(sym.symbol_short.clone())
+                .or_default();
+            for d in defaults {
+                if !entry.contains(&d) {
+                    entry.push(d);
+                }
+            }
         }
     }
 
+    // Collect every workspace .rs file seen in RA refs or compiler edges (covers #[cfg(feature)] files too)
+    let mut candidate_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for r in ra_references {
-        if r.line_start == 0 {
-            continue;
+        if !r.file_path.is_empty() {
+            candidate_files.insert(r.file_path.clone());
         }
-        let content = file_cache.entry(r.file_path.clone()).or_insert_with(|| {
-            std::fs::read_to_string(workspace_root.join(&r.file_path)).unwrap_or_default()
+    }
+    for e in edges {
+        if !e.span.relative_file_path.is_empty() {
+            candidate_files.insert(e.span.relative_file_path.clone());
+        }
+    }
+
+    for file_path in candidate_files {
+        let content = file_cache.entry(file_path.clone()).or_insert_with(|| {
+            std::fs::read_to_string(workspace_root.join(&file_path)).unwrap_or_default()
         });
         let lines: Vec<&str> = content.lines().collect();
-        let line_idx = r.line_start.saturating_sub(1) as usize;
-        let (kind, header_idx) = classify_reference_in_source(&lines, line_idx);
-        if kind != V2TraitRefKind::ImplBlock {
-            continue;
-        }
-        if !seen_structural.insert((r.file_path.clone(), header_idx)) {
-            continue;
-        }
-        let (impl_header, overridden_methods) = extract_methods_from_impl_block(&lines, header_idx);
-        let (trait_name, impl_type) = if let Some((lhs, rhs)) = impl_header.split_once(" for ") {
-            let t = lhs.trim_start_matches("impl").trim().to_string();
-            let ty = rhs
-                .split(['{', ' '])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            (t, ty)
-        } else {
-            (r.symbol_short.clone(), String::new())
-        };
-        let (inherited_default_methods, default_methods_status) =
-            if let Some(defaults) = trait_defaults_by_short.get(&r.symbol_short) {
-                let inh: Vec<String> = defaults
-                    .iter()
-                    .filter(|m| !overridden_methods.contains(m))
-                    .cloned()
-                    .collect();
-                (inh, V2DefaultMethodsStatus::Enumerated)
-            } else {
-                (
-                    Vec::new(),
-                    V2DefaultMethodsStatus::ExternalTraitDefaultsNotEnumerated,
-                )
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            let is_impl_header = (trimmed.starts_with("impl ")
+                || trimmed.starts_with("impl<")
+                || trimmed.starts_with("unsafe impl ")
+                || trimmed.starts_with("unsafe impl<"))
+                && !trimmed.contains('$');
+            if !is_impl_header || !seen_literal.insert((file_path.clone(), idx)) {
+                continue;
+            }
+            let (impl_header, line_end, overridden_methods) =
+                extract_impl_block_with_span(&lines, idx);
+            let (impl_kind, trait_name, impl_type) = parse_impl_header_parts(&impl_header);
+            if impl_type.is_empty() && trait_name.is_empty() {
+                continue;
+            }
+            let (inherited_default_methods, default_methods_status) = match impl_kind {
+                V2ImplKind::Inherent | V2ImplKind::MacroExpanded => {
+                    (Vec::new(), V2DefaultMethodsStatus::NotApplicable)
+                }
+                V2ImplKind::Trait => {
+                    let trait_short = extract_short_symbol_name(&trait_name);
+                    if let Some(defaults) = trait_defaults_by_short
+                        .get(&trait_name)
+                        .or_else(|| trait_defaults_by_short.get(&trait_short))
+                    {
+                        let inh: Vec<String> = defaults
+                            .iter()
+                            .filter(|m| !overridden_methods.contains(m))
+                            .cloned()
+                            .collect();
+                        (inh, V2DefaultMethodsStatus::Enumerated)
+                    } else {
+                        (
+                            Vec::new(),
+                            V2DefaultMethodsStatus::ExternalTraitDefaultsNotEnumerated,
+                        )
+                    }
+                }
             };
+            records.push(V2TraitImplRecord {
+                trait_name,
+                impl_type,
+                impl_kind,
+                impl_header,
+                file_path: file_path.clone(),
+                line_start: (idx + 1) as u32,
+                line_end,
+                overridden_methods,
+                inherited_default_methods,
+                default_methods_status,
+                evidence_source: "ra_lsif_source_scan".to_string(),
+            });
+        }
+    }
+
+    // Cross-verify literal impls via narrowest enclosing span, and collect macro-expanded {impl#N} rows
+    let mut macro_grouped: std::collections::BTreeMap<
+        (String, String),
+        (u32, u32, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
+
+    for edge in edges {
+        if !is_compiler_verified_edge(edge) {
+            continue;
+        }
+        let edge_line = edge.span.line_columns[0];
+        let edge_line_end = edge.span.line_columns[2].max(edge_line);
+        if let Some(matched_idx) =
+            find_narrowest_enclosing_impl_index(&records, &edge.span.relative_file_path, edge_line)
+        {
+            records[matched_idx].evidence_source = "rustc_thir_verified".to_string();
+        } else if let Some((impl_id, method)) = extract_compiler_impl_id_and_method(&edge.owner) {
+            let key = (edge.span.relative_file_path.clone(), impl_id);
+            let entry = macro_grouped
+                .entry(key)
+                .or_insert_with(|| (edge_line, edge_line_end, std::collections::BTreeSet::new()));
+            if edge_line > 0 && (entry.0 == 0 || edge_line < entry.0) {
+                entry.0 = edge_line;
+            }
+            if edge_line_end > entry.1 {
+                entry.1 = edge_line_end;
+            }
+            if !method.is_empty() && !method.starts_with('{') {
+                entry.2.insert(method);
+            }
+        }
+    }
+
+    for ((file_path, impl_id), (line_start, line_end, methods)) in macro_grouped {
         records.push(V2TraitImplRecord {
-            trait_name,
-            impl_type,
-            impl_header,
-            file_path: r.file_path.clone(),
-            line_start: (header_idx + 1) as u32,
-            overridden_methods,
-            inherited_default_methods,
-            default_methods_status,
-            evidence_source: "ra_lsif_source_scan".to_string(),
+            trait_name: String::new(),
+            impl_type: impl_id.clone(),
+            impl_kind: V2ImplKind::MacroExpanded,
+            impl_header: format!("macro-expanded {impl_id} at {file_path}:{line_start}"),
+            file_path,
+            line_start,
+            line_end: line_end.max(line_start),
+            overridden_methods: methods.into_iter().collect(),
+            inherited_default_methods: Vec::new(),
+            default_methods_status: V2DefaultMethodsStatus::NotApplicable,
+            evidence_source: "rustc_thir_macro_impl".to_string(),
         });
     }
+
+    // Include any explicit `<impl Trait for Type>` THIR records not already covered by a literal span
+    for explicit in extract_thir_trait_impls(edges) {
+        let already = records.iter().any(|r| {
+            r.file_path == explicit.file_path
+                && r.trait_name == explicit.trait_name
+                && r.impl_type == explicit.impl_type
+        });
+        if !already {
+            records.push(explicit);
+        }
+    }
+
+    records.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line_start.cmp(&b.line_start))
+            .then_with(|| a.impl_type.cmp(&b.impl_type))
+    });
     records
 }
 
-/// Unified `< 50 ms` offline context card for `parseltongue inspect <SYMBOL_OR_FILE>`.
+/// Unified read-only offline context card for `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH]`.
 pub fn execute_unified_symbol_inspect(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
+    file_filter: Option<&str>,
 ) -> Result<Value, V2StoreQueryError> {
     let conn = open_readonly_connection(db_path)?;
     let meta_rows = read_snapshot_index_metadata(db_path).unwrap_or_default();
@@ -1086,6 +1263,10 @@ pub fn execute_unified_symbol_inspect(
         .first()
         .and_then(|m| serde_json::from_str::<Vec<String>>(&m.available_features_json).ok())
         .unwrap_or_default();
+    let inactive_code_files: Vec<String> = meta_rows
+        .first()
+        .and_then(|m| serde_json::from_str::<Vec<String>>(&m.inactive_code_files_json).ok())
+        .unwrap_or_default();
     let cbm_project_name = meta_rows.first().and_then(|m| m.cbm_project_name.clone());
 
     let trimmed = query.trim();
@@ -1098,7 +1279,8 @@ pub fn execute_unified_symbol_inspect(
         "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature, def_file, def_line, ref_count
          FROM v2_ra_symbols
          WHERE symbol_short = ?1 OR symbol_id LIKE ?2 OR def_file LIKE ?2
-         LIMIT 25",
+         ORDER BY CASE WHEN symbol_short = ?1 THEN 0 ELSE 1 END, ref_count DESC
+         LIMIT 50",
     ) && let Ok(rows) = stmt.query_map(duckdb::params![trimmed, like_pat], |row| {
         Ok(json!({
             "symbol_id": row.get::<_, String>(0)?,
@@ -1111,36 +1293,87 @@ pub fn execute_unified_symbol_inspect(
             "ref_count": row.get::<_, i64>(7)?,
         }))
     }) {
-        definitions.extend(rows.flatten());
+        for item in rows.flatten() {
+            if let Some(ff) = file_filter
+                && !item["def_file"]
+                    .as_str()
+                    .is_some_and(|fp| file_path_matches_suffix(fp, ff))
+            {
+                continue;
+            }
+            definitions.push(item);
+            if definitions.len() >= 25 {
+                break;
+            }
+        }
+    }
+
+    let mut all_impls_by_file: std::collections::HashMap<String, Vec<(i64, i64)>> =
+        std::collections::HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT file_path, line_start, line_end
+         FROM v2_trait_impls
+         WHERE impl_kind != 'macro_expanded'",
+    ) && let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        for (fp, ls, le) in rows.flatten() {
+            all_impls_by_file.entry(fp).or_default().push((ls, le));
+        }
     }
 
     let mut verified_impls = Vec::new();
     let mut structural_impls = Vec::new();
+    let mut matched_impl_spans: Vec<(String, i64, i64)> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT trait_name, impl_type, impl_header, file_path, line_start,
-                overridden_methods_json, inherited_default_methods_json,
-                default_methods_status, evidence_source
+        "SELECT trait_name, impl_type, impl_kind, impl_header, file_path,
+                line_start, line_end, overridden_methods_json,
+                inherited_default_methods_json, default_methods_status, evidence_source
          FROM v2_trait_impls
          WHERE trait_name LIKE ?1 OR impl_type LIKE ?1 OR file_path LIKE ?1
-         LIMIT 50",
+         LIMIT 60",
     ) && let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |row| {
-        let ov_str: String = row.get(5)?;
-        let inh_str: String = row.get(6)?;
-        let ev: String = row.get(8)?;
+        let ov_str: String = row.get(7)?;
+        let inh_str: String = row.get(8)?;
+        let ev: String = row.get(10)?;
         Ok(json!({
             "trait_name": row.get::<_, String>(0)?,
             "impl_type": row.get::<_, String>(1)?,
-            "impl_header": row.get::<_, String>(2)?,
-            "file_path": row.get::<_, String>(3)?,
-            "line_start": row.get::<_, i64>(4)?,
+            "impl_kind": row.get::<_, String>(2)?,
+            "impl_header": row.get::<_, String>(3)?,
+            "file_path": row.get::<_, String>(4)?,
+            "line_start": row.get::<_, i64>(5)?,
+            "line_end": row.get::<_, i64>(6)?,
             "overridden_methods": serde_json::from_str::<Value>(&ov_str).unwrap_or_else(|_| json!([])),
             "inherited_default_methods": serde_json::from_str::<Value>(&inh_str).unwrap_or_else(|_| json!([])),
-            "default_methods_status": row.get::<_, String>(7)?,
+            "default_methods_status": row.get::<_, String>(9)?,
             "evidence_source": ev,
         }))
     }) {
         for item in rows.flatten() {
-            if item["evidence_source"] == "rustc_thir_impl" {
+            if let Some(ff) = file_filter
+                && !item["file_path"]
+                    .as_str()
+                    .is_some_and(|fp| file_path_matches_suffix(fp, ff))
+            {
+                continue;
+            }
+            if let (Some(fp), Some(ls), Some(le)) = (
+                item["file_path"].as_str(),
+                item["line_start"].as_i64(),
+                item["line_end"].as_i64(),
+            ) {
+                matched_impl_spans.push((fp.to_string(), ls, le));
+            }
+            let ev = item["evidence_source"].as_str().unwrap_or("");
+            if ev == "rustc_thir_verified"
+                || ev == "rustc_thir_macro_impl"
+                || ev == "rustc_thir_impl"
+            {
                 verified_impls.push(item);
             } else {
                 structural_impls.push(item);
@@ -1163,7 +1396,39 @@ pub fn execute_unified_symbol_inspect(
             related_files.insert(f.to_string());
         }
     }
+    for (fp, _, _) in &matched_impl_spans {
+        related_files.insert(fp.clone());
+    }
 
+    struct InspectEdgeRow {
+        cfg: String,
+        rel: String,
+        owner: String,
+        target: String,
+        fp: String,
+        line: i64,
+        ev: String,
+        detail: Option<String>,
+        guard_json: String,
+        from_impl_span: bool,
+    }
+    let map_edge_row =
+        |row: &duckdb::Row<'_>, from_impl_span: bool| -> duckdb::Result<InspectEdgeRow> {
+            Ok(InspectEdgeRow {
+                cfg: row.get(0)?,
+                rel: row.get(1)?,
+                owner: row.get(2)?,
+                target: row.get(3)?,
+                fp: row.get(4)?,
+                line: row.get(5)?,
+                ev: row.get(6)?,
+                detail: row.get(7)?,
+                guard_json: row.get(8)?,
+                from_impl_span,
+            })
+        };
+
+    let mut collected_edges: Vec<InspectEdgeRow> = Vec::new();
     let edge_sql = if is_file_query {
         "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
          FROM v2_edges
@@ -1175,125 +1440,113 @@ pub fn execute_unified_symbol_inspect(
          WHERE owner LIKE ?1 OR target LIKE ?1 OR owner_short = ?2 OR target_short = ?2
          LIMIT 120"
     };
-    struct InspectEdgeRow {
-        cfg: String,
-        rel: String,
-        owner: String,
-        target: String,
-        fp: String,
-        line: i64,
-        ev: String,
-        detail: Option<String>,
-        guard_json: String,
-    }
     if let Ok(mut stmt) = conn.prepare(edge_sql) {
-        let map_row = |row: &duckdb::Row<'_>| -> duckdb::Result<InspectEdgeRow> {
-            Ok(InspectEdgeRow {
-                cfg: row.get(0)?,
-                rel: row.get(1)?,
-                owner: row.get(2)?,
-                target: row.get(3)?,
-                fp: row.get(4)?,
-                line: row.get(5)?,
-                ev: row.get(6)?,
-                detail: row.get(7)?,
-                guard_json: row.get(8)?,
-            })
-        };
-        let collected: Vec<InspectEdgeRow> = if is_file_query {
-            stmt.query_map(duckdb::params![like_pat], map_row)
-                .map(|r| r.flatten().collect())
-                .unwrap_or_default()
-        } else {
-            stmt.query_map(duckdb::params![like_pat, trimmed], map_row)
-                .map(|r| r.flatten().collect())
-                .unwrap_or_default()
-        };
-        for r in collected {
-            let rel = r.rel;
-            let owner = r.owner;
-            related_files.insert(r.fp.clone());
-            let entry = json!({
-                "build_config": r.cfg,
-                "relation": rel,
-                "owner": owner,
-                "target": r.target,
-                "file_path": r.fp,
-                "line_start": r.line,
-                "evidence_source": r.ev,
-                "detail_label": r.detail,
-                "guard_types": serde_json::from_str::<Value>(&r.guard_json).unwrap_or_else(|_| json!([])),
-            });
-            match rel.as_str() {
-                "direct_fn_def" | "indirect_fn_ptr" | "other_callable" => {
-                    if is_file_query || owner.contains(trimmed) {
-                        outgoing_calls.push(entry);
-                    } else {
-                        incoming_calls.push(entry);
+        if is_file_query {
+            if let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |r| map_edge_row(r, false))
+            {
+                collected_edges.extend(rows.flatten());
+            }
+        } else if let Ok(rows) = stmt.query_map(duckdb::params![like_pat, trimmed], |r| {
+            map_edge_row(r, false)
+        }) {
+            collected_edges.extend(rows.flatten());
+        }
+    }
+
+    // Span-containment join for matched trait/inherent/macro impl blocks (narrowest enclosing span wins)
+    if !is_file_query
+        && !matched_impl_spans.is_empty()
+        && let Ok(mut span_stmt) = conn.prepare(
+            "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
+             FROM v2_edges
+             WHERE file_path = ?1 AND line_start >= ?2 AND line_start <= ?3
+             LIMIT 120",
+        )
+    {
+        for (fp, ls, le) in &matched_impl_spans {
+            if let Ok(rows) =
+                span_stmt.query_map(duckdb::params![fp, *ls, *le], |r| map_edge_row(r, true))
+            {
+                for r in rows.flatten() {
+                    let narrowest = all_impls_by_file.get(&r.fp).and_then(|spans| {
+                        spans
+                            .iter()
+                            .filter(|(s, e)| *s <= r.line && r.line <= *e)
+                            .min_by_key(|(s, e)| e.saturating_sub(*s))
+                            .copied()
+                    });
+                    if narrowest.is_none() || narrowest == Some((*ls, *le)) {
+                        collected_edges.push(r);
                     }
                 }
-                "implicit_try" => implicit_try.push(entry),
-                "implicit_drop" | "unwind_cleanup" => drops_and_unwind.push(entry),
-                "live_guard_at_call" => lock_guards_held.push(entry),
-                "vtable_unsize" => vtables.push(entry),
-                _ => {}
             }
         }
     }
 
-    let mut workspace_files = Vec::new();
-    let mut has_zero_edge_or_inactive = false;
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT file_path, package_name, indexed_in_features_csv, edge_count, inactive_diag_count
-         FROM v2_workspace_files
-         WHERE file_path LIKE ?1
-         LIMIT 25",
-    ) && let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |row| {
-        let edge_count: i64 = row.get(3)?;
-        let inactive_count: i64 = row.get(4)?;
-        Ok((
-            json!({
-                "file_path": row.get::<_, String>(0)?,
-                "package_name": row.get::<_, String>(1)?,
-                "indexed_in_features_csv": row.get::<_, String>(2)?,
-                "edge_count": edge_count,
-                "inactive_diag_count": inactive_count,
-            }),
-            edge_count == 0 || inactive_count > 0,
-        ))
-    }) {
-        for (item, flag) in rows.flatten() {
-            if flag {
-                has_zero_edge_or_inactive = true;
+    let mut seen_edges: std::collections::HashSet<(String, String, String, String, String, i64)> =
+        std::collections::HashSet::new();
+    for r in collected_edges {
+        if let Some(ff) = file_filter
+            && !file_path_matches_suffix(&r.fp, ff)
+        {
+            continue;
+        }
+        let dedup_key = (
+            r.cfg.clone(),
+            r.rel.clone(),
+            r.owner.clone(),
+            r.target.clone(),
+            r.fp.clone(),
+            r.line,
+        );
+        if !seen_edges.insert(dedup_key) {
+            continue;
+        }
+        related_files.insert(r.fp.clone());
+        let rel = r.rel;
+        let owner = r.owner;
+        let entry = json!({
+            "build_config": r.cfg,
+            "relation": rel,
+            "owner": owner,
+            "target": r.target,
+            "file_path": r.fp,
+            "line_start": r.line,
+            "evidence_source": r.ev,
+            "detail_label": r.detail,
+            "guard_types": serde_json::from_str::<Value>(&r.guard_json).unwrap_or_else(|_| json!([])),
+        });
+        match rel.as_str() {
+            "direct_fn_def" | "indirect_fn_ptr" | "other_callable" => {
+                if is_file_query || r.from_impl_span || owner.contains(trimmed) {
+                    outgoing_calls.push(entry);
+                } else {
+                    incoming_calls.push(entry);
+                }
             }
-            workspace_files.push(item);
+            "implicit_try" => implicit_try.push(entry),
+            "implicit_drop" | "unwind_cleanup" => drops_and_unwind.push(entry),
+            "live_guard_at_call" => lock_guards_held.push(entry),
+            "vtable_unsize" => vtables.push(entry),
+            _ => {}
         }
     }
 
     let mut diagnostics = Vec::new();
     let mut inactive_regions = Vec::new();
-    let diag_sql = if conn.prepare("SELECT 1 FROM v2_diagnostics LIMIT 1").is_ok() {
-        "SELECT crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source
-         FROM v2_diagnostics
-         WHERE file_path LIKE ?1
-         LIMIT 50"
-    } else {
-        "SELECT crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source
-         FROM v2_ra_diagnostics
-         WHERE file_path LIKE ?1
-         LIMIT 50"
-    };
     let diag_patterns: Vec<String> = if related_files.is_empty() {
         vec![like_pat.clone()]
     } else {
-        related_files
-            .into_iter()
-            .map(|f| format!("%{f}%"))
-            .collect()
+        related_files.iter().map(|f| format!("%{f}%")).collect()
     };
     let mut seen_diags: std::collections::HashSet<(String, i64, String, String)> =
         std::collections::HashSet::new();
-    if let Ok(mut stmt) = conn.prepare(diag_sql) {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source
+         FROM v2_diagnostics
+         WHERE file_path LIKE ?1
+         LIMIT 50",
+    ) {
         for pat in &diag_patterns {
             if let Ok(rows) = stmt.query_map(duckdb::params![pat], |row| {
                 let fp: String = row.get(1)?;
@@ -1331,7 +1584,10 @@ pub fn execute_unified_symbol_inspect(
         }
     }
 
-    let inactive_feature_hint = if (has_zero_edge_or_inactive || !inactive_regions.is_empty())
+    let query_hits_inactive_file = inactive_code_files
+        .iter()
+        .any(|f| f.contains(trimmed) || related_files.iter().any(|rf| f.contains(rf.as_str())));
+    let inactive_feature_hint = if (query_hits_inactive_file || !inactive_regions.is_empty())
         && !available_features.is_empty()
     {
         Some(format!(
@@ -1376,7 +1632,7 @@ pub fn execute_unified_symbol_inspect(
             "vtables": vtables,
         },
         "cfg_status": {
-            "workspace_files": workspace_files,
+            "inactive_code_files": inactive_code_files,
             "inactive_regions": inactive_regions,
             "inactive_feature_hint": inactive_feature_hint,
         },

@@ -465,8 +465,11 @@ fn test_execute_end_to_end_cli_apis() {
     .expect("implicit_try sql");
     assert_eq!(try_doc["rows"].as_array().expect("rows").len(), 138);
 
-    let cov_doc = execute_readonly_sql_json(&db_path, "SELECT * FROM v2_build_coverage")
-        .expect("coverage sql");
+    let cov_doc = execute_readonly_sql_json(
+        &db_path,
+        "SELECT crate_name, COUNT(*) AS edge_count FROM v2_edges GROUP BY crate_name",
+    )
+    .expect("coverage sql");
     assert!(!cov_doc["rows"].as_array().expect("cov").is_empty());
 
     assert!(

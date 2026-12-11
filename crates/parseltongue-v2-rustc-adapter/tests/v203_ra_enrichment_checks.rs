@@ -227,17 +227,18 @@ fn test_index_enriches_clean_crate_symbols() {
 }
 
 #[test]
-fn test_sop_documents_all_five_tables() {
+fn test_sop_documents_all_six_tables() {
     let sop = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parseltongue-sop/SOP.md"),
     )
     .expect("read SOP.md");
     for table in [
         "v2_edges",
-        "v2_build_coverage",
-        "v2_index_metadata",
         "v2_ra_symbols",
         "v2_ra_references",
+        "v2_trait_impls",
+        "v2_diagnostics",
+        "v2_index_metadata",
     ] {
         assert!(sop.contains(table), "SOP.md must document table {table}");
     }

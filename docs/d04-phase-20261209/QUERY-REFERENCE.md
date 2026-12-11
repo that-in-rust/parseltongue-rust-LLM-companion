@@ -11,7 +11,6 @@ parseltongue sql "<QUERY>"
 
 Run `parseltongue schema` to see live tables, columns, and distinct enum values in `.parseltongue/graph.duckdb`.
 - **`v2_edges`**: `crate_name`, `build_config`, `relation`, `owner`, `owner_short`, `target`, `target_short`, `file_path`, `line_start`, `col_start`, `line_end`, `col_end`, `byte_start`, `byte_end`, `evidence_source`, `from_hir_call`, `syntax_context`, `detail_label`, `secondary_type`, `basic_block`, `local_slot`, `guard_types_json`.
-- **`v2_build_coverage`**: `build_config`, `crate_name`, `edge_count`, `evidence_source`.
 
 ---
 
@@ -97,7 +96,8 @@ ORDER BY file_path, line_start;
 ## 8. Build Coverage & Broken-Target Provenance
 
 ```sql
-SELECT crate_name, build_config, edge_count, evidence_source
-FROM v2_build_coverage
+SELECT crate_name, build_config, COUNT(*) AS edge_count, evidence_source
+FROM v2_edges
+GROUP BY crate_name, build_config, evidence_source
 ORDER BY crate_name, build_config;
 ```

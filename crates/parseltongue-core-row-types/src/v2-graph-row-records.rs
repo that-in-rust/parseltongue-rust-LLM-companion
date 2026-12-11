@@ -189,24 +189,43 @@ pub struct V2IndexMetadataRecord {
     pub ra_lsif_status: String,
     pub ra_diagnostics_status: String,
     pub manifest_mtime_ns: u128,
+    pub inactive_code_files_json: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct V2WorkspaceFileRecord {
-    pub file_path: String,
-    pub package_name: String,
-    pub indexed_in_features_csv: String,
-    pub edge_count: u64,
-    pub inactive_diag_count: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum V2ImplKind {
+    Trait,
+    Inherent,
+    MacroExpanded,
+}
+
+impl V2ImplKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trait => "trait",
+            Self::Inherent => "inherent",
+            Self::MacroExpanded => "macro_expanded",
+        }
+    }
+
+    pub fn parse_label(raw: &str) -> Self {
+        match raw.trim() {
+            "inherent" => Self::Inherent,
+            "macro_expanded" => Self::MacroExpanded,
+            _ => Self::Trait,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct V2TraitImplRecord {
     pub trait_name: String,
     pub impl_type: String,
+    pub impl_kind: V2ImplKind,
     pub impl_header: String,
     pub file_path: String,
     pub line_start: u32,
+    pub line_end: u32,
     pub overridden_methods: Vec<String>,
     pub inherited_default_methods: Vec<String>,
     pub default_methods_status: V2DefaultMethodsStatus,
@@ -354,6 +373,7 @@ pub enum V2DefaultMethodsStatus {
     Enumerated,
     ExternalTraitDefaultsNotEnumerated,
     TraitDefinitionNotFound,
+    NotApplicable,
 }
 
 impl V2DefaultMethodsStatus {
@@ -362,6 +382,16 @@ impl V2DefaultMethodsStatus {
             Self::Enumerated => "enumerated",
             Self::ExternalTraitDefaultsNotEnumerated => "external_trait_defaults_not_enumerated",
             Self::TraitDefinitionNotFound => "trait_definition_not_found",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+
+    pub fn parse_label(raw: &str) -> Self {
+        match raw.trim() {
+            "enumerated" => Self::Enumerated,
+            "external_trait_defaults_not_enumerated" => Self::ExternalTraitDefaultsNotEnumerated,
+            "not_applicable" => Self::NotApplicable,
+            _ => Self::TraitDefinitionNotFound,
         }
     }
 }

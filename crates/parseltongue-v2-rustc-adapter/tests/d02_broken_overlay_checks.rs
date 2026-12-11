@@ -267,8 +267,8 @@ fn test_query_overlay_edges_offline() {
 
     let cov_doc = execute_readonly_sql_json(
         &db_path,
-        "SELECT evidence_source FROM v2_build_coverage LIMIT 1",
+        "SELECT DISTINCT evidence_source FROM v2_edges LIMIT 1",
     )
-    .expect("sql coverage");
+    .expect("sql evidence_source");
     assert_eq!(cov_doc["rows"][0]["evidence_source"], "ra-hir");
 }

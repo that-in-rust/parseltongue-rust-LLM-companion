@@ -8,11 +8,11 @@ Parseltongue is an **offline Rust LSP for coding agents**. Deep-Work Principle: 
 
 `parseltongue index` runs **four concurrent jobs** and persists into **two separate local stores**:
 
-| Store | Engine / Job | Tables / Views (Unconditionally Created) | Feature Scope | Works on Broken Repos? |
+| Store | Engine / Job | Tables / Views (Strict 6 Tables + 2 Views) | Feature Scope | Works on Broken Repos? |
 |---|---|---|---|---|
-| `.parseltongue/graph.duckdb` | **1. `rustc` THIR + MIR** | `v2_edges` (views: `v2_call_edges`, `v2_mir_control_flow`), `v2_trait_impls`, `v2_workspace_files`, `v2_build_coverage`, `v2_index_metadata` | **Exact per `--features` / `--package`** (`features_csv`) | L1 fallback + `rustc` JSON errors in `v2_diagnostics` |
+| `.parseltongue/graph.duckdb` | **1. `rustc` THIR + MIR** | `v2_edges` (views: `v2_call_edges`, `v2_mir_control_flow`), `v2_trait_impls`, `v2_index_metadata` | **Exact per `--features` / `--package`** (`features_csv`) | L1 fallback + `rustc` JSON errors in `v2_diagnostics` |
 | `.parseltongue/graph.duckdb` | **2. `rust-analyzer lsif`** | `v2_ra_symbols`, `v2_ra_references`, structural rows in `v2_trait_impls` | **Workspace default features only** | Yes |
-| `.parseltongue/graph.duckdb` | **3. Unified Diagnostics (`rustc` + RA)** | `v2_diagnostics` (compat view: `v2_ra_diagnostics`), bounded by `--ra-timeout-secs` (default `60s`) | `rustc` per `--features`; RA default features | Yes (`E0382`/`E0053` + RA) |
+| `.parseltongue/graph.duckdb` | **3. Unified Diagnostics (`rustc` + RA)** | `v2_diagnostics` (`evidence_source = 'rustc' \| 'rust_analyzer'`), bounded by `--ra-timeout-secs` (default `60s`) | `rustc` per `--features`; RA default features | Yes (`E0382`/`E0053` + RA) |
 | CBM local graph DB | **4. `codebase-memory-mcp` (v0.12.1)** | Separate structural graph (use `cbm_project_name` from `v2_index_metadata`) | Source-level, feature-agnostic | Yes |
 
 > **4-Command Primary Interface:** Use **`index` / `reindex`**, **`inspect <SYMBOL_OR_FILE>`** (one-shot `< 50 ms` context card covering definitions, verified vs. structural trait impls, callers/callees, inline MIR hazards, `#[cfg]` status, and `rustc` + RA diagnostics), **`sql`**, and **`cbm`** (`lookup` and `impls` remain supported as backward-compatible aliases).
@@ -48,11 +48,11 @@ parseltongue inspect src/bin/server.rs .
 ```
 **Post-index coverage gate (mandatory on feature-sensitive tasks):**
 ```sql
-SELECT features_csv, freshness, cbm_indexed FROM v2_index_metadata;
-SELECT build_config, crate_name, edge_count, evidence_source FROM v2_build_coverage ORDER BY build_config;
+SELECT features_csv, available_features_json, inactive_code_files_json, freshness, cbm_indexed FROM v2_index_metadata;
+SELECT build_config, crate_name, COUNT(*) AS edge_count, evidence_source FROM v2_edges GROUP BY 1, 2, 4 ORDER BY 1;
 ```
-- If the target feature is missing from `features_csv`, or an on-disk file under `#[cfg(feature)]` has zero rows in `v2_edges`, **re-index with `--features <F>` immediately**. Never treat absence from a default-only shard as absence from the codebase.
-- If `ra_diagnostics_timed_out` is `true`, `v2_ra_diagnostics` is **incomplete**, not clean — re-run with a higher `--ra-timeout-secs`.
+- If the target feature is missing from `features_csv`, or an on-disk file appears in `inactive_code_files_json`, **re-index with `--features <F>` immediately**. Never treat absence from a default-only shard as absence from the codebase.
+- If `ra_diagnostics_timed_out` is `true`, `v2_diagnostics` (RA rows) is **incomplete**, not clean — re-run with a higher `--ra-timeout-secs`.
 
 ### P2 — Normative Query Escalation Ladder
 Use the right verb first; escalate cleanly instead of repeating failed queries:
@@ -61,7 +61,7 @@ Use the right verb first; escalate cleanly instead of repeating failed queries:
 |---|---|---|---|
 | **1. Trait Impls** | Any trait / implementor / default-method audit | `parseltongue impls <TRAIT_OR_TYPE> [--file PATH] .` | Separates `impl` blocks from `use`/`where` in `< 50ms`. Cross-check with Recipe A if needed. |
 | **2. Ranked Lookup** | Symbol callers, callees, or span discovery | `parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] .` | If `exact_symbol_span`/`exact_symbol`, trust edges and read source. If `file_only`/`not_found`, go to Rung 3. |
-| **3. RA Semantic + Diagnostics SQL** | `lookup` missed or need full signatures / `#[cfg]` inactive blocks | `parseltongue sql "<SELECT ... FROM v2_ra_symbols/references/diagnostics>" .` | Check `v2_ra_diagnostics` for `inactive_code` if symbol seems missing. |
+| **3. RA Semantic + Diagnostics SQL** | `inspect` missed or need full signatures / `#[cfg]` inactive blocks | `parseltongue sql "<SELECT ... FROM v2_ra_symbols/references/diagnostics>" .` | Check `v2_diagnostics` for `inactive_code` if symbol seems missing. |
 | **4. Level 2 MIR SQL** | **Mandatory** for any `Drop`, unwind, `?`, or lock-guard hypothesis (or after `lookup` returns `not_found`) | `parseltongue sql "SELECT relation, owner_short, target_short, file_path, line_start, guard_types_json FROM v2_edges WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','negative_guard_released_before_call') AND file_path LIKE '%<file>' ORDER BY line_start" .` | Never conclude "no edge" on a memory/cleanup/panic bug without running this query. |
 | **5. CBM Structural Graph** | Cross-file architecture, call/data-flow path tracing, or source-level search | `parseltongue cbm <tool> --project <P> ...` (exact flags in Section 3) | Use verified flag syntax only; never guess tool names. |
 
@@ -72,7 +72,7 @@ Use the right verb first; escalate cleanly instead of repeating failed queries:
 
 ### P4 — Targeted Verification
 - Run only the targeted test (`cargo test --offline [--features F] --test <name>` or `-p <crate>`), not a blanket `cargo test` across unrelated workspace members.
-- Optionally query `v2_ra_diagnostics` for `severity IN ('error', 'warning')` after re-indexing to confirm no new warnings/errors.
+- Optionally query `v2_diagnostics` for `severity IN ('error', 'warning')` after re-indexing to confirm no new warnings/errors.
 
 ---
 
@@ -154,24 +154,26 @@ All `parseltongue sql` queries are **read-only `SELECT` / `WITH` / `EXPLAIN`** (
 | `file_path`, `line_start`, `col_start` | Workspace-relative file and 1-based line/column. |
 | `evidence_source` | `ra_lsif`. |
 
-### 4. `v2_ra_diagnostics` — Compiler/Analyzer Errors, Warnings & `#[cfg]` Inactive Code (`rust-analyzer diagnostics`, default features)
+### 4. `v2_trait_impls` — Span-Resolved Trait, Inherent & Macro Impls
+| Column | Meaning |
+|---|---|
+| `trait_name`, `impl_type`, `impl_kind` | Trait name (empty for `inherent`/`macro_expanded`), implementing type (or compiler `{impl#N}`), and `trait` \| `inherent` \| `macro_expanded`. |
+| `impl_header`, `file_path`, `line_start`, `line_end` | Source header and enclosing 1-based line span. |
+| `overridden_methods_json`, `inherited_default_methods_json`, `default_methods_status` | Methods defined in the impl block, inherited defaults, and `enumerated` \| `external_trait_defaults_not_enumerated` \| `not_applicable`. |
+| `evidence_source` | `rustc_thir_verified`, `rustc_thir_macro_impl`, or `ra_lsif_source_scan`. |
+
+### 5. `v2_diagnostics` — Unified `rustc` + `rust-analyzer` Errors, Warnings & `#[cfg]` Inactive Code
 | Column | Meaning |
 |---|---|
 | `crate_name` | Workspace crate emitting the diagnostic. |
 | `file_path`, `line_start`, `line_end`, `col_start` | Workspace-relative path and 1-based span. |
 | `severity` | `error`, `warning`, `weak_warning`, `hint`. |
-| `code` | Diagnostic code (e.g., `RustcHardError(...)`, `RaLint("inactive_code")`, `Clippy(...)`). |
+| `code` | Diagnostic code (e.g., `E0382`, `E0053`, `RaLint("inactive_code")`). |
 | `message` | Full multi-line diagnostic message. |
-| `evidence_source` | `ra_diagnostics`. |
+| `evidence_source` | `rustc` or `rust_analyzer`. |
 
-### 5. `v2_build_coverage` — Per-Target Compilation & Feature-Shard Coverage
-| Column | Meaning |
-|---|---|
-| `build_config`, `crate_name` | Exact Cargo target and feature shard indexed (including `lib`, `bin`, `proc-macro`). |
-| `edge_count`, `evidence_source` | Number of edges extracted and their provenance (`rustc_thir`, `ra-hir`, `prior-build`). Use this table to confirm a feature shard was actually compiled. |
-
-### 6. `v2_index_metadata` — Per-Feature Freshness & Workspace Stamp
-Keyed by `features_csv`. Stores `file_count`, `max_mtime_ns`, `total_bytes`, `rustc_version`, `git_rev`, `index_attempt_id`, `indexed_at_epoch_ms`, `cbm_indexed`, and `freshness` (`current` | `stale` | `unavailable`). Every `sql`, `lookup`, and `impls` response reports live `freshness` without spawning `rustc`.
+### 6. `v2_index_metadata` — Per-Feature Freshness, Features & Inactive Files
+Keyed by `features_csv`. Stores `file_count`, `max_mtime_ns`, `total_bytes`, `rustc_version`, `git_rev`, `index_attempt_id`, `indexed_at_epoch_ms`, `cbm_indexed`, `freshness` (`current` | `stale` | `unavailable`), `available_features_json`, `indexed_packages_csv`, `cbm_project_name`, `ra_lsif_status`, `ra_diagnostics_status`, `manifest_mtime_ns`, and `inactive_code_files_json`.
 
 ---
 
@@ -192,10 +194,10 @@ ORDER BY r.file_path, r.line_start;
 ```
 
 ### B. Audit `#[cfg(feature = ...)]` Active vs. Inactive Code Paths
-1. Check `#[cfg]`-disabled blocks in `v2_ra_diagnostics`:
+1. Check `#[cfg]`-disabled blocks in `v2_diagnostics`:
 ```sql
 SELECT crate_name, file_path, line_start, line_end, message
-FROM v2_ra_diagnostics
+FROM v2_diagnostics
 WHERE code LIKE '%inactive_code%'
 ORDER BY file_path, line_start;
 ```
@@ -218,8 +220,8 @@ ORDER BY file_path, line_start;
 
 ### D. Active Compiler/Analyzer Errors & Warnings (Excluding Hints & Inactive Code)
 ```sql
-SELECT crate_name, file_path, line_start, severity, code, message
-FROM v2_ra_diagnostics
+SELECT crate_name, file_path, line_start, severity, code, message, evidence_source
+FROM v2_diagnostics
 WHERE severity IN ('error', 'warning')
   AND code NOT LIKE '%inactive_code%'
 ORDER BY file_path, line_start;

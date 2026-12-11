@@ -354,12 +354,12 @@ fn test_sop_documents_six_tables() {
     .expect("read SOP.md");
     for required in [
         "v2_edges",
-        "v2_build_coverage",
-        "v2_index_metadata",
         "v2_ra_symbols",
         "v2_ra_references",
-        "v2_ra_diagnostics",
-        "parseltongue impls",
+        "v2_trait_impls",
+        "v2_diagnostics",
+        "v2_index_metadata",
+        "parseltongue inspect",
         "default features",
     ] {
         assert!(sop.contains(required), "SOP.md must document `{required}`");

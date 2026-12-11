@@ -207,7 +207,8 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
     let schema_str = String::from_utf8_lossy(&schema.stdout);
     assert!(schema_str.contains("owner_short"));
     assert!(schema_str.contains("target_short"));
-    assert!(schema_str.contains("v2_build_coverage"));
+    assert!(schema_str.contains("v2_trait_impls"));
+    assert!(schema_str.contains("v2_diagnostics"));
 
     // REQ-RUST-204.1: read-only SQL query using owner_short / target_short
     let sql = Command::new(parseltongue_bin())
@@ -262,7 +263,7 @@ fn test_report_missing_analyzer_error() {
     .unwrap();
 
     let broken = Command::new(parseltongue_bin())
-        .args(["index", ws.to_str().unwrap()])
+        .args(["index", "--force", ws.to_str().unwrap()])
         .env("PARSELTongue_RA_BIN", "/nonexistent/rust-analyzer-missing")
         .output()
         .unwrap();
