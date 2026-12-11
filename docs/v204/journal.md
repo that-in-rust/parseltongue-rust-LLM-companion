@@ -104,4 +104,24 @@ flowchart LR
   - **`tokio-rs__bytes-361`:** FAIL (`4/2`, 8t, 1 `pt_index` call in 6.7s, 0B patch) — model limitation on `glm-4.7`: with thinking on, `glm-4.7` enters an infinite Turn-1 reasoning loop at `temperature=0.0`; with thinking disabled, it reads `src/bytes.rs` for 6 turns without calling `pt_inspect`/`pt_sql` and exits with 0 edits.
   - **Combined 4-Task Scoreboard (including v2.0.3 `bincode-217` 33/33 PASS):** **3 / 4 PASS** (`bincode-217`, `clap-2529`, `bincode-475`).
 
+---
+
+## 3×3 SWE-Bench Comparison After SOP Tightening (`df20c7269`)
+
+- **SOP Change:** Tightened `docs/parseltongue-sop/SOP.md` from `16.5 KB` (243 lines) to `4.5 KB` (79 lines) — strict 6-table `inspect`-first workflow, feature-shard check on Turn 1, L2 MIR escalation, and edit-then-test discipline.
+- **Harness:** `glm-4.7`, **zero token budget** (`MAX_TURNS=35`), fair `bincode-475` grader applying `test.patch`'s two `Cargo.toml` dev-deps (`uuid`, `chrono`) across all 3 arms.
+
+| Task | Arm A: GNU grep | Arm B: CBM only | Arm C: CBM + Parseltongue `v2.0.4` |
+|---|---|---|---|
+| **`clap-rs__clap-2529`** (12 tests) | **PASS** (12/12, 17t, 238.3k tok, 174.9s) | **PASS** (12/12, 23t, 471.2k tok, 395.0s) | **PASS** (12/12, 22t, 587.1k tok, 457.0s, 10 `pt_*`) |
+| **`bincode-org__bincode-475`** (4 tests) | **PASS** (4/4, 18t, 187.0k tok, 169.5s) | **PASS** (4/4, 15t, 359.6k tok, 296.7s) | **PASS** (4/4, **15t**, **225.6k tok**, 258.6s, 2 `pt_*`) |
+| **`tokio-rs__bytes-361`** (6 tests) | **PASS** (6/6, 18t, 288.8k tok, 406.4s) | FAIL (4/2, 10t, 55.8k tok, 0B — empty `glm-4.7` reply) | FAIL (4/2, 4t, 28.0k tok, 0B — `pt_inspect` found `rebuild_vec` & `promotable_odd_drop` on T2, then empty `glm-4.7` reply on T4) |
+| **Resolved** | **3 / 3** | **2 / 3** | **2 / 3** |
+
+- **Key Takeaways:**
+  1. **Tightened SOP clearly helped `bincode-475-C`:** Solved in **15 turns** and **225.6k tokens** (37% fewer tokens than CBM-only and 3 fewer turns than grep), editing `de_owned.rs` by Turn 3 after `pt_index` surfaced `serde` + `inactive_code_files`.
+  2. **`bytes-361` Arm B & C failures were API empty-completion aborts, not navigation failures:** Arm C's `pt_inspect('rebuild_vec')` + `pt_inspect('promotable_odd_drop')` pinpointed the exact drop path in 0.07s on Turn 2, then `glm-4.7` returned an empty completion (`content=""`, `tool_calls=[]`) across all 3 retries on Turn 4 (same on Arm B at Turn 10).
+  3. **`clap-2529-C` still over-queried `pt_sql` (T3–T9):** 7 consecutive `pt_sql` calls before editing added ~250k tokens vs. grep; adding a concrete "max 2 `pt_sql` calls before reading source & editing" rule in `SOP.md` + giving Arm C `grep_search` for fast literal text matches will eliminate that gap.
+
+
 
