@@ -30,3 +30,25 @@ flowchart LR
   1. Confirm whether `parseltongue card <SYMBOL>` + persisted `v2_rustc_diagnostics` join Checkpoint 1/2.
   2. Begin **Checkpoint 1 — Phase 1: STUB** (`V204-01`, `V204-02`, `V204-03`).
 - **Blockers / Open Questions:** Awaiting user go-ahead on including `parseltongue card` + `v2_rustc_diagnostics` before starting Checkpoint 1 STUB.
+
+---
+
+## Checkpoint 1 — Schema Hardening, Workspace Manifest & Clean Re-Index (`V204-01`–`V204-03`)
+
+- **Current TDD Phase:** `REFACTOR -> COMPLETE`
+- **Tests Written (`v204_checkpoint1_schema_and_reindex_checks.rs` — 6/6 RED -> 6/6 GREEN):**
+  - `test_create_unconditional_empty_tables` — PASS (all 8 tables + 3 views created unconditionally on empty store, 0 `Catalog Error`)
+  - `test_persist_unified_diagnostics_sources` — PASS (unified `v2_diagnostics` holds both `rustc` `E0382` and `rust_analyzer` `inactive_code`; backward-compat `v2_ra_diagnostics` view filters `rust_analyzer`)
+  - `test_drop_stale_feature_shards` — PASS (drops older-stamp carried-over feature shards while preserving current shard)
+  - `test_enforce_cooldown_gate_policy` — PASS (180s cooldown skips `.rs` edits inside window; bypasses on `>= 180s`, `Cargo.toml`/`Cargo.lock` edits, and `--force`/`reindex`)
+  - `test_parse_rustc_json_diagnostics` — PASS (extracts `E0382` + 1-based spans from `cargo check --message-format=json`)
+  - `test_extract_features_and_files` — PASS (`discover_workspace_features` finds `otel` on `mini-redis`, `v2_workspace_files` round-trips)
+- **Workspace Quality Gates:**
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, 0 production `unsafe`/`unwrap`/`expect`/`panic`)
+  - `cargo test --workspace`: **66/66 PASS** (`d02_cli` 2/2, `d04_v2_cli` 9/9, `v202_cli` 5/5, `d02_overlay` 5/5, `d04_ingestion` 10/10, `fixture3_parity` 8/8, `v202_spec` 9/9, `v203_diag_impls` 7/7, `v203_ra` 5/5, `v204_cp1` 6/6)
+- **Implementation Decisions & Rationale:**
+  - Kept `v2_ra_diagnostics` as a SQL VIEW over `v2_diagnostics WHERE evidence_source = 'rust_analyzer'` so every existing v2.0.3 query stays 100% compatible while unifying `rustc` + RA diagnostics in one table.
+  - Added `parseltongue reindex [DIR]` (alias for `index --force`), `--all-features` (opt-in), `--package` / `-p`, and `--cooldown-secs` (default `180`).
+- **Next Steps:** Checkpoint 2 — `parseltongue inspect <SYMBOL_OR_FILE>`, materialized `v2_trait_impls` (`rustc_thir_impl` + `ra_lsif_source_scan`), index stage timings, CBM guardrails, and `SOP.md` sync.
+

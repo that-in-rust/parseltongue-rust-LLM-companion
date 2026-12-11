@@ -240,6 +240,12 @@ fn test_freshness_detects_stale_after_edit() {
         indexed_at_epoch_ms: 1,
         cbm_indexed: true,
         freshness: SnapshotFreshnessState::Current,
+        available_features_json: "[]".to_string(),
+        indexed_packages_csv: String::new(),
+        cbm_project_name: None,
+        ra_lsif_status: "ok".to_string(),
+        ra_diagnostics_status: "ok".to_string(),
+        manifest_mtime_ns: 0,
     };
     assert_eq!(
         evaluate_snapshot_freshness_state(Some(&meta), &stamp1),

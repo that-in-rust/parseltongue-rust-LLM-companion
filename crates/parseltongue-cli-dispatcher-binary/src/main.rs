@@ -5,15 +5,17 @@
 )]
 
 use parseltongue_core_row_types::{
-    BuildConfigIdentityKey, SnapshotFreshnessState, V2IndexMetadataRecord,
-    V2RaOverlayExtractionResult, V2SymbolLookupRequest,
+    BuildConfigIdentityKey, SnapshotFreshnessState, V2CooldownEvaluationResult,
+    V2IndexMetadataRecord, V2RaOverlayExtractionResult, V2SymbolLookupRequest,
+    V2WorkspaceFileRecord,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
 };
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
-    compute_workspace_file_stamp, evaluate_workspace_metadata_freshness,
+    collect_workspace_rs_files, compute_manifest_max_mtime_ns, compute_workspace_file_stamp,
+    evaluate_reindex_cooldown_gate, evaluate_workspace_metadata_freshness,
     execute_ranked_symbol_lookup, execute_readonly_sql_json, execute_trait_impl_audit,
     extract_workspace_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_summary,
     read_current_rustc_version, read_optional_git_revision, read_snapshot_index_metadata,
@@ -163,11 +165,34 @@ fn compute_live_freshness_label(dir: &Path, db_path: &Path) -> &'static str {
     evaluate_workspace_metadata_freshness(&records, &live_stamp).as_str()
 }
 
-fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool, u64), String> {
+struct ParsedIndexArgs {
+    dir: PathBuf,
+    features: Vec<String>,
+    all_features: bool,
+    packages: Vec<String>,
+    force: bool,
+    ra_timeout_secs: u64,
+    cooldown_secs: u64,
+}
+
+fn derive_cbm_project_name(workspace_root: &Path) -> String {
+    let abs = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    abs.display()
+        .to_string()
+        .trim_start_matches('/')
+        .replace(['/', '\\'], "-")
+}
+
+fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexArgs, String> {
     let mut dir: Option<PathBuf> = None;
     let mut features: Vec<String> = Vec::new();
-    let mut force = false;
+    let mut all_features = false;
+    let mut packages: Vec<String> = Vec::new();
+    let mut force = force_default;
     let mut ra_timeout_secs: u64 = 60;
+    let mut cooldown_secs: u64 = 180;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -183,6 +208,17 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool, u64)
                 );
                 i += 2;
             }
+            "--all-features" => {
+                all_features = true;
+                i += 1;
+            }
+            "--package" | "-p" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --package".to_string());
+                };
+                packages.push(val.trim().to_string());
+                i += 2;
+            }
             "--force" => {
                 force = true;
                 i += 1;
@@ -194,6 +230,15 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool, u64)
                 ra_timeout_secs = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --ra-timeout-secs value: {val}"))?;
+                i += 2;
+            }
+            "--cooldown-secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --cooldown-secs".to_string());
+                };
+                cooldown_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --cooldown-secs value: {val}"))?;
                 i += 2;
             }
             arg if arg.starts_with('-') => {
@@ -208,22 +253,32 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool, u64)
             }
         }
     }
-    Ok((
-        dir.unwrap_or_else(|| PathBuf::from(".")),
+    Ok(ParsedIndexArgs {
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         features,
+        all_features,
+        packages,
         force,
         ra_timeout_secs,
-    ))
+        cooldown_secs,
+    })
 }
 
-fn run_index_command(args: &[String]) -> ExitCode {
-    let (workspace_root, features, force, ra_timeout_secs) = match parse_index_args(args) {
+fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
+    let parsed = match parse_index_args(args, force_default) {
         Ok(parsed) => parsed,
         Err(msg) => {
             let _ = writeln!(io::stderr(), "{msg}\n{}", usage_text());
             return ExitCode::from(2);
         }
     };
+    let workspace_root = parsed.dir;
+    let features = parsed.features;
+    let all_features = parsed.all_features;
+    let packages = parsed.packages;
+    let force = parsed.force;
+    let ra_timeout_secs = parsed.ra_timeout_secs;
+    let cooldown_secs = parsed.cooldown_secs;
     if !workspace_root.exists() {
         let _ = writeln!(
             io::stderr(),
@@ -243,34 +298,90 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let output_path = default_db_path(&workspace_root);
     let target_dir = isolated_cargo_target_dir(&workspace_root);
     let start = Instant::now();
-    let features_csv = normalize_features_csv(&features);
+    let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
+    let available_features = collector.discover_workspace_features().unwrap_or_default();
+    let effective_features = if all_features {
+        available_features.clone()
+    } else {
+        features.clone()
+    };
+    let features_csv = normalize_features_csv(&effective_features);
+    let indexed_packages_csv = {
+        let mut pkgs = packages.clone();
+        pkgs.sort();
+        pkgs.dedup();
+        pkgs.join(",")
+    };
     let live_stamp = compute_workspace_file_stamp(&workspace_root).ok();
+    let live_manifest_mtime_ns = compute_manifest_max_mtime_ns(&workspace_root);
     let rustc_version = read_current_rustc_version();
 
     if !force
         && output_path.exists()
         && let Some(ref stamp) = live_stamp
         && let Ok(meta_rows) = read_snapshot_index_metadata(&output_path)
-        && let Some(existing_meta) = meta_rows.iter().find(|m| m.features_csv == features_csv)
-        && existing_meta.freshness == SnapshotFreshnessState::Current
-        && &existing_meta.file_stamp == stamp
-        && existing_meta.rustc_version == rustc_version
+        && let Some(existing_meta) = meta_rows.iter().find(|m| {
+            m.features_csv == features_csv && m.indexed_packages_csv == indexed_packages_csv
+        })
     {
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        write_json_response(json!({
-            "workspace_root": workspace_root.display().to_string(),
-            "output_db_path": output_path.display().to_string(),
-            "features": features_csv,
-            "reused": true,
-            "freshness": SnapshotFreshnessState::Current.as_str(),
-            "cbm_indexed": existing_meta.cbm_indexed,
-            "elapsed_ms": elapsed_ms,
-        }));
-        return ExitCode::SUCCESS;
+        if existing_meta.freshness == SnapshotFreshnessState::Current
+            && &existing_meta.file_stamp == stamp
+            && existing_meta.rustc_version == rustc_version
+        {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            write_json_response(json!({
+                "workspace_root": workspace_root.display().to_string(),
+                "output_db_path": output_path.display().to_string(),
+                "features": features_csv,
+                "available_features": available_features,
+                "reused": true,
+                "cooldown_skipped": false,
+                "freshness": SnapshotFreshnessState::Current.as_str(),
+                "cbm_indexed": existing_meta.cbm_indexed,
+                "cbm_project_name": existing_meta.cbm_project_name,
+                "elapsed_ms": elapsed_ms,
+            }));
+            return ExitCode::SUCCESS;
+        }
+        if let V2CooldownEvaluationResult::SkipCooldown {
+            age_secs,
+            next_reindex_in_secs,
+            modified_files,
+        } = evaluate_reindex_cooldown_gate(
+            Some(existing_meta),
+            stamp,
+            live_manifest_mtime_ns,
+            current_epoch_ms(),
+            cooldown_secs,
+            force,
+            Vec::new(),
+        ) {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            write_json_response(json!({
+                "workspace_root": workspace_root.display().to_string(),
+                "output_db_path": output_path.display().to_string(),
+                "features": features_csv,
+                "available_features": available_features,
+                "reused": true,
+                "cooldown_skipped": true,
+                "freshness": SnapshotFreshnessState::Stale.as_str(),
+                "age_secs": age_secs,
+                "next_reindex_in_secs": next_reindex_in_secs,
+                "modified_files": modified_files,
+                "hint": "Run parseltongue reindex (or index --force) to bypass the 3-minute cooldown immediately.",
+                "cbm_indexed": existing_meta.cbm_indexed,
+                "cbm_project_name": existing_meta.cbm_project_name,
+                "elapsed_ms": elapsed_ms,
+            }));
+            return ExitCode::SUCCESS;
+        }
     }
 
-    let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
-    let discovery = match collector.discover_workspace_targets_detailed(&features) {
+    let discovery = match collector.discover_workspace_targets_filtered(
+        &effective_features,
+        &packages,
+        all_features,
+    ) {
         Ok(d) => d,
         Err(err) => {
             let _ = writeln!(io::stderr(), "{err}");
@@ -286,6 +397,11 @@ fn run_index_command(args: &[String]) -> ExitCode {
             .unwrap_or_else(|_| V2IndexedAdjacencyStore::new())
     } else {
         V2IndexedAdjacencyStore::new()
+    };
+    let dropped_stale_feature_shards = if let Some(ref stamp) = live_stamp {
+        store.drop_stale_feature_shards(stamp, &features_csv)
+    } else {
+        Vec::new()
     };
 
     let mut targets_succeeded = 0usize;
@@ -457,22 +573,83 @@ fn run_index_command(args: &[String]) -> ExitCode {
 
     let mut ra_symbols_indexed = 0usize;
     let mut ra_references_indexed = 0usize;
-    if let Some(enriched) = ra_enrichment_res {
+    let ra_lsif_status = if let Some(enriched) = ra_enrichment_res {
         if ra_version.is_none() && !enriched.rust_analyzer_version.is_empty() {
             ra_version = Some(enriched.rust_analyzer_version);
         }
         ra_symbols_indexed = enriched.symbols.len();
         ra_references_indexed = enriched.references.len();
         store.set_ra_semantic_enrichment(enriched.symbols, enriched.references);
-    }
+        "ok".to_string()
+    } else {
+        "unavailable".to_string()
+    };
 
     let mut ra_diagnostics_indexed = 0usize;
     let mut ra_diagnostics_timed_out = false;
-    if let Some(diag_ext) = ra_diag_res {
+    let ra_diagnostics_status = if let Some(diag_ext) = ra_diag_res {
         ra_diagnostics_timed_out = diag_ext.timed_out;
         ra_diagnostics_indexed = diag_ext.diagnostics.len();
         store.set_ra_diagnostics(diag_ext.diagnostics);
+        if ra_diagnostics_timed_out {
+            "timed_out".to_string()
+        } else {
+            "ok".to_string()
+        }
+    } else {
+        "unavailable".to_string()
+    };
+
+    let rustc_diagnostics_indexed = if !targets_failed.is_empty() || targets_ra_overlay > 0 {
+        let rustc_diags =
+            collector.collect_rustc_json_diagnostics(&effective_features, &packages, all_features);
+        let count = rustc_diags.len();
+        store.append_diagnostic_records(rustc_diags);
+        count
+    } else {
+        0
+    };
+
+    // Populate v2_workspace_files manifest from on-disk .rs files + edge & inactive_code counts
+    let rs_files = collect_workspace_rs_files(&workspace_root).unwrap_or_default();
+    let mut edge_counts_by_file: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    for edge in store.all_edges() {
+        *edge_counts_by_file
+            .entry(edge.span.relative_file_path.clone())
+            .or_insert(0) += 1;
     }
+    let mut inactive_counts_by_file: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    for diag in store.ra_diagnostic_records() {
+        if diag.code.contains("inactive_code") {
+            *inactive_counts_by_file
+                .entry(diag.file_path.clone())
+                .or_insert(0) += 1;
+        }
+    }
+    let mut inactive_code_files: Vec<String> = Vec::new();
+    let ws_file_records: Vec<V2WorkspaceFileRecord> = rs_files
+        .into_iter()
+        .map(|file_path| {
+            let edge_count = edge_counts_by_file.get(&file_path).copied().unwrap_or(0);
+            let inactive_diag_count = inactive_counts_by_file
+                .get(&file_path)
+                .copied()
+                .unwrap_or(0);
+            if inactive_diag_count > 0 {
+                inactive_code_files.push(file_path.clone());
+            }
+            V2WorkspaceFileRecord {
+                file_path,
+                package_name: String::new(),
+                indexed_in_features_csv: features_csv.clone(),
+                edge_count,
+                inactive_diag_count,
+            }
+        })
+        .collect();
+    store.set_workspace_files(ws_file_records);
 
     if let Some(ref err) = cbm_error {
         let _ = writeln!(io::stderr(), "warning: {err}");
@@ -507,6 +684,17 @@ fn run_index_command(args: &[String]) -> ExitCode {
                 indexed_at_epoch_ms: now_ms,
                 cbm_indexed,
                 freshness: SnapshotFreshnessState::Current,
+                available_features_json: serde_json::to_string(&available_features)
+                    .unwrap_or_else(|_| "[]".to_string()),
+                indexed_packages_csv: indexed_packages_csv.clone(),
+                cbm_project_name: if cbm_indexed {
+                    Some(derive_cbm_project_name(&workspace_root))
+                } else {
+                    None
+                },
+                ra_lsif_status: ra_lsif_status.clone(),
+                ra_diagnostics_status: ra_diagnostics_status.clone(),
+                manifest_mtime_ns: live_manifest_mtime_ns,
             });
         } else if targets_prior_preserved > 0 {
             store.mark_index_metadata_stale(&features_csv);
@@ -533,9 +721,18 @@ fn run_index_command(args: &[String]) -> ExitCode {
         "workspace_root": workspace_root.display().to_string(),
         "output_db_path": output_path.display().to_string(),
         "features": features_csv,
+        "available_features": available_features,
+        "indexed_packages": packages,
+        "inactive_code_files": inactive_code_files,
+        "dropped_stale_feature_shards": dropped_stale_feature_shards,
+        "rustc_diagnostics_indexed": rustc_diagnostics_indexed,
+        "ra_lsif_status": ra_lsif_status,
+        "ra_diagnostics_status": ra_diagnostics_status,
         "reused": false,
+        "cooldown_skipped": false,
         "freshness": snapshot_freshness.as_str(),
         "cbm_indexed": cbm_indexed,
+        "cbm_project_name": if cbm_indexed { Some(derive_cbm_project_name(&workspace_root)) } else { None },
         "cbm_error": cbm_error,
         "targets_discovered": targets.len(),
         "targets_skipped": targets_skipped,
@@ -851,7 +1048,8 @@ fn dispatch(args: &[String]) -> ExitCode {
             let _ = writeln!(io::stderr(), "usage: {SOP_COMMAND}");
             ExitCode::from(2)
         }
-        "index" => run_index_command(&args[1..]),
+        "index" => run_index_command(&args[1..], false),
+        "reindex" => run_index_command(&args[1..], true),
         "lookup" => run_lookup_command(&args[1..]),
         "impls" => run_impls_command(&args[1..]),
         "cbm" => run_cbm_command(&args[1..]),

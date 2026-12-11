@@ -407,11 +407,62 @@ pub fn execute_ranked_symbol_lookup(
     }))
 }
 
-/// Read persisted `v2_index_metadata` rows from a DuckDB snapshot (read-only).
+/// Read persisted `v2_index_metadata` rows from a DuckDB snapshot (read-only, v2.0.3+ compatible).
 pub fn read_snapshot_index_metadata(
     db_path: &Path,
 ) -> Result<Vec<V2IndexMetadataRecord>, V2StoreQueryError> {
     let conn = open_readonly_connection(db_path)?;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
+                git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
+                available_features_json, indexed_packages_csv, cbm_project_name,
+                ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns
+         FROM v2_index_metadata",
+    ) {
+        let rows = stmt
+            .query_map([], |row| {
+                let features_csv: String = row.get(0)?;
+                let file_count: i64 = row.get(1)?;
+                let max_mtime_str: String = row.get(2)?;
+                let total_bytes: i64 = row.get(3)?;
+                let rustc_version: String = row.get(4)?;
+                let git_rev: Option<String> = row.get(5)?;
+                let index_attempt_id: String = row.get(6)?;
+                let indexed_at_epoch_ms: i64 = row.get(7)?;
+                let cbm_indexed: bool = row.get(8)?;
+                let freshness_str: String = row.get(9)?;
+                let available_features_json: String = row.get(10)?;
+                let indexed_packages_csv: String = row.get(11)?;
+                let cbm_project_name: Option<String> = row.get(12)?;
+                let ra_lsif_status: String = row.get(13)?;
+                let ra_diagnostics_status: String = row.get(14)?;
+                let manifest_mtime_str: String = row.get(15)?;
+                Ok(V2IndexMetadataRecord {
+                    features_csv,
+                    file_stamp: WorkspaceFileStamp {
+                        file_count: file_count.max(0) as u64,
+                        max_mtime_ns: max_mtime_str.parse::<u128>().unwrap_or(0),
+                        total_bytes: total_bytes.max(0) as u64,
+                    },
+                    rustc_version,
+                    git_rev,
+                    index_attempt_id,
+                    indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
+                    cbm_indexed,
+                    freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+                    available_features_json,
+                    indexed_packages_csv,
+                    cbm_project_name,
+                    ra_lsif_status,
+                    ra_diagnostics_status,
+                    manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
+                })
+            })
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed querying v2_index_metadata: {e}"),
+            })?;
+        return Ok(rows.flatten().collect());
+    }
     let Ok(mut stmt) = conn.prepare(
         "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
                 git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness
@@ -444,6 +495,12 @@ pub fn read_snapshot_index_metadata(
                 indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
                 cbm_indexed,
                 freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+                available_features_json: "[]".to_string(),
+                indexed_packages_csv: String::new(),
+                cbm_project_name: None,
+                ra_lsif_status: "unknown".to_string(),
+                ra_diagnostics_status: "unknown".to_string(),
+                manifest_mtime_ns: 0,
             })
         })
         .map_err(|e| V2StoreQueryError::IoFailure {

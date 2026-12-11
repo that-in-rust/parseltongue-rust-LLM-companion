@@ -1,6 +1,6 @@
 use parseltongue_core_row_types::{
-    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, V2SemanticEdgeRecord,
-    V2SourceSpanRange,
+    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, V2RaDiagnosticRecord,
+    V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use std::collections::{BTreeSet, HashMap};
@@ -285,6 +285,169 @@ impl RustcThirMirCollector {
             }
         }
         pkg_name.to_string()
+    }
+
+    /// Discover all non-default optional Cargo features across workspace packages.
+    pub fn discover_workspace_features(&self) -> Result<Vec<String>, V2StoreQueryError> {
+        let meta = self.load_workspace_metadata()?;
+        let mut features = BTreeSet::new();
+        if let Some(packages) = meta.get("packages").and_then(serde_json::Value::as_array) {
+            for pkg in packages {
+                let declared = extract_package_feature_map(pkg);
+                for feat_name in declared.keys() {
+                    if feat_name != "default" {
+                        features.insert(feat_name.clone());
+                    }
+                }
+            }
+        }
+        Ok(features.into_iter().collect())
+    }
+
+    /// Discover workspace targets filtered by optional package names and `--all-features`.
+    pub fn discover_workspace_targets_filtered(
+        &self,
+        features: &[String],
+        packages: &[String],
+        all_features: bool,
+    ) -> Result<WorkspaceTargetDiscovery, V2StoreQueryError> {
+        let effective_features = if all_features {
+            self.discover_workspace_features()?
+        } else {
+            features.to_vec()
+        };
+        let mut discovery = self.discover_workspace_targets_detailed(&effective_features)?;
+        if !packages.is_empty() {
+            let wanted: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
+            discovery.targets.retain(|t| {
+                t.package_name
+                    .as_deref()
+                    .is_some_and(|name| wanted.contains(name))
+            });
+        }
+        Ok(discovery)
+    }
+
+    /// Parse `cargo check --message-format=json` lines into unified diagnostics.
+    pub fn parse_rustc_json_diagnostics(stdout: &str) -> Vec<V2RaDiagnosticRecord> {
+        let mut out = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if val.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
+                continue;
+            }
+            let crate_name = val
+                .get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let Some(msg_obj) = val.get("message") else {
+                continue;
+            };
+            let level = msg_obj
+                .get("level")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("warning");
+            if !matches!(level, "error" | "warning") {
+                continue;
+            }
+            let code = msg_obj
+                .get("code")
+                .and_then(|c| c.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(level)
+                .to_string();
+            let message = msg_obj
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let primary_span = msg_obj
+                .get("spans")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|spans| {
+                    spans
+                        .iter()
+                        .find(|s| {
+                            s.get("is_primary").and_then(serde_json::Value::as_bool) == Some(true)
+                        })
+                        .or_else(|| spans.first())
+                });
+            let Some(span) = primary_span else {
+                continue;
+            };
+            let file_path = span
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .replace('\\', "/");
+            if file_path.is_empty() {
+                continue;
+            }
+            let line_start = span
+                .get("line_start")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as u32;
+            let line_end = span
+                .get("line_end")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::from(line_start)) as u32;
+            let col_start = span
+                .get("column_start")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as u32;
+            out.push(V2RaDiagnosticRecord {
+                crate_name,
+                file_path,
+                line_start,
+                line_end,
+                col_start,
+                severity: V2RaDiagnosticSeverity::parse_label(level),
+                code,
+                message,
+                evidence_source: "rustc".to_string(),
+            });
+        }
+        out
+    }
+
+    /// Run `cargo check --message-format=json` to capture rustc compiler diagnostics on broken targets.
+    pub fn collect_rustc_json_diagnostics(
+        &self,
+        features: &[String],
+        packages: &[String],
+        all_features: bool,
+    ) -> Vec<V2RaDiagnosticRecord> {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("check")
+            .arg("--manifest-path")
+            .arg(self.workspace_root.join("Cargo.toml"))
+            .arg("--message-format=json");
+        if packages.is_empty() {
+            cmd.arg("--workspace");
+        } else {
+            for pkg in packages {
+                cmd.arg("-p").arg(self.resolve_cargo_package_spec(pkg));
+            }
+        }
+        if all_features {
+            cmd.arg("--all-features");
+        } else if !features.is_empty() {
+            cmd.arg("--features").arg(features.join(","));
+        }
+        cmd.env("CARGO_TARGET_DIR", &self.cargo_target_dir);
+        let Ok(output) = cmd.output() else {
+            return Vec::new();
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Self::parse_rustc_json_diagnostics(&stdout)
     }
 
     pub fn discover_workspace_targets_detailed(

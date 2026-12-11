@@ -183,6 +183,64 @@ pub struct V2IndexMetadataRecord {
     pub indexed_at_epoch_ms: u64,
     pub cbm_indexed: bool,
     pub freshness: SnapshotFreshnessState,
+    pub available_features_json: String,
+    pub indexed_packages_csv: String,
+    pub cbm_project_name: Option<String>,
+    pub ra_lsif_status: String,
+    pub ra_diagnostics_status: String,
+    pub manifest_mtime_ns: u128,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2WorkspaceFileRecord {
+    pub file_path: String,
+    pub package_name: String,
+    pub indexed_in_features_csv: String,
+    pub edge_count: u64,
+    pub inactive_diag_count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2TraitImplRecord {
+    pub trait_name: String,
+    pub impl_type: String,
+    pub impl_header: String,
+    pub file_path: String,
+    pub line_start: u32,
+    pub overridden_methods: Vec<String>,
+    pub inherited_default_methods: Vec<String>,
+    pub default_methods_status: V2DefaultMethodsStatus,
+    pub evidence_source: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum V2CooldownEvaluationResult {
+    RunIndex,
+    SkipCooldown {
+        age_secs: u64,
+        next_reindex_in_secs: u64,
+        modified_files: Vec<String>,
+    },
+}
+
+/// Extract normalized comma-separated features from a build_config label.
+pub fn extract_features_csv_from_build_config(build_config: &str) -> String {
+    let trimmed = build_config
+        .strip_prefix("ra-overlay:")
+        .unwrap_or(build_config);
+    let prefix = trimmed.split(':').next().unwrap_or("");
+    let prefix = prefix.strip_prefix("features=").unwrap_or(prefix);
+    if prefix.is_empty() || prefix == "default" {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = prefix
+        .split(['+', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .collect();
+    parts.sort_unstable();
+    parts.dedup();
+    parts.join(",")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

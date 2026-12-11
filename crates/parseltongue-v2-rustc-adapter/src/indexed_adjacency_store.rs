@@ -1,9 +1,10 @@
 use duckdb::{Connection, params};
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, SnapshotFreshnessState,
-    V2BuildCoverageRecord, V2IndexMetadataRecord, V2RaDiagnosticRecord, V2RaDiagnosticSeverity,
-    V2RaReferenceRecord, V2RaSymbolRecord, V2SemanticEdgeRecord, V2SourceSpanRange,
-    WorkspaceFileStamp,
+    V2BuildCoverageRecord, V2DefaultMethodsStatus, V2IndexMetadataRecord, V2RaDiagnosticRecord,
+    V2RaDiagnosticSeverity, V2RaReferenceRecord, V2RaSymbolRecord, V2SemanticEdgeRecord,
+    V2SourceSpanRange, V2TraitImplRecord, V2WorkspaceFileRecord, WorkspaceFileStamp,
+    extract_features_csv_from_build_config,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
@@ -18,6 +19,8 @@ pub struct V2IndexedAdjacencyStore {
     ra_symbols: Vec<V2RaSymbolRecord>,
     ra_references: Vec<V2RaReferenceRecord>,
     ra_diagnostics: Vec<V2RaDiagnosticRecord>,
+    workspace_files: Vec<V2WorkspaceFileRecord>,
+    trait_impls: Vec<V2TraitImplRecord>,
     edges: Vec<V2SemanticEdgeRecord>,
     outgoing_by_owner: HashMap<String, Vec<usize>>,
     incoming_by_target: HashMap<String, Vec<usize>>,
@@ -68,6 +71,76 @@ impl V2IndexedAdjacencyStore {
 
     pub fn ra_diagnostic_records(&self) -> &[V2RaDiagnosticRecord] {
         &self.ra_diagnostics
+    }
+
+    pub fn append_diagnostic_records(&mut self, extra: Vec<V2RaDiagnosticRecord>) {
+        self.ra_diagnostics.extend(extra);
+    }
+
+    pub fn set_workspace_files(&mut self, files: Vec<V2WorkspaceFileRecord>) {
+        self.workspace_files = files;
+    }
+
+    pub fn workspace_file_records(&self) -> &[V2WorkspaceFileRecord] {
+        &self.workspace_files
+    }
+
+    pub fn set_trait_impls(&mut self, impls: Vec<V2TraitImplRecord>) {
+        self.trait_impls = impls;
+    }
+
+    pub fn trait_impl_records(&self) -> &[V2TraitImplRecord] {
+        &self.trait_impls
+    }
+
+    pub fn all_edges(&self) -> &[V2SemanticEdgeRecord] {
+        &self.edges
+    }
+
+    /// Drop carried-over feature shards from older file stamps (returns dropped feature labels).
+    pub fn drop_stale_feature_shards(
+        &mut self,
+        current_stamp: &WorkspaceFileStamp,
+        current_features_csv: &str,
+    ) -> Vec<String> {
+        let normalize = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "default" {
+                String::new()
+            } else {
+                let mut parts: Vec<&str> = trimmed
+                    .split([',', '+'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "default")
+                    .collect();
+                parts.sort_unstable();
+                parts.dedup();
+                parts.join(",")
+            }
+        };
+        let current_norm = normalize(current_features_csv);
+        let mut stale_keys: Vec<String> = Vec::new();
+        let mut stale_norms: BTreeSet<String> = BTreeSet::new();
+        for (feat_key, meta) in &self.metadata_by_features {
+            let feat_norm = normalize(feat_key);
+            if feat_norm != current_norm && &meta.file_stamp != current_stamp {
+                stale_keys.push(feat_key.clone());
+                stale_norms.insert(feat_norm);
+            }
+        }
+        if stale_keys.is_empty() {
+            return Vec::new();
+        }
+        for key in &stale_keys {
+            self.metadata_by_features.remove(key);
+        }
+        self.shards.retain(|(cfg, _crate_name), _| {
+            let shard_norm = extract_features_csv_from_build_config(cfg);
+            !stale_norms.contains(&shard_norm)
+        });
+        self.rebuild_indexes();
+        stale_keys.sort();
+        stale_keys
     }
 
     fn rebuild_indexes(&mut self) {
@@ -216,6 +289,53 @@ impl V2IndexedAdjacencyStore {
         }
         if let Ok(mut meta_stmt) = conn.prepare(
             "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
+                    git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
+                    available_features_json, indexed_packages_csv, cbm_project_name,
+                    ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns
+             FROM v2_index_metadata",
+        ) && let Ok(meta_rows) = meta_stmt.query_map([], |row| {
+            let features_csv: String = row.get(0)?;
+            let file_count: i64 = row.get(1)?;
+            let max_mtime_str: String = row.get(2)?;
+            let total_bytes: i64 = row.get(3)?;
+            let rustc_version: String = row.get(4)?;
+            let git_rev: Option<String> = row.get(5)?;
+            let index_attempt_id: String = row.get(6)?;
+            let indexed_at_epoch_ms: i64 = row.get(7)?;
+            let cbm_indexed: bool = row.get(8)?;
+            let freshness_str: String = row.get(9)?;
+            let available_features_json: String = row.get(10)?;
+            let indexed_packages_csv: String = row.get(11)?;
+            let cbm_project_name: Option<String> = row.get(12)?;
+            let ra_lsif_status: String = row.get(13)?;
+            let ra_diagnostics_status: String = row.get(14)?;
+            let manifest_mtime_str: String = row.get(15)?;
+            Ok(V2IndexMetadataRecord {
+                features_csv,
+                file_stamp: WorkspaceFileStamp {
+                    file_count: file_count.max(0) as u64,
+                    max_mtime_ns: max_mtime_str.parse::<u128>().unwrap_or(0),
+                    total_bytes: total_bytes.max(0) as u64,
+                },
+                rustc_version,
+                git_rev,
+                index_attempt_id,
+                indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
+                cbm_indexed,
+                freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+                available_features_json,
+                indexed_packages_csv,
+                cbm_project_name,
+                ra_lsif_status,
+                ra_diagnostics_status,
+                manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
+            })
+        }) {
+            for meta in meta_rows.flatten() {
+                store.upsert_index_metadata_record(meta);
+            }
+        } else if let Ok(mut meta_stmt) = conn.prepare(
+            "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
                     git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness
              FROM v2_index_metadata",
         ) && let Ok(meta_rows) = meta_stmt.query_map([], |row| {
@@ -242,6 +362,12 @@ impl V2IndexedAdjacencyStore {
                 indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
                 cbm_indexed,
                 freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+                available_features_json: "[]".to_string(),
+                indexed_packages_csv: String::new(),
+                cbm_project_name: None,
+                ra_lsif_status: "unknown".to_string(),
+                ra_diagnostics_status: "unknown".to_string(),
+                manifest_mtime_ns: 0,
             })
         }) {
             for meta in meta_rows.flatten() {
@@ -289,28 +415,82 @@ impl V2IndexedAdjacencyStore {
         }) {
             store.ra_references = ref_rows.flatten().collect();
         }
-        if let Ok(mut diag_stmt) = conn.prepare(
+        let diag_query = if conn.prepare("SELECT 1 FROM v2_diagnostics LIMIT 1").is_ok() {
             "SELECT crate_name, file_path, line_start, line_end, col_start,
                     severity, code, message, evidence_source
-             FROM v2_ra_diagnostics",
-        ) && let Ok(diag_rows) = diag_stmt.query_map([], |row| {
-            let line_start: i64 = row.get(2)?;
-            let line_end: i64 = row.get(3)?;
-            let col_start: i64 = row.get(4)?;
-            let sev_str: String = row.get(5)?;
-            Ok(V2RaDiagnosticRecord {
-                crate_name: row.get(0)?,
-                file_path: row.get(1)?,
+             FROM v2_diagnostics"
+        } else {
+            "SELECT crate_name, file_path, line_start, line_end, col_start,
+                    severity, code, message, evidence_source
+             FROM v2_ra_diagnostics"
+        };
+        if let Ok(mut diag_stmt) = conn.prepare(diag_query)
+            && let Ok(diag_rows) = diag_stmt.query_map([], |row| {
+                let line_start: i64 = row.get(2)?;
+                let line_end: i64 = row.get(3)?;
+                let col_start: i64 = row.get(4)?;
+                let sev_str: String = row.get(5)?;
+                Ok(V2RaDiagnosticRecord {
+                    crate_name: row.get(0)?,
+                    file_path: row.get(1)?,
+                    line_start: line_start.max(0) as u32,
+                    line_end: line_end.max(0) as u32,
+                    col_start: col_start.max(0) as u32,
+                    severity: V2RaDiagnosticSeverity::parse_label(&sev_str),
+                    code: row.get(6)?,
+                    message: row.get(7)?,
+                    evidence_source: row.get(8)?,
+                })
+            })
+        {
+            store.ra_diagnostics = diag_rows.flatten().collect();
+        }
+        if let Ok(mut wf_stmt) = conn.prepare(
+            "SELECT file_path, package_name, indexed_in_features_csv, edge_count, inactive_diag_count
+             FROM v2_workspace_files",
+        ) && let Ok(wf_rows) = wf_stmt.query_map([], |row| {
+            let edge_count: i64 = row.get(3)?;
+            let inactive_diag_count: i64 = row.get(4)?;
+            Ok(V2WorkspaceFileRecord {
+                file_path: row.get(0)?,
+                package_name: row.get(1)?,
+                indexed_in_features_csv: row.get(2)?,
+                edge_count: edge_count.max(0) as u64,
+                inactive_diag_count: inactive_diag_count.max(0) as u64,
+            })
+        }) {
+            store.workspace_files = wf_rows.flatten().collect();
+        }
+        if let Ok(mut ti_stmt) = conn.prepare(
+            "SELECT trait_name, impl_type, impl_header, file_path, line_start,
+                    overridden_methods_json, inherited_default_methods_json,
+                    default_methods_status, evidence_source
+             FROM v2_trait_impls",
+        ) && let Ok(ti_rows) = ti_stmt.query_map([], |row| {
+            let line_start: i64 = row.get(4)?;
+            let ov_json: String = row.get(5)?;
+            let inh_json: String = row.get(6)?;
+            let status_str: String = row.get(7)?;
+            let default_methods_status = match status_str.as_str() {
+                "enumerated" => V2DefaultMethodsStatus::Enumerated,
+                "external_trait_defaults_not_enumerated" => {
+                    V2DefaultMethodsStatus::ExternalTraitDefaultsNotEnumerated
+                }
+                _ => V2DefaultMethodsStatus::TraitDefinitionNotFound,
+            };
+            Ok(V2TraitImplRecord {
+                trait_name: row.get(0)?,
+                impl_type: row.get(1)?,
+                impl_header: row.get(2)?,
+                file_path: row.get(3)?,
                 line_start: line_start.max(0) as u32,
-                line_end: line_end.max(0) as u32,
-                col_start: col_start.max(0) as u32,
-                severity: V2RaDiagnosticSeverity::parse_label(&sev_str),
-                code: row.get(6)?,
-                message: row.get(7)?,
+                overridden_methods: serde_json::from_str(&ov_json).unwrap_or_default(),
+                inherited_default_methods: serde_json::from_str(&inh_json).unwrap_or_default(),
+                default_methods_status,
                 evidence_source: row.get(8)?,
             })
         }) {
-            store.ra_diagnostics = diag_rows.flatten().collect();
+            store.trait_impls = ti_rows.flatten().collect();
         }
         store.rebuild_indexes();
         Ok(store)
@@ -404,6 +584,7 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
             "CREATE TABLE v2_edges (
                 crate_name VARCHAR NOT NULL,
                 build_config VARCHAR NOT NULL,
+                features_csv VARCHAR NOT NULL,
                 relation VARCHAR NOT NULL,
                 owner VARCHAR NOT NULL,
                 owner_short VARCHAR NOT NULL,
@@ -427,63 +608,154 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
             );
             CREATE TABLE v2_build_coverage (
                 build_config VARCHAR NOT NULL,
+                features_csv VARCHAR NOT NULL,
                 crate_name VARCHAR NOT NULL,
                 edge_count BIGINT NOT NULL,
                 evidence_source VARCHAR NOT NULL
-            );",
+            );
+            CREATE TABLE v2_index_metadata (
+                features_csv VARCHAR NOT NULL,
+                file_count BIGINT NOT NULL,
+                max_mtime_ns VARCHAR NOT NULL,
+                total_bytes BIGINT NOT NULL,
+                rustc_version VARCHAR NOT NULL,
+                git_rev VARCHAR,
+                index_attempt_id VARCHAR NOT NULL,
+                indexed_at_epoch_ms BIGINT NOT NULL,
+                cbm_indexed BOOLEAN NOT NULL,
+                freshness VARCHAR NOT NULL,
+                available_features_json VARCHAR NOT NULL,
+                indexed_packages_csv VARCHAR NOT NULL,
+                cbm_project_name VARCHAR,
+                ra_lsif_status VARCHAR NOT NULL,
+                ra_diagnostics_status VARCHAR NOT NULL,
+                manifest_mtime_ns VARCHAR NOT NULL
+            );
+            CREATE TABLE v2_ra_symbols (
+                symbol_id VARCHAR NOT NULL,
+                symbol_short VARCHAR NOT NULL,
+                module_path VARCHAR NOT NULL,
+                symbol_kind VARCHAR NOT NULL,
+                signature VARCHAR NOT NULL,
+                def_file VARCHAR,
+                def_line BIGINT,
+                ref_count BIGINT NOT NULL,
+                evidence_source VARCHAR NOT NULL
+            );
+            CREATE TABLE v2_ra_references (
+                symbol_id VARCHAR NOT NULL,
+                symbol_short VARCHAR NOT NULL,
+                symbol_kind VARCHAR NOT NULL,
+                ref_kind VARCHAR NOT NULL,
+                file_path VARCHAR NOT NULL,
+                line_start BIGINT NOT NULL,
+                col_start BIGINT NOT NULL,
+                evidence_source VARCHAR NOT NULL
+            );
+            CREATE TABLE v2_diagnostics (
+                crate_name VARCHAR NOT NULL,
+                file_path VARCHAR NOT NULL,
+                line_start BIGINT NOT NULL,
+                line_end BIGINT NOT NULL,
+                col_start BIGINT NOT NULL,
+                severity VARCHAR NOT NULL,
+                code VARCHAR NOT NULL,
+                message VARCHAR NOT NULL,
+                evidence_source VARCHAR NOT NULL
+            );
+            CREATE TABLE v2_workspace_files (
+                file_path VARCHAR NOT NULL,
+                package_name VARCHAR NOT NULL,
+                indexed_in_features_csv VARCHAR NOT NULL,
+                edge_count BIGINT NOT NULL,
+                inactive_diag_count BIGINT NOT NULL
+            );
+            CREATE TABLE v2_trait_impls (
+                trait_name VARCHAR NOT NULL,
+                impl_type VARCHAR NOT NULL,
+                impl_header VARCHAR NOT NULL,
+                file_path VARCHAR NOT NULL,
+                line_start BIGINT NOT NULL,
+                overridden_methods_json VARCHAR NOT NULL,
+                inherited_default_methods_json VARCHAR NOT NULL,
+                default_methods_status VARCHAR NOT NULL,
+                evidence_source VARCHAR NOT NULL
+            );
+            CREATE VIEW v2_call_edges AS
+                SELECT * FROM v2_edges
+                WHERE relation IN ('direct_fn_def', 'indirect_fn_ptr', 'other_callable');
+            CREATE VIEW v2_mir_control_flow AS
+                SELECT * FROM v2_edges
+                WHERE relation NOT IN ('direct_fn_def', 'indirect_fn_ptr', 'other_callable');
+            CREATE VIEW v2_ra_diagnostics AS
+                SELECT * FROM v2_diagnostics
+                WHERE evidence_source = 'rust_analyzer';",
         )
         .map_err(|e| V2StoreQueryError::IoFailure {
             detail: format!("failed initializing v2 DuckDB schema: {e}"),
         })?;
+
+        let mut sorted_edges: Vec<(&str, &V2SemanticEdgeRecord)> = self
+            .shards
+            .iter()
+            .flat_map(|((_cfg, crate_name), shard_edges)| {
+                shard_edges.iter().map(move |e| (crate_name.as_str(), e))
+            })
+            .collect();
+        sorted_edges.sort_by(|(_, a), (_, b)| {
+            a.span
+                .relative_file_path
+                .cmp(&b.span.relative_file_path)
+                .then_with(|| a.span.line_columns[0].cmp(&b.span.line_columns[0]))
+                .then_with(|| a.span.line_columns[1].cmp(&b.span.line_columns[1]))
+        });
 
         let mut appender = conn
             .appender("v2_edges")
             .map_err(|e| V2StoreQueryError::IoFailure {
                 detail: format!("failed opening DuckDB appender: {e}"),
             })?;
-        for ((_cfg, crate_name), shard_edges) in &self.shards {
-            for edge in shard_edges {
-                let guard_json = serde_json::to_string(&edge.guard_types).map_err(|e| {
-                    V2StoreQueryError::ParseFailure {
-                        detail: format!("failed encoding guard_types: {e}"),
-                    }
+        for (crate_name, edge) in sorted_edges {
+            let guard_json = serde_json::to_string(&edge.guard_types).map_err(|e| {
+                V2StoreQueryError::ParseFailure {
+                    detail: format!("failed encoding guard_types: {e}"),
+                }
+            })?;
+            let owner_short = crate::readonly_sql_runner::extract_short_symbol_name(&edge.owner);
+            let target_short = crate::readonly_sql_runner::extract_short_symbol_name(&edge.target);
+            let features_csv = extract_features_csv_from_build_config(edge.build_config.as_str());
+            let byte_start = edge.span.byte_range.map(|r| r[0] as i64);
+            let byte_end = edge.span.byte_range.map(|r| r[1] as i64);
+            let syntax_ctx = edge.syntax_context.map(i64::from);
+            appender
+                .append_row(params![
+                    crate_name,
+                    edge.build_config.as_str(),
+                    features_csv,
+                    edge.relation.as_str(),
+                    edge.owner,
+                    owner_short,
+                    edge.target,
+                    target_short,
+                    edge.span.relative_file_path,
+                    i64::from(edge.span.line_columns[0]),
+                    i64::from(edge.span.line_columns[1]),
+                    i64::from(edge.span.line_columns[2]),
+                    i64::from(edge.span.line_columns[3]),
+                    byte_start,
+                    byte_end,
+                    edge.evidence_source.as_str(),
+                    edge.from_hir_call,
+                    syntax_ctx,
+                    edge.detail_label,
+                    edge.secondary_type,
+                    edge.basic_block,
+                    edge.local_slot,
+                    guard_json,
+                ])
+                .map_err(|e| V2StoreQueryError::IoFailure {
+                    detail: format!("failed appending v2_edges row: {e}"),
                 })?;
-                let owner_short =
-                    crate::readonly_sql_runner::extract_short_symbol_name(&edge.owner);
-                let target_short =
-                    crate::readonly_sql_runner::extract_short_symbol_name(&edge.target);
-                let byte_start = edge.span.byte_range.map(|r| r[0] as i64);
-                let byte_end = edge.span.byte_range.map(|r| r[1] as i64);
-                let syntax_ctx = edge.syntax_context.map(i64::from);
-                appender
-                    .append_row(params![
-                        crate_name,
-                        edge.build_config.as_str(),
-                        edge.relation.as_str(),
-                        edge.owner,
-                        owner_short,
-                        edge.target,
-                        target_short,
-                        edge.span.relative_file_path,
-                        i64::from(edge.span.line_columns[0]),
-                        i64::from(edge.span.line_columns[1]),
-                        i64::from(edge.span.line_columns[2]),
-                        i64::from(edge.span.line_columns[3]),
-                        byte_start,
-                        byte_end,
-                        edge.evidence_source.as_str(),
-                        edge.from_hir_call,
-                        syntax_ctx,
-                        edge.detail_label,
-                        edge.secondary_type,
-                        edge.basic_block,
-                        edge.local_slot,
-                        guard_json,
-                    ])
-                    .map_err(|e| V2StoreQueryError::IoFailure {
-                        detail: format!("failed appending v2_edges row: {e}"),
-                    })?;
-            }
         }
         appender.flush().map_err(|e| V2StoreQueryError::IoFailure {
             detail: format!("failed flushing v2_edges appender: {e}"),
@@ -491,10 +763,12 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
         drop(appender);
 
         for cov in self.query_build_coverage_summary()? {
+            let features_csv = extract_features_csv_from_build_config(cov.build_config.as_str());
             conn.execute(
-                "INSERT INTO v2_build_coverage VALUES (?, ?, ?, ?)",
+                "INSERT INTO v2_build_coverage VALUES (?, ?, ?, ?, ?)",
                 params![
                     cov.build_config.as_str(),
+                    features_csv,
                     cov.crate_name,
                     cov.edge_count as i64,
                     cov.evidence_source.as_str()
@@ -505,28 +779,9 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
             })?;
         }
 
-        if !self.metadata_by_features.is_empty() {
-            conn.execute_batch(
-                "CREATE TABLE v2_index_metadata (
-                    features_csv VARCHAR NOT NULL,
-                    file_count BIGINT NOT NULL,
-                    max_mtime_ns VARCHAR NOT NULL,
-                    total_bytes BIGINT NOT NULL,
-                    rustc_version VARCHAR NOT NULL,
-                    git_rev VARCHAR,
-                    index_attempt_id VARCHAR NOT NULL,
-                    indexed_at_epoch_ms BIGINT NOT NULL,
-                    cbm_indexed BOOLEAN NOT NULL,
-                    freshness VARCHAR NOT NULL
-                );",
-            )
-            .map_err(|e| V2StoreQueryError::IoFailure {
-                detail: format!("failed creating v2_index_metadata table: {e}"),
-            })?;
-        }
         for meta in self.metadata_by_features.values() {
             conn.execute(
-                "INSERT INTO v2_index_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO v2_index_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     meta.features_csv,
                     meta.file_stamp.file_count as i64,
@@ -538,6 +793,12 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                     meta.indexed_at_epoch_ms as i64,
                     meta.cbm_indexed,
                     meta.freshness.as_str(),
+                    meta.available_features_json,
+                    meta.indexed_packages_csv,
+                    meta.cbm_project_name,
+                    meta.ra_lsif_status,
+                    meta.ra_diagnostics_status,
+                    meta.manifest_mtime_ns.to_string(),
                 ],
             )
             .map_err(|e| V2StoreQueryError::IoFailure {
@@ -546,22 +807,6 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
         }
 
         if !self.ra_symbols.is_empty() {
-            conn.execute_batch(
-                "CREATE TABLE v2_ra_symbols (
-                    symbol_id VARCHAR NOT NULL,
-                    symbol_short VARCHAR NOT NULL,
-                    module_path VARCHAR NOT NULL,
-                    symbol_kind VARCHAR NOT NULL,
-                    signature VARCHAR NOT NULL,
-                    def_file VARCHAR,
-                    def_line BIGINT,
-                    ref_count BIGINT NOT NULL,
-                    evidence_source VARCHAR NOT NULL
-                );",
-            )
-            .map_err(|e| V2StoreQueryError::IoFailure {
-                detail: format!("failed creating v2_ra_symbols table: {e}"),
-            })?;
             let mut appender =
                 conn.appender("v2_ra_symbols")
                     .map_err(|e| V2StoreQueryError::IoFailure {
@@ -587,21 +832,6 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
         }
 
         if !self.ra_references.is_empty() {
-            conn.execute_batch(
-                "CREATE TABLE v2_ra_references (
-                    symbol_id VARCHAR NOT NULL,
-                    symbol_short VARCHAR NOT NULL,
-                    symbol_kind VARCHAR NOT NULL,
-                    ref_kind VARCHAR NOT NULL,
-                    file_path VARCHAR NOT NULL,
-                    line_start BIGINT NOT NULL,
-                    col_start BIGINT NOT NULL,
-                    evidence_source VARCHAR NOT NULL
-                );",
-            )
-            .map_err(|e| V2StoreQueryError::IoFailure {
-                detail: format!("failed creating v2_ra_references table: {e}"),
-            })?;
             let mut appender =
                 conn.appender("v2_ra_references")
                     .map_err(|e| V2StoreQueryError::IoFailure {
@@ -626,26 +856,10 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
         }
 
         if !self.ra_diagnostics.is_empty() {
-            conn.execute_batch(
-                "CREATE TABLE v2_ra_diagnostics (
-                    crate_name VARCHAR NOT NULL,
-                    file_path VARCHAR NOT NULL,
-                    line_start BIGINT NOT NULL,
-                    line_end BIGINT NOT NULL,
-                    col_start BIGINT NOT NULL,
-                    severity VARCHAR NOT NULL,
-                    code VARCHAR NOT NULL,
-                    message VARCHAR NOT NULL,
-                    evidence_source VARCHAR NOT NULL
-                );",
-            )
-            .map_err(|e| V2StoreQueryError::IoFailure {
-                detail: format!("failed creating v2_ra_diagnostics table: {e}"),
-            })?;
             let mut appender =
-                conn.appender("v2_ra_diagnostics")
+                conn.appender("v2_diagnostics")
                     .map_err(|e| V2StoreQueryError::IoFailure {
-                        detail: format!("failed opening v2_ra_diagnostics appender: {e}"),
+                        detail: format!("failed opening v2_diagnostics appender: {e}"),
                     })?;
             for d in &self.ra_diagnostics {
                 appender
@@ -661,7 +875,57 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                         d.evidence_source,
                     ])
                     .map_err(|e| V2StoreQueryError::IoFailure {
-                        detail: format!("failed appending v2_ra_diagnostics row: {e}"),
+                        detail: format!("failed appending v2_diagnostics row: {e}"),
+                    })?;
+            }
+        }
+
+        if !self.workspace_files.is_empty() {
+            let mut appender =
+                conn.appender("v2_workspace_files")
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed opening v2_workspace_files appender: {e}"),
+                    })?;
+            for wf in &self.workspace_files {
+                appender
+                    .append_row(params![
+                        wf.file_path,
+                        wf.package_name,
+                        wf.indexed_in_features_csv,
+                        wf.edge_count as i64,
+                        wf.inactive_diag_count as i64,
+                    ])
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed appending v2_workspace_files row: {e}"),
+                    })?;
+            }
+        }
+
+        if !self.trait_impls.is_empty() {
+            let mut appender =
+                conn.appender("v2_trait_impls")
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed opening v2_trait_impls appender: {e}"),
+                    })?;
+            for ti in &self.trait_impls {
+                let ov_json = serde_json::to_string(&ti.overridden_methods)
+                    .unwrap_or_else(|_| "[]".to_string());
+                let inh_json = serde_json::to_string(&ti.inherited_default_methods)
+                    .unwrap_or_else(|_| "[]".to_string());
+                appender
+                    .append_row(params![
+                        ti.trait_name,
+                        ti.impl_type,
+                        ti.impl_header,
+                        ti.file_path,
+                        i64::from(ti.line_start),
+                        ov_json,
+                        inh_json,
+                        ti.default_methods_status.as_str(),
+                        ti.evidence_source,
+                    ])
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed appending v2_trait_impls row: {e}"),
                     })?;
             }
         }

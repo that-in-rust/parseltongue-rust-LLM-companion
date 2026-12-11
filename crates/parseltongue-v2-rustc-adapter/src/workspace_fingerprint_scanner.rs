@@ -1,7 +1,7 @@
 //! Pure-stdlib workspace source fingerprint scanner and snapshot freshness evaluator (L2).
 
 use parseltongue_core_row_types::{
-    SnapshotFreshnessState, V2IndexMetadataRecord, WorkspaceFileStamp,
+    SnapshotFreshnessState, V2CooldownEvaluationResult, V2IndexMetadataRecord, WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::{V2StoreQueryError, WorkspaceFingerprintProvider};
 use std::fs;
@@ -161,4 +161,120 @@ pub fn read_optional_git_revision(workspace_root: &Path) -> Option<String> {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Collect relative paths of all on-disk `.rs` files in the workspace.
+pub fn collect_workspace_rs_files(workspace_root: &Path) -> Result<Vec<String>, V2StoreQueryError> {
+    if !workspace_root.exists() {
+        return Err(V2StoreQueryError::DatasetNotFound {
+            detail: format!(
+                "workspace directory not found: {}",
+                workspace_root.display()
+            ),
+        });
+    }
+    let mut stack: Vec<PathBuf> = vec![workspace_root.to_path_buf()];
+    let mut files: Vec<String> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !should_skip_directory(name)
+                {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if ft.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && let Ok(rel) = path.strip_prefix(workspace_root)
+            {
+                files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Compute max mtime across `Cargo.toml` and `Cargo.lock` manifests (0 if none).
+pub fn compute_manifest_max_mtime_ns(workspace_root: &Path) -> u128 {
+    let mut stack: Vec<PathBuf> = vec![workspace_root.to_path_buf()];
+    let mut max_ns: u128 = 0;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !should_skip_directory(name)
+                {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if ft.is_file()
+                && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                && matches!(fname, "Cargo.toml" | "Cargo.lock")
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+            {
+                max_ns = max_ns.max(dur.as_nanos());
+            }
+        }
+    }
+    max_ns
+}
+
+/// Evaluate the 3-minute re-index cooldown policy.
+pub fn evaluate_reindex_cooldown_gate(
+    existing_meta: Option<&V2IndexMetadataRecord>,
+    live_stamp: &WorkspaceFileStamp,
+    live_manifest_mtime_ns: u128,
+    now_epoch_ms: u64,
+    cooldown_secs: u64,
+    force: bool,
+    modified_files: Vec<String>,
+) -> V2CooldownEvaluationResult {
+    if force || cooldown_secs == 0 {
+        return V2CooldownEvaluationResult::RunIndex;
+    }
+    let Some(meta) = existing_meta else {
+        return V2CooldownEvaluationResult::RunIndex;
+    };
+    if meta.freshness != SnapshotFreshnessState::Current || &meta.file_stamp == live_stamp {
+        return V2CooldownEvaluationResult::RunIndex;
+    }
+    if live_manifest_mtime_ns > 0 && live_manifest_mtime_ns > meta.manifest_mtime_ns {
+        return V2CooldownEvaluationResult::RunIndex;
+    }
+    let age_secs = now_epoch_ms.saturating_sub(meta.indexed_at_epoch_ms) / 1000;
+    if age_secs >= cooldown_secs {
+        V2CooldownEvaluationResult::RunIndex
+    } else {
+        V2CooldownEvaluationResult::SkipCooldown {
+            age_secs,
+            next_reindex_in_secs: cooldown_secs.saturating_sub(age_secs),
+            modified_files,
+        }
+    }
 }
