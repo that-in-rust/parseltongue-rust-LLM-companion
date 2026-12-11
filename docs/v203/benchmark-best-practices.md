@@ -69,3 +69,8 @@ After grading, inspect `trace.jsonl` and tag every non-pass or anomaly with exac
 1. Save every benchmark run summary + trace-backed root causes in `docs/v203/journal/NNN-<slug>.md`.
 2. Convert every `SEMANTIC_GAP` or `TOOL_CRASH` found in `trace.jsonl` into a numbered `docs/v203/backlog.md` item with an executable regression test **before** changing production code (STUB → RED → GREEN → REFACTOR).
 3. Commit only the durable docs, journals, and tests to git — never commit `/tmp` run caches, raw `target/` builds, or large parquet files.
+
+### Pitfall 6 — Stale `CARGO_TARGET_DIR` mtime cache across grading runs
+- **Symptom:** An empty (`0B`) candidate patch falsely passes grading after the `reference` control passes.
+- **Cause:** Sharing a single `CARGO_TARGET_DIR` across grading runs when `shutil.copytree` preserves original base-repo file mtimes causes Cargo to consider the `reference` control's compiled test binary still up to date.
+- **Fix:** Always use a fresh, isolated `CARGO_TARGET_DIR` per grade invocation (inside the temporary grade workdir) and assert `patch_bytes > 0` for any passing candidate.
