@@ -1169,7 +1169,7 @@ fn parse_diag_header_line(line: &str, workspace_root: &Path) -> Option<V2RaDiagn
         severity: V2RaDiagnosticSeverity::parse_label(sev_str),
         code: code_str.to_string(),
         message: msg_head.trim().to_string(),
-        evidence_source: "ra_diagnostics".to_string(),
+        evidence_source: parseltongue_core_row_types::EVIDENCE_SOURCE_RUST_ANALYZER.to_string(),
     })
 }
 

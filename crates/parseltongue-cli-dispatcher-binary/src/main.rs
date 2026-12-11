@@ -13,11 +13,12 @@ use parseltongue_table_store_traits::{
 };
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
-    collect_workspace_rs_files, compute_manifest_max_mtime_ns, compute_workspace_file_stamp,
-    evaluate_reindex_cooldown_gate, evaluate_workspace_metadata_freshness,
-    execute_ranked_symbol_lookup, execute_readonly_sql_json, execute_trait_impl_audit,
-    execute_unified_symbol_inspect, extract_workspace_ra_diagnostics, filter_workspace_only_edges,
-    inspect_database_schema_summary, materialize_workspace_trait_impls, read_current_rustc_version,
+    build_cli_guidance_payload, collect_workspace_rs_files, compute_manifest_max_mtime_ns,
+    compute_workspace_file_stamp, evaluate_reindex_cooldown_gate,
+    evaluate_workspace_metadata_freshness, execute_ranked_symbol_lookup, execute_readonly_sql_json,
+    execute_trait_impl_audit, execute_unified_symbol_inspect, extract_workspace_ra_diagnostics,
+    filter_workspace_only_edges, inspect_database_schema_summary, is_pure_reexport_barrel_file,
+    materialize_workspace_trait_impls, merge_zero_call_macro_impls, read_current_rustc_version,
     read_optional_git_revision, read_snapshot_index_metadata, resolve_vendor_binary,
     resolve_vendor_binary_detailed, third_party_licenses_text, validate_cbm_tool_name,
 };
@@ -144,9 +145,51 @@ fn run_cbm_index_step(workspace_root: &Path) -> (bool, Option<String>) {
     }
 }
 
+fn attach_cli_guidance(
+    payload: &mut Value,
+    no_hints: bool,
+    available_features: &[String],
+    inactive_code_files: &[String],
+    symbol_hint: Option<&str>,
+    file_hint: Option<&str>,
+) {
+    if no_hints {
+        return;
+    }
+    let guidance = build_cli_guidance_payload(
+        available_features,
+        inactive_code_files,
+        symbol_hint,
+        file_hint,
+    );
+    payload["sop_reminder"] = Value::from(guidance.sop_reminder);
+    payload["example_queries"] = json!(guidance.example_queries);
+}
+
+fn load_snapshot_guidance_context(db_path: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(meta_rows) = read_snapshot_index_metadata(db_path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut features: Vec<String> = Vec::new();
+    let mut inactive: Vec<String> = Vec::new();
+    for m in meta_rows {
+        if let Ok(fs) = serde_json::from_str::<Vec<String>>(&m.available_features_json) {
+            features.extend(fs);
+        }
+        if let Ok(files) = serde_json::from_str::<Vec<String>>(&m.inactive_code_files_json) {
+            inactive.extend(files);
+        }
+    }
+    features.sort();
+    features.dedup();
+    inactive.sort();
+    inactive.dedup();
+    (features, inactive)
+}
+
 fn normalize_features_csv(features: &[String]) -> String {
     if features.is_empty() {
-        return "default".to_string();
+        return String::new();
     }
     let mut sorted: Vec<&str> = features.iter().map(String::as_str).collect();
     sorted.sort_unstable();
@@ -178,6 +221,7 @@ struct ParsedIndexArgs {
     force: bool,
     ra_timeout_secs: u64,
     cooldown_secs: u64,
+    no_hints: bool,
 }
 
 fn derive_cbm_project_name(workspace_root: &Path) -> String {
@@ -198,6 +242,7 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
     let mut force = force_default;
     let mut ra_timeout_secs: u64 = 60;
     let mut cooldown_secs: u64 = 180;
+    let mut no_hints = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -246,6 +291,10 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
                     .map_err(|_| format!("invalid --cooldown-secs value: {val}"))?;
                 i += 2;
             }
+            "--no-hints" => {
+                no_hints = true;
+                i += 1;
+            }
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option for index: {arg}"));
             }
@@ -266,6 +315,7 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
         force,
         ra_timeout_secs,
         cooldown_secs,
+        no_hints,
     })
 }
 
@@ -297,6 +347,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let force = parsed.force;
     let ra_timeout_secs = parsed.ra_timeout_secs;
     let cooldown_secs = parsed.cooldown_secs;
+    let no_hints = parsed.no_hints;
     if !workspace_root.exists() {
         let _ = writeln!(
             io::stderr(),
@@ -347,7 +398,9 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             && existing_meta.rustc_version == rustc_version
         {
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            write_json_response(json!({
+            let inactive: Vec<String> =
+                serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
+            let mut payload = json!({
                 "workspace_root": workspace_root.display().to_string(),
                 "output_db_path": output_path.display().to_string(),
                 "features": features_csv,
@@ -358,7 +411,16 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 "cbm_indexed": existing_meta.cbm_indexed,
                 "cbm_project_name": existing_meta.cbm_project_name,
                 "elapsed_ms": elapsed_ms,
-            }));
+            });
+            attach_cli_guidance(
+                &mut payload,
+                no_hints,
+                &available_features,
+                &inactive,
+                None,
+                inactive.first().map(String::as_str),
+            );
+            write_json_response(payload);
             return ExitCode::SUCCESS;
         }
         if let V2CooldownEvaluationResult::SkipCooldown {
@@ -375,7 +437,9 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             Vec::new(),
         ) {
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            write_json_response(json!({
+            let inactive: Vec<String> =
+                serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
+            let mut payload = json!({
                 "workspace_root": workspace_root.display().to_string(),
                 "output_db_path": output_path.display().to_string(),
                 "features": features_csv,
@@ -390,7 +454,16 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 "cbm_indexed": existing_meta.cbm_indexed,
                 "cbm_project_name": existing_meta.cbm_project_name,
                 "elapsed_ms": elapsed_ms,
-            }));
+            });
+            attach_cli_guidance(
+                &mut payload,
+                no_hints,
+                &available_features,
+                &inactive,
+                None,
+                inactive.first().map(String::as_str),
+            );
+            write_json_response(payload);
             return ExitCode::SUCCESS;
         }
     }
@@ -648,6 +721,9 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         .filter(|file_path| {
             !is_non_target_source_path(file_path)
                 && edge_counts_by_file.get(file_path).copied().unwrap_or(0) == 0
+                && !std::fs::read_to_string(workspace_root.join(file_path))
+                    .map(|src| is_pure_reexport_barrel_file(&src))
+                    .unwrap_or(false)
         })
         .collect();
     inactive_code_files.sort();
@@ -655,11 +731,15 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let inactive_code_files_json =
         serde_json::to_string(&inactive_code_files).unwrap_or_else(|_| "[]".to_string());
 
-    let trait_impls = materialize_workspace_trait_impls(
+    let mut trait_impls = materialize_workspace_trait_impls(
         &workspace_root,
         store.all_edges(),
         store.ra_symbol_records(),
         store.ra_reference_records(),
+    );
+    merge_zero_call_macro_impls(
+        &mut trait_impls,
+        &collector.collect_cached_thir_impl_items(),
     );
     let trait_impls_indexed = trait_impls.len();
     store.set_trait_impls(trait_impls);
@@ -748,7 +828,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             })
         })
         .collect();
-    let payload = json!({
+    let mut payload = json!({
         "workspace_root": workspace_root.display().to_string(),
         "output_db_path": output_path.display().to_string(),
         "features": features_csv,
@@ -788,6 +868,14 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         "build_coverage": build_coverage_json,
         "elapsed_ms": elapsed_ms,
     });
+    attach_cli_guidance(
+        &mut payload,
+        no_hints,
+        &available_features,
+        &inactive_code_files,
+        None,
+        inactive_code_files.first().map(String::as_str),
+    );
     write_json_response(payload);
 
     if targets_succeeded == 0 && targets_ra_overlay == 0 {
@@ -947,6 +1035,7 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
     let mut query: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
     let mut file_filter: Option<String> = None;
+    let mut no_hints = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -957,6 +1046,10 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
                 };
                 file_filter = Some(val.clone());
                 i += 2;
+            }
+            "--no-hints" => {
+                no_hints = true;
+                i += 1;
             }
             arg if arg.starts_with('-') => {
                 let _ = writeln!(io::stderr(), "unknown option for inspect: {arg}");
@@ -981,14 +1074,23 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
     let Some(query) = query else {
         let _ = writeln!(
             io::stderr(),
-            "missing symbol or file: parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR]"
+            "missing symbol or file: parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR] [--no-hints]"
         );
         return ExitCode::from(2);
     };
     let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     let db_path = default_db_path(&dir);
     match execute_unified_symbol_inspect(&db_path, &dir, &query, file_filter.as_deref()) {
-        Ok(card) => {
+        Ok(mut card) => {
+            let (avail, inactive) = load_snapshot_guidance_context(&db_path);
+            attach_cli_guidance(
+                &mut card,
+                no_hints,
+                &avail,
+                &inactive,
+                Some(&query),
+                file_filter.as_deref(),
+            );
             write_json_response(card);
             ExitCode::SUCCESS
         }
@@ -1086,24 +1188,45 @@ fn run_impls_command(args: &[String]) -> ExitCode {
 }
 
 fn run_sql_command(args: &[String]) -> ExitCode {
-    let Some(query) = args.first() else {
+    let mut query: Option<String> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut no_hints = false;
+    for arg in args {
+        match arg.as_str() {
+            "--no-hints" => no_hints = true,
+            other if other.starts_with('-') => {
+                let _ = writeln!(io::stderr(), "unknown option for sql: {other}");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if query.is_none() {
+                    query = Some(positional.to_string());
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(positional));
+                } else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "usage: parseltongue sql \"<QUERY>\" [DIR] [--no-hints]"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+    let Some(query) = query else {
         let _ = writeln!(
             io::stderr(),
-            "missing SQL query: parseltongue sql \"<QUERY>\" [DIR]"
+            "missing SQL query: parseltongue sql \"<QUERY>\" [DIR] [--no-hints]"
         );
         return ExitCode::from(2);
     };
-    if args.len() > 2 {
-        let _ = writeln!(io::stderr(), "usage: parseltongue sql \"<QUERY>\" [DIR]");
-        return ExitCode::from(2);
-    }
-    let dir = args
-        .get(1)
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     let db_path = default_db_path(&dir);
-    match execute_readonly_sql_json(&db_path, query) {
+    match execute_readonly_sql_json(&db_path, &query) {
         Ok(mut json_val) => {
             json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
+            let (avail, inactive) = load_snapshot_guidance_context(&db_path);
+            attach_cli_guidance(&mut json_val, no_hints, &avail, &inactive, None, None);
             write_json_response(json_val);
             ExitCode::SUCCESS
         }
@@ -1112,6 +1235,106 @@ fn run_sql_command(args: &[String]) -> ExitCode {
             map_store_error_exit_code(&err)
         }
     }
+}
+
+fn format_installable_skill_markdown() -> String {
+    format!(
+        "---\nname: parseltongue-rust-navigation\ndescription: Use Parseltongue v2 with rustc THIR/MIR, rust-analyzer, and Codebase Memory to investigate Rust callers, trait impls, feature-gated modules, and Level-2 MIR hazards.\n---\n\n{}",
+        SOP.trim_start()
+    )
+}
+
+fn run_sop_command(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        let _ = write!(io::stdout(), "{SOP}");
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) != Some("--install") {
+        let _ = writeln!(
+            io::stderr(),
+            "usage: {SOP_COMMAND} [--install [--repo [DIR] | --global]]"
+        );
+        return ExitCode::from(2);
+    }
+
+    let mut global = false;
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--global" => {
+                global = true;
+                i += 1;
+            }
+            "--repo" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    repo_dir = Some(PathBuf::from(next));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "unknown option for sop --install: {other}\nusage: {SOP_COMMAND} [--install [--repo [DIR] | --global]]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let base_dir = if global {
+        let Some(home) = std::env::var_os("HOME") else {
+            let _ = writeln!(io::stderr(), "HOME is not set; cannot install global skill");
+            return ExitCode::from(1);
+        };
+        PathBuf::from(home)
+    } else {
+        repo_dir.unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    let skill_dir = base_dir
+        .join(".agents")
+        .join("skills")
+        .join("parseltongue-rust-navigation");
+    if let Err(err) = std::fs::create_dir_all(&skill_dir) {
+        let _ = writeln!(
+            io::stderr(),
+            "failed creating skill directory {}: {err}",
+            skill_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+    let skill_path = skill_dir.join("SKILL.md");
+    let tmp_path = skill_dir.join(".SKILL.md.tmp");
+    let content = format_installable_skill_markdown();
+    if let Err(err) = std::fs::write(&tmp_path, content) {
+        let _ = writeln!(
+            io::stderr(),
+            "failed writing temporary skill file {}: {err}",
+            tmp_path.display()
+        );
+        return ExitCode::from(1);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &skill_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = writeln!(
+            io::stderr(),
+            "failed installing skill file {}: {err}",
+            skill_path.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    write_json_response(json!({
+        "installed": true,
+        "scope": if global { "global" } else { "repo" },
+        "path": skill_path.display().to_string(),
+    }));
+    ExitCode::SUCCESS
 }
 
 fn dispatch(args: &[String]) -> ExitCode {
@@ -1132,14 +1355,7 @@ fn dispatch(args: &[String]) -> ExitCode {
             let _ = write!(io::stdout(), "{}", third_party_licenses_text());
             ExitCode::SUCCESS
         }
-        "sop" if args.len() == 1 => {
-            let _ = write!(io::stdout(), "{SOP}");
-            ExitCode::SUCCESS
-        }
-        "sop" => {
-            let _ = writeln!(io::stderr(), "usage: {SOP_COMMAND}");
-            ExitCode::from(2)
-        }
+        "sop" => run_sop_command(&args[1..]),
         "index" => run_index_command(&args[1..], false),
         "reindex" => run_index_command(&args[1..], true),
         "inspect" => run_inspect_command(&args[1..]),

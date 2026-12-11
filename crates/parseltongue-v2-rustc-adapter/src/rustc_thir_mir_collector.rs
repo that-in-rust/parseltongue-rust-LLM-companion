@@ -112,6 +112,20 @@ impl RustcThirMirCollector {
         Ok((thir, mir))
     }
 
+    /// Extract `{impl#N}::method` item headers (including zero-call macro impls) from cached THIR dumps (`REQ-RUST-244.1`).
+    pub fn collect_cached_thir_impl_items(
+        &self,
+    ) -> Vec<parseltongue_core_row_types::V2ThirImplItem> {
+        let Ok(guard) = self.dump_cache.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .flat_map(|(thir, _)| crate::readonly_sql_runner::parse_thir_impl_items(thir))
+            .filter(|item| !is_sysroot_macro_path(&item.file_path))
+            .collect()
+    }
+
     fn run_cargo_rustc_dump(
         &self,
         spec: &RustcBuildTargetSpec,

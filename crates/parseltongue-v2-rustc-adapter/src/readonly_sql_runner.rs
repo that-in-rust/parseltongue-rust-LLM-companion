@@ -1668,3 +1668,265 @@ pub fn validate_cbm_tool_name(tool: &str) -> Result<(), String> {
         ))
     }
 }
+
+fn strip_rust_comments_for_barrel_check(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn strip_leading_attributes(mut stmt: &str) -> &str {
+    loop {
+        stmt = stmt.trim_start();
+        if let Some(after_hash) = stmt.strip_prefix("#!") {
+            if let Some(end) = after_hash.find(']') {
+                stmt = &after_hash[end + 1..];
+                continue;
+            }
+        } else if let Some(after_hash) = stmt.strip_prefix('#')
+            && after_hash.starts_with('[')
+            && let Some(end) = after_hash.find(']')
+        {
+            stmt = &after_hash[end + 1..];
+            continue;
+        }
+        break;
+    }
+    stmt.trim()
+}
+
+fn strip_visibility_prefix(stmt: &str) -> &str {
+    let trimmed = stmt.trim_start();
+    if let Some(after_pub) = trimmed.strip_prefix("pub") {
+        if let Some(after_paren) = after_pub.trim_start().strip_prefix('(')
+            && let Some(close) = after_paren.find(')')
+        {
+            return after_paren[close + 1..].trim_start();
+        }
+        if after_pub.starts_with(char::is_whitespace) {
+            return after_pub.trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Return true if a Rust source file consists solely of re-export/module/type-alias declarations
+/// with no executable `fn` or `impl` items (`REQ-RUST-243.1`).
+pub fn is_pure_reexport_barrel_file(source: &str) -> bool {
+    let cleaned = strip_rust_comments_for_barrel_check(source);
+    let mut saw_decl = false;
+    for raw_stmt in cleaned.split(';') {
+        let stmt = strip_leading_attributes(raw_stmt);
+        if stmt.is_empty() {
+            continue;
+        }
+        let body = strip_visibility_prefix(stmt);
+        let is_barrel_decl = body.starts_with("mod ")
+            || body.starts_with("use ")
+            || body.starts_with("extern crate ")
+            || body.starts_with("type ")
+            || (body.starts_with("const ") && !body.starts_with("const fn "));
+        if !is_barrel_decl {
+            return false;
+        }
+        // Inline `mod foo { ... }` with a body is not a pure re-export barrel declaration
+        if body.starts_with("mod ") && body.contains('{') {
+            return false;
+        }
+        saw_decl = true;
+    }
+    saw_decl
+}
+
+fn parse_thir_span_line_range(span_str: &str) -> Option<(String, u32, u32)> {
+    let before_ctx = span_str.split(" (#").next().unwrap_or(span_str).trim();
+    let (start_part, end_part) = before_ctx.split_once(": ")?;
+    let mut start_rev = start_part.rsplitn(3, ':');
+    let _start_col: u32 = start_rev.next()?.trim().parse().ok()?;
+    let start_line: u32 = start_rev.next()?.trim().parse().ok()?;
+    let file_path = start_rev.next()?.trim().replace('\\', "/");
+    let end_line: u32 = end_part.split(':').next()?.trim().parse().ok()?;
+    if file_path.is_empty() || file_path.contains("no-location") {
+        return None;
+    }
+    Some((file_path, start_line, end_line.max(start_line)))
+}
+
+/// Parse `{impl#N}::method` item headers (including zero-call bodies) from `-Zunpretty=thir-flat` (`REQ-RUST-244.1`).
+pub fn parse_thir_impl_items(raw_thir: &str) -> Vec<parseltongue_core_row_types::V2ThirImplItem> {
+    let mut items = Vec::new();
+    let mut pending_owner: Option<String> = None;
+
+    for line in raw_thir.lines() {
+        let trimmed = line.trim();
+        if line.starts_with("DefId(")
+            && line.ends_with("):")
+            && let Some((_, rest)) = line.split_once(" ~ ")
+            && let Some(owner) = rest.strip_suffix("):")
+        {
+            pending_owner = if owner.contains("::{impl#") {
+                Some(owner.to_string())
+            } else {
+                None
+            };
+            continue;
+        }
+        if let Some(ref owner) = pending_owner
+            && let Some(span_raw) = trimmed.strip_prefix("span: ")
+            && let Some((file_path, line_start, line_end)) =
+                parse_thir_span_line_range(span_raw.trim_end_matches(','))
+        {
+            items.push(parseltongue_core_row_types::V2ThirImplItem {
+                owner: owner.clone(),
+                file_path,
+                line_start,
+                line_end,
+            });
+            pending_owner = None;
+        }
+    }
+    items
+}
+
+/// Merge zero-call macro-expanded `{impl#N}` items into `v2_trait_impls` without duplicating existing rows (`REQ-RUST-244.1`).
+pub fn merge_zero_call_macro_impls(
+    records: &mut Vec<V2TraitImplRecord>,
+    thir_items: &[parseltongue_core_row_types::V2ThirImplItem],
+) {
+    let mut grouped: std::collections::BTreeMap<(String, String), ImplSpanAndMethods> =
+        std::collections::BTreeMap::new();
+
+    for item in thir_items {
+        if find_narrowest_enclosing_impl_index(records, &item.file_path, item.line_start).is_some()
+        {
+            continue;
+        }
+        let Some((impl_id, method)) = extract_compiler_impl_id_and_method(&item.owner) else {
+            continue;
+        };
+        let entry = grouped
+            .entry((item.file_path.clone(), impl_id))
+            .or_insert_with(|| {
+                (
+                    item.line_start,
+                    item.line_end,
+                    std::collections::BTreeSet::new(),
+                )
+            });
+        if item.line_start > 0 && (entry.0 == 0 || item.line_start < entry.0) {
+            entry.0 = item.line_start;
+        }
+        if item.line_end > entry.1 {
+            entry.1 = item.line_end;
+        }
+        if !method.is_empty() && !method.starts_with('{') {
+            entry.2.insert(method);
+        }
+    }
+
+    for ((file_path, impl_id), (line_start, line_end, methods)) in grouped {
+        if let Some(existing) = records.iter_mut().find(|r| {
+            r.impl_kind == V2ImplKind::MacroExpanded
+                && r.file_path == file_path
+                && r.impl_type == impl_id
+        }) {
+            for m in methods {
+                if !existing.overridden_methods.contains(&m) {
+                    existing.overridden_methods.push(m);
+                }
+            }
+            existing.overridden_methods.sort();
+            continue;
+        }
+        records.push(V2TraitImplRecord {
+            trait_name: String::new(),
+            impl_type: impl_id.clone(),
+            impl_kind: V2ImplKind::MacroExpanded,
+            impl_header: format!("macro-expanded {impl_id} at {file_path}:{line_start}"),
+            file_path,
+            line_start,
+            line_end: line_end.max(line_start),
+            overridden_methods: methods.into_iter().collect(),
+            inherited_default_methods: Vec::new(),
+            default_methods_status: V2DefaultMethodsStatus::NotApplicable,
+            evidence_source: "rustc_thir_macro_impl".to_string(),
+        });
+    }
+}
+
+/// Build the `sop_reminder` and 5–6 repo-aware `example_queries` payload (`REQ-RUST-240.1`).
+pub fn build_cli_guidance_payload(
+    available_features: &[String],
+    inactive_code_files: &[String],
+    symbol_hint: Option<&str>,
+    file_hint: Option<&str>,
+) -> parseltongue_core_row_types::CliGuidancePayload {
+    let sym = symbol_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MyType");
+    let sym_sql = sym.replace('\'', "''");
+
+    let mut example_queries = Vec::with_capacity(6);
+    if let Some(first_feat) = available_features.first() {
+        let feat_arg = if !inactive_code_files.is_empty() && available_features.len() > 1 {
+            available_features.join(",")
+        } else {
+            first_feat.clone()
+        };
+        example_queries.push(format!("parseltongue index --features {feat_arg} ."));
+    }
+
+    let inspect_cmd = match file_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => format!("parseltongue inspect {sym} --file {path} ."),
+        None => format!("parseltongue inspect {sym} ."),
+    };
+    example_queries.push(inspect_cmd);
+
+    example_queries.push(format!(
+        "parseltongue sql \"SELECT trait_name, impl_type, impl_kind, overridden_methods_json, inherited_default_methods_json FROM v2_trait_impls WHERE impl_type LIKE '%{sym_sql}%' LIMIT 20\" ."
+    ));
+    example_queries.push(
+        "parseltongue sql \"SELECT owner, relation, target_short, file_path, line_start FROM v2_mir_control_flow WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','vtable_unsize') LIMIT 20\" .".to_string(),
+    );
+    example_queries.push(
+        "parseltongue sql \"SELECT file_path, line_start, severity, code, message, evidence_source FROM v2_diagnostics ORDER BY severity, file_path, line_start LIMIT 20\" .".to_string(),
+    );
+    example_queries.push(format!(
+        "parseltongue sql \"SELECT owner, target_short, file_path, line_start FROM v2_call_edges WHERE target_short = '{sym_sql}' LIMIT 20\" ."
+    ));
+
+    parseltongue_core_row_types::CliGuidancePayload {
+        sop_reminder: "Run `parseltongue sop` (or invoke the `parseltongue-rust-navigation` skill; install via `parseltongue sop --install`) for the full 6-table workflow.".to_string(),
+        example_queries,
+    }
+}

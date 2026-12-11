@@ -34,7 +34,7 @@ fn test_parse_ra_diagnostics_multiline() {
     assert_eq!(diags[0].col_start, 32);
     assert_eq!(diags[0].severity, V2RaDiagnosticSeverity::Error);
     assert!(diags[0].message.contains("full type:"));
-    assert_eq!(diags[0].evidence_source, "ra_diagnostics");
+    assert_eq!(diags[0].evidence_source, "rust_analyzer");
 
     assert_eq!(diags[1].crate_name, "test");
     assert_eq!(diags[1].file_path, "tests/test.rs");

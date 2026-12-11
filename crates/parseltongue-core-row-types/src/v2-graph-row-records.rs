@@ -395,3 +395,25 @@ impl V2DefaultMethodsStatus {
         }
     }
 }
+
+/// Canonical `v2_diagnostics.evidence_source` label for `rust-analyzer` diagnostics (`REQ-RUST-245.1`).
+pub const EVIDENCE_SOURCE_RUST_ANALYZER: &str = "rust_analyzer";
+
+/// Canonical `v2_diagnostics.evidence_source` label for `rustc` diagnostics (`REQ-RUST-245.1`).
+pub const EVIDENCE_SOURCE_RUSTC: &str = "rustc";
+
+/// Compiler THIR impl item header extracted from `-Zunpretty=thir-flat` (`REQ-RUST-244.1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2ThirImplItem {
+    pub owner: String,
+    pub file_path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// Self-teaching guidance payload embedded in CLI JSON responses (`REQ-RUST-240.1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CliGuidancePayload {
+    pub sop_reminder: String,
+    pub example_queries: Vec<String>,
+}
