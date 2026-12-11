@@ -1,9 +1,9 @@
-# Spec: Parseltongue v2.0.4 Compiler-Grounded Agent Graph            packet revision: 2   state: review_ready
+# Spec: Parseltongue v2.0.4 Compiler-Grounded Agent Graph            packet revision: 3   state: implementation_ready
 
 > Authored via `default:executable-specs` (Rust variant) and audited against live `rustc 1.100` THIR/MIR, `rust-analyzer 1.100` LSIF/diagnostics, and `codebase-memory-mcp` graph inspection (`3,324` nodes / `7,696` edges).
 >
-> - **Current Revision Observed:** `fd055e197` (main; Checkpoint 1 at `1fad67a61`, Checkpoint 2 at `94c0fee42`)
-> - **Next Authorized Action:** Owner review and sign-off on Open Questions + packet promotion from `review_ready` -> `implementation_ready` (no code edits until approved).
+> - **Current Revision Observed:** `a4afc8a86` (main; Checkpoint 1 at `1fad67a61`, Checkpoint 2 at `94c0fee42`)
+> - **Next Authorized Action:** Begin outside-in TDD implementation starting with Slice 1 (`REQ-RUST-234.1`, `REQ-RUST-235.1`) after reconciling the working tree.
 > - **Out of Scope for v2.0.4:** Single-pass `RUSTC_WRAPPER` parallel extractor (v2.0.5+), cross-repo SQL federation, `parseltongue watch` daemon, central `~/.cache/parseltongue/` DB migration, and invoking `cargo expand` for macro bodies.
 
 ---
@@ -106,11 +106,11 @@ Each requirement specifies **one decidable observable behavior**, its **claim st
 - **AND** legacy `lookup` and `impls` subcommands **SHALL** continue to execute and pass existing v2.0.2/v2.0.3 tests.
 - **Failure / Negative case:** Invoking an unknown subcommand **SHALL** exit non-zero and print usage naming the 4 primary commands.
 
-### REQ-RUST-234.1 — Span-Resolved Materialized `v2_trait_impls` (Trait, Inherent & Macro-Expanded) (`Claim: Proposed | Pending`)
+### REQ-RUST-234.1 — Span-Resolved Materialized `v2_trait_impls` (Trait, Inherent & Macro-Expanded) (`Claim: Accepted | Pending`)
 - **WHEN** `parseltongue index` or `reindex` materializes `v2_trait_impls`,
 - **THEN** each row **SHALL** persist `(trait_name, impl_type, impl_kind, impl_header, file_path, line_start, line_end, overridden_methods_json, inherited_default_methods_json, default_methods_status, evidence_source)` where `impl_kind` is `'trait' | 'inherent' | 'macro_expanded'`,
-- **AND** explicit workspace `impl Trait for Type` AND inherent `impl Type` blocks (discovered from RA LSIF references **and** directly from MIR `<impl at file:line>` source lines for `#[cfg(feature)]`-gated blocks hidden from default-feature RA) **SHALL** be cross-verified against `rustc` THIR/MIR edges whose `(file_path, line_start)` falls in `[line_start, line_end]` (upgrading `evidence_source` to `'rustc_thir_verified'` when verified, or keeping `'ra_lsif_source_scan'` when unverified),
-- **AND** macro-generated `{impl#N}` THIR blocks whose span does not fall inside any literal `impl ... {` block **SHALL** be recorded with `impl_kind = 'macro_expanded'` and `evidence_source = 'rustc_thir_macro_impl'`.
+- **AND** explicit workspace `impl Trait for Type` AND inherent `impl Type` blocks (discovered from RA LSIF references **and** directly from MIR `<impl at file:line>` source lines for `#[cfg(feature)]`-gated blocks hidden from default-feature RA) **SHALL** be cross-verified against `rustc` THIR/MIR edges by matching each edge `(file_path, line_start)` to its **narrowest enclosing `[line_start, line_end]`** impl span (upgrading `evidence_source` to `'rustc_thir_verified'` when verified, or keeping `'ra_lsif_source_scan'` when unverified),
+- **AND** macro-generated `{impl#N}` THIR blocks whose span does not fall inside any literal `impl ... {` block **SHALL** be recorded with `impl_kind = 'macro_expanded'` and `evidence_source = 'rustc_thir_macro_impl'` at the macro call site (without invoking `cargo expand`).
 - **Failure / Negative case:** On a broken repo where `rustc` fails, source-scanned impls **SHALL** stay `'ra_lsif_source_scan'` (never `'rustc_thir_verified'`).
 
 ### REQ-RUST-235.1 — Disambiguated Read-Only `parseltongue inspect <SYMBOL_OR_FILE>` Context Card (`Claim: Accepted | Implementing`)
@@ -119,7 +119,7 @@ Each requirement specifies **one decidable observable behavior**, its **claim st
   - `query`, `query_kind` (`"symbol"` | `"file"`), `freshness`, `features_indexed`, `available_features`, `cbm_project_name`, `ambiguous_candidates`, `truncated`,
   - `definitions` (exact `symbol_short` matches ranked ahead of substring matches, filtered by `--file`/`--line` when supplied),
   - `trait_impls` (`verified_impls` vs. `structural_impls`, covering both trait and inherent impls),
-  - `calls` (`outgoing` + `incoming` joined by **both** symbol match AND `v2_trait_impls` `[line_start..=line_end]` span containment so `{impl#N}` and `<impl at file:line>` owners match `FastCodec::encode` and `FastCodec::new`),
+  - `calls` (`outgoing` + `incoming` joined by **both** symbol match AND **narrowest enclosing** `v2_trait_impls` `[line_start..=line_end]` span containment so `{impl#N}` and `<impl at file:line>` owners match `FastCodec::encode` and `FastCodec::new` without leaking into outer `mod` or `fn` blocks),
   - `mir_hazards` (`l2_status`, `implicit_try`, `drops_and_unwind`, `lock_guards_held`, `vtables`),
   - `cfg_status` (`workspace_files`, `inactive_regions`, `inactive_feature_hint`),
   - `diagnostics` (pinned `rustc` + `rust_analyzer` rows from `v2_diagnostics` for related files).
@@ -179,9 +179,9 @@ flowchart TB
   TRAITS --> TYPES
 ```
 
-- **L1 Invariants (`parseltongue-core-row-types`):**
-  - `V2TraitImplRecord` adds `line_end: u32` and `impl_kind: String` (`trait` | `inherent` | `macro_expanded`).
-  - `V2WorkspaceFileRecord` adds `file_role: String` (`src_target` | `test_bench_example` | `build_script`).
+- **L1 Invariants (`parseltongue-core-row-types`, invalid-states-unrepresentable enums):**
+  - `V2ImplKind` closed enum (`Trait`, `Inherent`, `MacroExpanded`) + `line_end: u32` on `V2TraitImplRecord`.
+  - `V2WorkspaceFileRole` closed enum (`SrcTarget`, `TestBenchExample`, `BuildScript`) on `V2WorkspaceFileRecord`.
   - `V2IndexMetadataRecord` adds `ra_features_scope: String` (`"default_only"`), and store metadata map is keyed by `(String, String)` = `(features_csv, indexed_packages_csv)`.
 - **L3 Adapter Boundaries:**
   - `main.rs`: when `is_reindex == true`, construct `V2IndexedAdjacencyStore::new()` directly (never call `load_indexed_dataset_snapshot` into RAM); when `is_reindex == false`, load existing snapshot for cooldown check / multi-feature carry-over and only call `drop_stale_feature_shards` **after** `targets_succeeded > 0`.
@@ -194,24 +194,24 @@ flowchart TB
 
 Every clause maps to a check that names its `REQ-RUST-*` ID and **fails if the behavior is removed or reversed**.
 
-| req_id | test_id | type | failure-sensitive assertion | status (rev `fd055e197`) |
-|---|---|---|---|---|
-| `REQ-RUST-230.1` | `test_create_unconditional_empty_tables` | integration | Empty DB returns 0 rows on all 8 tables + 3 views; fails if any table/view omitted | `verified (94c0fee42)` |
-| `REQ-RUST-230.2` | `test_persist_unified_diagnostics_sources` + `test_persist_diagnostics_only_broken_build` | integration + E2E | `v2_diagnostics` holds `rustc` + RA; total-failure build still writes DB with `E0382`/`E0053` | `partial (E2E pending)` |
-| `REQ-RUST-231.1` | `test_extract_features_and_files` + `test_populate_workspace_file_package_names` | integration | Non-empty `package_name` for every member `.rs` file + sorted `available_features` | `stale (package_name fix pending)` |
-| `REQ-RUST-231.2` | `test_exclude_active_and_test_files_inactive` | integration + E2E | Active `--features` file and `tests/*.rs` never appear in `inactive_code_files` | `pending` |
-| `REQ-RUST-232.1` | `test_enforce_cooldown_gate_policy` | integration | Skips inside 180s on `.rs` edit; bypasses on `Cargo.toml`, new feature, or `--force` | `verified (94c0fee42)` |
-| `REQ-RUST-232.2` | `test_reindex_uses_fresh_empty_store` | E2E | `reindex` after `--features serde` leaves zero `serde` rows in fresh DB | `pending` |
-| `REQ-RUST-232.3` | `test_drop_stale_shards_only_after_success` | integration | Stale shards dropped on `targets_succeeded > 0`; preserved as `prior-build` on failure | `stale (ordering fix pending)` |
-| `REQ-RUST-232.4` | `test_isolate_package_scoped_metadata_keys` | integration | `-p pkg_a` and `-p pkg_b` keep distinct `v2_index_metadata` rows | `pending` |
-| `REQ-RUST-232.5` | `test_isolate_multi_repo_db_and_targets` | integration | Two temp repos get separate `.parseltongue/graph.duckdb` + `.gitignore` + target hashes | `pending` |
-| `REQ-RUST-233.1` | `test_cli_primary_commands_and_legacy_aliases` | E2E | `inspect`, `sql`, `cbm`, `lookup`, `impls`, `sop` all exit 0 | `verified (94c0fee42)` |
-| `REQ-RUST-234.1` | `test_materialize_trait_inherent_macro_impls` | integration + E2E | Verifies `rustc_thir_verified` (trait+inherent), `rustc_thir_macro_impl`, and `ra_lsif_source_scan` | `red (v204_cli_and_fixtures_e2e)` |
-| `REQ-RUST-235.1` | `test_inspect_span_join_and_disambiguation` | integration + E2E | `inspect FastCodec` returns `encode` MIR guard + `new` inherent call; `--file`/`--line` + `ambiguous_candidates` + `truncated` | `red (v204_cli_and_fixtures_e2e)` |
-| `REQ-RUST-236.1` | `test_validate_cbm_tool_guardrails` | integration | 12 real CBM verbs pass; hallucinated verb exits `2` | `verified (94c0fee42)` |
-| `REQ-RUST-236.2` | `test_emit_six_stage_index_timings` | E2E | All 6 `stage_timings_ms` keys present and numeric | `pending` |
-| `REQ-RUST-237.1` | `v204_cli_and_fixtures_e2e` + `fixture_3` parity | E2E | Fixtures 1, 2, 3 self-contained and all assertions green | `red (Fixture 1–2 pending)` |
-| `REQ-RUST-238.1` | 4-task SWE-bench harness run | eval | `bincode-217`, `bincode-475`, `clap-2529`, `bytes-361` logged with `max_tokens >= 16384` | `pending` |
+| req_id | test_id | test_type | assertion | metric | status (rev `a4afc8a86`) |
+|---|---|---|---|---|---|
+| `REQ-RUST-230.1` | `test_create_unconditional_empty_tables` | integration | Empty DB returns 0 rows on all 8 tables + 3 views; fails if any table/view omitted | 0 `Catalog Error` | `verified (94c0fee42)` |
+| `REQ-RUST-230.2` | `test_persist_unified_diagnostics_sources` + `test_persist_diagnostics_only_broken_build` | integration + E2E | `v2_diagnostics` holds `rustc` + RA; total-failure build still writes DB with `E0382`/`E0053` | `rustc_diagnostics_indexed >= 1` | `partial (E2E pending)` |
+| `REQ-RUST-231.1` | `test_extract_features_and_files` + `test_populate_workspace_file_package_names` | integration | Non-empty `package_name` for every member `.rs` file + sorted `available_features` | 100% member files mapped | `stale (package_name fix pending)` |
+| `REQ-RUST-231.2` | `test_exclude_active_and_test_files_inactive` | integration + E2E | Active `--features` file and `tests/*.rs` never appear in `inactive_code_files` | 0 false positives | `pending` |
+| `REQ-RUST-232.1` | `test_enforce_cooldown_gate_policy` | integration | Skips inside 180s on `.rs` edit; bypasses on `Cargo.toml`, new feature, or `--force` | `<= 100 ms` provisional skip | `verified (94c0fee42)` |
+| `REQ-RUST-232.2` | `test_reindex_uses_fresh_empty_store` | E2E | `reindex` after `--features serde` leaves zero `serde` rows in fresh DB | 0 leftover shard rows | `pending` |
+| `REQ-RUST-232.3` | `test_drop_stale_shards_only_after_success` | integration | Stale shards dropped on `targets_succeeded > 0`; preserved as `prior-build` on failure | 0 stale mixed shards | `stale (ordering fix pending)` |
+| `REQ-RUST-232.4` | `test_isolate_package_scoped_metadata_keys` | integration | `-p pkg_a` and `-p pkg_b` keep distinct `v2_index_metadata` rows | 2 distinct metadata rows | `pending` |
+| `REQ-RUST-232.5` | `test_isolate_multi_repo_db_and_targets` | integration | Two temp repos get separate `.parseltongue/graph.duckdb` + `.gitignore` + target hashes | 0 cross-repo collisions | `pending` |
+| `REQ-RUST-233.1` | `test_cli_primary_commands_and_legacy_aliases` | E2E | `inspect`, `sql`, `cbm`, `lookup`, `impls`, `sop` all exit 0 | exit code `0` | `verified (94c0fee42)` |
+| `REQ-RUST-234.1` | `test_materialize_trait_inherent_macro_impls` | integration + E2E | Verifies `rustc_thir_verified` (trait+inherent via narrowest span), `rustc_thir_macro_impl`, and `ra_lsif_source_scan` | 100% provenance match | `red (v204_cli_and_fixtures_e2e)` |
+| `REQ-RUST-235.1` | `test_inspect_span_join_and_disambiguation` | integration + E2E | `inspect FastCodec` returns `encode` MIR guard + `new` inherent call; `--file`/`--line` + `ambiguous_candidates` + `truncated` | `<= 50 ms` p95 provisional (20 runs) | `red (v204_cli_and_fixtures_e2e)` |
+| `REQ-RUST-236.1` | `test_validate_cbm_tool_guardrails` | integration | 12 real CBM verbs pass; hallucinated verb exits `2` | exit code `2` on invalid | `verified (94c0fee42)` |
+| `REQ-RUST-236.2` | `test_emit_six_stage_index_timings` | E2E | All 6 `stage_timings_ms` keys present and numeric | 6/6 timing keys | `pending` |
+| `REQ-RUST-237.1` | `v204_cli_and_fixtures_e2e` + `fixture_3` parity | E2E | Fixtures 1, 2, 3 self-contained and all assertions green | 3,384 Fixture 3 parity edges | `red (Fixture 1–2 pending)` |
+| `REQ-RUST-238.1` | 4-task SWE-bench harness run | eval | `bincode-217`, `bincode-475`, `clap-2529`, `bytes-361` logged with `max_tokens >= 16384` | 4/4 runs logged | `pending` |
 
 ---
 
@@ -236,12 +236,14 @@ Every clause maps to a check that names its `REQ-RUST-*` ID and **fails if the b
 
 ---
 
-## 7. Open Questions
+## 7. Open Questions (Resolved)
 
-| # | question | owner | blocks | provisional assumption |
+| # | question | owner | blocks | resolution |
 |---|---|---|---|---|
-| **OQ-1** | For macro-generated `{impl#N}` blocks (e.g., `itoa` `macro_rules!`), is tagging them `impl_kind = 'macro_expanded'` + `evidence_source = 'rustc_thir_macro_impl'` at the macro call site acceptable without invoking `cargo expand`? | User (`That`) | `REQ-RUST-234.1` | Yes — zero extra compiler passes, truthful provenance. |
-| **OQ-2** | Should the default isolated Cargo target dir stay `/tmp/parseltongue-target-<hash>` (fast tmpfs, wiped on reboot) or move to `~/.cache/parseltongue/targets/<hash>` (survives reboot, uses home disk)? | User (`That`) | `REQ-RUST-232.5` | Keep `/tmp/parseltongue-target-<hash>` with `PARSELTONGUE_TARGET_DIR` override. |
+| **OQ-1** | For macro-generated `{impl#N}` blocks (e.g., `itoa` `macro_rules!`), is tagging them `impl_kind = 'macro_expanded'` + `evidence_source = 'rustc_thir_macro_impl'` at the macro call site acceptable without invoking `cargo expand`? | User (`That`) | `REQ-RUST-234.1` | **Accepted** — tag as `rustc_thir_macro_impl` at macro call site (zero extra compiler passes). |
+| **OQ-2** | Should the default isolated Cargo target dir stay `/tmp/parseltongue-target-<hash>` (fast tmpfs, wiped on reboot) or move to `~/.cache/parseltongue/targets/<hash>` (survives reboot, uses home disk)? | User (`That`) | `REQ-RUST-232.5` | **Accepted** — keep `/tmp/parseltongue-target-<hash>` with `PARSELTONGUE_TARGET_DIR` override. |
+
+No open questions remain; packet promoted to `state: implementation_ready`.
 
 ---
 
