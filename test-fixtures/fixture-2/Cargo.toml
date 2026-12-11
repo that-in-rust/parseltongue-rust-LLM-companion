@@ -1,0 +1,3 @@
+[workspace]
+members = ["codec-macro", "codec-core"]
+resolver = "2"

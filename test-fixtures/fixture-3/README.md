@@ -3,9 +3,8 @@
 Pinned, vendored snapshot of [`tokio-rs/mini-redis`](https://github.com/tokio-rs/mini-redis) at commit `3d93b42bc363220f85af4fc9e1bebd35b588a4a3` (v0.4.1, MIT license, 20 Rust files / 3,635 LOC in `src/`).
 
 - **Provenance:** [`SOURCE.json`](./SOURCE.json)
-- **Verification dataset strategy:** [`docs/d01-phase-20261205/A04-Fixture-3-Verification-Dataset-Strategy.md`](../../docs/history/d01-phase-20261205/A04-Fixture-3-Verification-Dataset-Strategy.md)
-- **Relation to Fixtures 1 & 2:** Fixtures 1 & 2 (`itoa`) remain the Level 1 leaf-crate regression baseline; Fixture 3 (`mini-redis`) is the Level 1 + Level 2 + always-broken verification fixture for `v2.0`.
-- **TDD progress journal:** [`docs/d01-phase-20261205/journal/001-fixture-3-dataset-tdd.md`](../../docs/history/d01-phase-20261205/journal/001-fixture-3-dataset-tdd.md)
+- **v2.0.4 Strict 6-Table Contract:** [`expected-6-table-spec.md`](./expected-6-table-spec.md)
+- **Relation to Fixtures 1 & 2:** Fixture 1 (`itoa-fixture`) tests leaf-crate macro impls + zero-diagnostic 6-table schema; Fixture 2 (`codec-macro` + `codec-core`) tests proc-macro, trait/inherent impls, `--features`, lock guards, and clean `reindex`; Fixture 3 (`mini-redis`) is the real-world async Tokio L1+L2 parity & broken-repo fixture.
 
 ## Frozen Verification Datasets (`expected-dataset/`)
 
