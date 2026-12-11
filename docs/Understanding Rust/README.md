@@ -652,3 +652,7 @@ The input was every distributed `.rs` file beneath `src/` in the following crate
 - A bare identifier in pattern position can resolve to a binding or a constant. The scan uses position, qualification and capitalization as a proxy. Name resolution, macro expansion and compilation could change the classification. Macro-heavy crates can have lexical hits with few parsed inner expressions. Explicit attribute counts use written attribute syntax. Documentation comments also have their own lexical rows.
 - Predicates and attribute meta-items use token-shape tests. The excluded-condition productions count a constituent shape elsewhere in the file, such as an assignment. They measure exposure to that shape. The `Crate` row recognizes conventional crate roots. The assembly rows estimate forms inside assembly macro inputs, and reserved-token rows measure source spellings independent of language edition.
 - Zero observed files can mean a rare feature, a newer form absent from these releases, or a form hidden from the detector. A 1/100 score alone cannot distinguish these cases.
+
+---
+
+License: MIT

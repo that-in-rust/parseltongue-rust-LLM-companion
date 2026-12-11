@@ -272,7 +272,7 @@ flowchart TD
 > - One command, `parseltongue index`, runs all three at the same time.
 > - CBM keeps its own graph. Parseltongue does not copy or change it. `parseltongue cbm ...` hands the command straight to CBM.
 > - rust-analyzer is the engine behind Rust support in code editors. It simulates the first half of the compiler (names and types) without finishing a build, so it works on broken code. Parseltongue always runs it for names, references and errors, and uses it in place of the compiler for any part that does not build.
-> - Every row records which engine produced it: `rustc_thir` or `rustc_mir` for the real compiler, `ra-hir` for rust-analyzer.
+> - Every row records which engine produced it: `rustc_thir` or `rustc_mir` for the real compiler, `ra_lsif` or `ra-hir` for rust-analyzer, and `prior-build` for a fact kept from the last good build.
 > - Everything is stored on your machine and can be queried without running the compiler again.
 
 ### Which tool for which question
@@ -393,7 +393,7 @@ parseltongue sql "SELECT relation, owner_short, target_short, line_start
 ```sh
 parseltongue index [DIR] [--features F1,F2]   # build the database
 parseltongue reindex [DIR]                    # rebuild it now, after an edit
-parseltongue inspect <SYMBOL_OR_FILE> [DIR]   # one summary of a symbol or file
+parseltongue inspect <SYMBOL_OR_FILE> [DIR]   # one summary of a symbol or file (--file PATH to narrow)
 parseltongue sql "<QUERY>" [DIR]              # read-only SQL on the database
 parseltongue schema [DIR]                     # tables, columns and allowed values
 parseltongue cbm <ARGS...>                    # pass a command straight to Codebase Memory
@@ -440,4 +440,4 @@ _To be added._
 
 ---
 
-License: MIT OR Apache-2.0
+License: MIT

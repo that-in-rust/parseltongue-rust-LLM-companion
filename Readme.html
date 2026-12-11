@@ -260,7 +260,7 @@ table.rows td{border:none;border-bottom:1px solid #e5e7eb;padding:6px 10px;backg
 <li>One command, <code>parseltongue index</code>, runs all three at the same time.</li>
 <li>CBM keeps its own graph. Parseltongue does not copy or change it. <code>parseltongue cbm ...</code> hands the command straight to CBM.</li>
 <li>rust-analyzer is the engine behind Rust support in code editors. It simulates the first half of the compiler (names and types) without finishing a build, so it works on broken code. Parseltongue always runs it for names, references and errors, and uses it in place of the compiler for any part that does not build.</li>
-<li>Every row records which engine produced it: <code>rustc_thir</code> or <code>rustc_mir</code> for the real compiler, <code>ra-hir</code> for rust-analyzer.</li>
+<li>Every row records which engine produced it: <code>rustc_thir</code> or <code>rustc_mir</code> for the real compiler, <code>ra_lsif</code> or <code>ra-hir</code> for rust-analyzer, and <code>prior-build</code> for a fact kept from the last good build.</li>
 <li>Everything is stored on your machine and can be queried without running the compiler again.</li>
 </ul>
 </blockquote>
@@ -345,7 +345,7 @@ parseltongue sql &quot;SELECT relation, owner_short, target_short, line_start
 <h2>6. Commands</h2>
 <pre><code class="language-sh">parseltongue index [DIR] [--features F1,F2]   # build the database
 parseltongue reindex [DIR]                    # rebuild it now, after an edit
-parseltongue inspect &lt;SYMBOL_OR_FILE&gt; [DIR]   # one summary of a symbol or file
+parseltongue inspect &lt;SYMBOL_OR_FILE&gt; [DIR]   # one summary of a symbol or file (--file PATH to narrow)
 parseltongue sql &quot;&lt;QUERY&gt;&quot; [DIR]              # read-only SQL on the database
 parseltongue schema [DIR]                     # tables, columns and allowed values
 parseltongue cbm &lt;ARGS...&gt;                    # pass a command straight to Codebase Memory
@@ -394,7 +394,7 @@ parseltongue sop                              # the built-in guide for coding ag
 <h2>9. Benchmarks</h2>
 <p><em>To be added.</em></p>
 <hr>
-<p>License: MIT OR Apache-2.0</p>
+<p>License: MIT</p>
 
 </main>
 </body>
