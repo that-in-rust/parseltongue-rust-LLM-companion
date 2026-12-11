@@ -3,7 +3,8 @@
 use duckdb::{AccessMode, Config, Connection, types::ValueRef};
 use parseltongue_core_row_types::{
     LookupMatchQuality, SnapshotFreshnessState, V2DefaultMethodsStatus, V2IndexMetadataRecord,
-    V2SymbolLookupRequest, V2TraitRefKind, WorkspaceFileStamp,
+    V2RaReferenceRecord, V2RaSymbolRecord, V2SemanticEdgeRecord, V2SymbolLookupRequest,
+    V2TraitImplRecord, V2TraitRefKind, WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use serde_json::{Map, Value, json};
@@ -905,4 +906,509 @@ pub fn execute_trait_impl_audit(
         "default_methods_status": default_methods_status.as_str(),
         "diagnostic": diagnostic,
     }))
+}
+
+/// Extract compiler-verified trait impl records directly from rustc THIR/MIR DefPaths
+/// (capturing macro-expanded impls such as `<impl Sealed for u64>::write`).
+pub fn extract_thir_trait_impls(edges: &[V2SemanticEdgeRecord]) -> Vec<V2TraitImplRecord> {
+    let mut grouped: std::collections::BTreeMap<
+        (String, String, String),
+        (u32, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
+
+    for edge in edges {
+        let Some(impl_start) = edge.owner.find("<impl ") else {
+            continue;
+        };
+        let rest = &edge.owner[impl_start + 6..];
+        let Some(impl_end) = rest.find('>') else {
+            continue;
+        };
+        let inner = &rest[..impl_end];
+        let Some((trait_part, type_part)) = inner.split_once(" for ") else {
+            continue;
+        };
+        let trait_name = trait_part.trim().to_string();
+        let impl_type = type_part.trim().to_string();
+        if trait_name.is_empty() || impl_type.is_empty() {
+            continue;
+        }
+        let after = rest[impl_end + 1..].trim_start_matches("::");
+        let method_name = after.split("::").next().unwrap_or("").trim().to_string();
+        let key = (trait_name, impl_type, edge.span.relative_file_path.clone());
+        let entry = grouped
+            .entry(key)
+            .or_insert_with(|| (edge.span.line_columns[0], std::collections::BTreeSet::new()));
+        if edge.span.line_columns[0] > 0 && (entry.0 == 0 || edge.span.line_columns[0] < entry.0) {
+            entry.0 = edge.span.line_columns[0];
+        }
+        if !method_name.is_empty() && !method_name.starts_with('{') {
+            entry.1.insert(method_name);
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(
+            |((trait_name, impl_type, file_path), (line_start, methods))| {
+                let impl_header = format!("impl {trait_name} for {impl_type}");
+                V2TraitImplRecord {
+                    trait_name,
+                    impl_type,
+                    impl_header,
+                    file_path,
+                    line_start,
+                    overridden_methods: methods.into_iter().collect(),
+                    inherited_default_methods: Vec::new(),
+                    default_methods_status: V2DefaultMethodsStatus::TraitDefinitionNotFound,
+                    evidence_source: "rustc_thir_impl".to_string(),
+                }
+            },
+        )
+        .collect()
+}
+
+/// Merge compiler-verified THIR trait impls with source-scanned RA impl blocks.
+pub fn materialize_workspace_trait_impls(
+    workspace_root: &Path,
+    edges: &[V2SemanticEdgeRecord],
+    ra_symbols: &[V2RaSymbolRecord],
+    ra_references: &[V2RaReferenceRecord],
+) -> Vec<V2TraitImplRecord> {
+    let mut records = extract_thir_trait_impls(edges);
+    let mut seen_structural: std::collections::HashSet<(String, usize)> =
+        std::collections::HashSet::new();
+    let mut file_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    let mut trait_defaults_by_short: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for sym in ra_symbols {
+        if sym.symbol_kind.eq_ignore_ascii_case("trait")
+            && let (Some(def_file), Some(def_line)) = (&sym.def_file, sym.def_line)
+        {
+            let content = file_cache.entry(def_file.clone()).or_insert_with(|| {
+                std::fs::read_to_string(workspace_root.join(def_file)).unwrap_or_default()
+            });
+            let lines: Vec<&str> = content.lines().collect();
+            let defaults =
+                extract_default_methods_from_trait(&lines, def_line.saturating_sub(1) as usize);
+            trait_defaults_by_short.insert(sym.symbol_short.clone(), defaults);
+        }
+    }
+
+    for r in ra_references {
+        if r.line_start == 0 {
+            continue;
+        }
+        let content = file_cache.entry(r.file_path.clone()).or_insert_with(|| {
+            std::fs::read_to_string(workspace_root.join(&r.file_path)).unwrap_or_default()
+        });
+        let lines: Vec<&str> = content.lines().collect();
+        let line_idx = r.line_start.saturating_sub(1) as usize;
+        let (kind, header_idx) = classify_reference_in_source(&lines, line_idx);
+        if kind != V2TraitRefKind::ImplBlock {
+            continue;
+        }
+        if !seen_structural.insert((r.file_path.clone(), header_idx)) {
+            continue;
+        }
+        let (impl_header, overridden_methods) = extract_methods_from_impl_block(&lines, header_idx);
+        let (trait_name, impl_type) = if let Some((lhs, rhs)) = impl_header.split_once(" for ") {
+            let t = lhs.trim_start_matches("impl").trim().to_string();
+            let ty = rhs
+                .split(['{', ' '])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (t, ty)
+        } else {
+            (r.symbol_short.clone(), String::new())
+        };
+        let (inherited_default_methods, default_methods_status) =
+            if let Some(defaults) = trait_defaults_by_short.get(&r.symbol_short) {
+                let inh: Vec<String> = defaults
+                    .iter()
+                    .filter(|m| !overridden_methods.contains(m))
+                    .cloned()
+                    .collect();
+                (inh, V2DefaultMethodsStatus::Enumerated)
+            } else {
+                (
+                    Vec::new(),
+                    V2DefaultMethodsStatus::ExternalTraitDefaultsNotEnumerated,
+                )
+            };
+        records.push(V2TraitImplRecord {
+            trait_name,
+            impl_type,
+            impl_header,
+            file_path: r.file_path.clone(),
+            line_start: (header_idx + 1) as u32,
+            overridden_methods,
+            inherited_default_methods,
+            default_methods_status,
+            evidence_source: "ra_lsif_source_scan".to_string(),
+        });
+    }
+    records
+}
+
+/// Unified `< 50 ms` offline context card for `parseltongue inspect <SYMBOL_OR_FILE>`.
+pub fn execute_unified_symbol_inspect(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+) -> Result<Value, V2StoreQueryError> {
+    let conn = open_readonly_connection(db_path)?;
+    let meta_rows = read_snapshot_index_metadata(db_path).unwrap_or_default();
+    let live_stamp =
+        crate::workspace_fingerprint_scanner::compute_workspace_file_stamp(workspace_root).ok();
+    let freshness = live_stamp
+        .as_ref()
+        .map_or(SnapshotFreshnessState::Unavailable, |s| {
+            crate::workspace_fingerprint_scanner::evaluate_workspace_metadata_freshness(
+                &meta_rows, s,
+            )
+        });
+    let features_indexed: Vec<String> = meta_rows
+        .iter()
+        .map(|m| {
+            if m.features_csv.is_empty() {
+                "default".to_string()
+            } else {
+                m.features_csv.clone()
+            }
+        })
+        .collect();
+    let available_features: Vec<String> = meta_rows
+        .first()
+        .and_then(|m| serde_json::from_str::<Vec<String>>(&m.available_features_json).ok())
+        .unwrap_or_default();
+    let cbm_project_name = meta_rows.first().and_then(|m| m.cbm_project_name.clone());
+
+    let trimmed = query.trim();
+    let is_file_query = trimmed.ends_with(".rs") || trimmed.contains('/');
+    let query_kind = if is_file_query { "file" } else { "symbol" };
+    let like_pat = format!("%{trimmed}%");
+
+    let mut definitions = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature, def_file, def_line, ref_count
+         FROM v2_ra_symbols
+         WHERE symbol_short = ?1 OR symbol_id LIKE ?2 OR def_file LIKE ?2
+         LIMIT 25",
+    ) && let Ok(rows) = stmt.query_map(duckdb::params![trimmed, like_pat], |row| {
+        Ok(json!({
+            "symbol_id": row.get::<_, String>(0)?,
+            "symbol_short": row.get::<_, String>(1)?,
+            "module_path": row.get::<_, String>(2)?,
+            "symbol_kind": row.get::<_, String>(3)?,
+            "signature": row.get::<_, String>(4)?,
+            "def_file": row.get::<_, Option<String>>(5)?,
+            "def_line": row.get::<_, Option<i64>>(6)?,
+            "ref_count": row.get::<_, i64>(7)?,
+        }))
+    }) {
+        definitions.extend(rows.flatten());
+    }
+
+    let mut verified_impls = Vec::new();
+    let mut structural_impls = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT trait_name, impl_type, impl_header, file_path, line_start,
+                overridden_methods_json, inherited_default_methods_json,
+                default_methods_status, evidence_source
+         FROM v2_trait_impls
+         WHERE trait_name LIKE ?1 OR impl_type LIKE ?1 OR file_path LIKE ?1
+         LIMIT 50",
+    ) && let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |row| {
+        let ov_str: String = row.get(5)?;
+        let inh_str: String = row.get(6)?;
+        let ev: String = row.get(8)?;
+        Ok(json!({
+            "trait_name": row.get::<_, String>(0)?,
+            "impl_type": row.get::<_, String>(1)?,
+            "impl_header": row.get::<_, String>(2)?,
+            "file_path": row.get::<_, String>(3)?,
+            "line_start": row.get::<_, i64>(4)?,
+            "overridden_methods": serde_json::from_str::<Value>(&ov_str).unwrap_or_else(|_| json!([])),
+            "inherited_default_methods": serde_json::from_str::<Value>(&inh_str).unwrap_or_else(|_| json!([])),
+            "default_methods_status": row.get::<_, String>(7)?,
+            "evidence_source": ev,
+        }))
+    }) {
+        for item in rows.flatten() {
+            if item["evidence_source"] == "rustc_thir_impl" {
+                verified_impls.push(item);
+            } else {
+                structural_impls.push(item);
+            }
+        }
+    }
+
+    let mut outgoing_calls = Vec::new();
+    let mut incoming_calls = Vec::new();
+    let mut implicit_try = Vec::new();
+    let mut drops_and_unwind = Vec::new();
+    let mut lock_guards_held = Vec::new();
+    let mut vtables = Vec::new();
+    let mut related_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if is_file_query {
+        related_files.insert(trimmed.to_string());
+    }
+    for d in &definitions {
+        if let Some(f) = d["def_file"].as_str() {
+            related_files.insert(f.to_string());
+        }
+    }
+
+    let edge_sql = if is_file_query {
+        "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
+         FROM v2_edges
+         WHERE file_path LIKE ?1
+         LIMIT 120"
+    } else {
+        "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
+         FROM v2_edges
+         WHERE owner LIKE ?1 OR target LIKE ?1 OR owner_short = ?2 OR target_short = ?2
+         LIMIT 120"
+    };
+    struct InspectEdgeRow {
+        cfg: String,
+        rel: String,
+        owner: String,
+        target: String,
+        fp: String,
+        line: i64,
+        ev: String,
+        detail: Option<String>,
+        guard_json: String,
+    }
+    if let Ok(mut stmt) = conn.prepare(edge_sql) {
+        let map_row = |row: &duckdb::Row<'_>| -> duckdb::Result<InspectEdgeRow> {
+            Ok(InspectEdgeRow {
+                cfg: row.get(0)?,
+                rel: row.get(1)?,
+                owner: row.get(2)?,
+                target: row.get(3)?,
+                fp: row.get(4)?,
+                line: row.get(5)?,
+                ev: row.get(6)?,
+                detail: row.get(7)?,
+                guard_json: row.get(8)?,
+            })
+        };
+        let collected: Vec<InspectEdgeRow> = if is_file_query {
+            stmt.query_map(duckdb::params![like_pat], map_row)
+                .map(|r| r.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            stmt.query_map(duckdb::params![like_pat, trimmed], map_row)
+                .map(|r| r.flatten().collect())
+                .unwrap_or_default()
+        };
+        for r in collected {
+            let rel = r.rel;
+            let owner = r.owner;
+            related_files.insert(r.fp.clone());
+            let entry = json!({
+                "build_config": r.cfg,
+                "relation": rel,
+                "owner": owner,
+                "target": r.target,
+                "file_path": r.fp,
+                "line_start": r.line,
+                "evidence_source": r.ev,
+                "detail_label": r.detail,
+                "guard_types": serde_json::from_str::<Value>(&r.guard_json).unwrap_or_else(|_| json!([])),
+            });
+            match rel.as_str() {
+                "direct_fn_def" | "indirect_fn_ptr" | "other_callable" => {
+                    if is_file_query || owner.contains(trimmed) {
+                        outgoing_calls.push(entry);
+                    } else {
+                        incoming_calls.push(entry);
+                    }
+                }
+                "implicit_try" => implicit_try.push(entry),
+                "implicit_drop" | "unwind_cleanup" => drops_and_unwind.push(entry),
+                "live_guard_at_call" => lock_guards_held.push(entry),
+                "vtable_unsize" => vtables.push(entry),
+                _ => {}
+            }
+        }
+    }
+
+    let mut workspace_files = Vec::new();
+    let mut has_zero_edge_or_inactive = false;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT file_path, package_name, indexed_in_features_csv, edge_count, inactive_diag_count
+         FROM v2_workspace_files
+         WHERE file_path LIKE ?1
+         LIMIT 25",
+    ) && let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |row| {
+        let edge_count: i64 = row.get(3)?;
+        let inactive_count: i64 = row.get(4)?;
+        Ok((
+            json!({
+                "file_path": row.get::<_, String>(0)?,
+                "package_name": row.get::<_, String>(1)?,
+                "indexed_in_features_csv": row.get::<_, String>(2)?,
+                "edge_count": edge_count,
+                "inactive_diag_count": inactive_count,
+            }),
+            edge_count == 0 || inactive_count > 0,
+        ))
+    }) {
+        for (item, flag) in rows.flatten() {
+            if flag {
+                has_zero_edge_or_inactive = true;
+            }
+            workspace_files.push(item);
+        }
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut inactive_regions = Vec::new();
+    let diag_sql = if conn.prepare("SELECT 1 FROM v2_diagnostics LIMIT 1").is_ok() {
+        "SELECT crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source
+         FROM v2_diagnostics
+         WHERE file_path LIKE ?1
+         LIMIT 50"
+    } else {
+        "SELECT crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source
+         FROM v2_ra_diagnostics
+         WHERE file_path LIKE ?1
+         LIMIT 50"
+    };
+    let diag_patterns: Vec<String> = if related_files.is_empty() {
+        vec![like_pat.clone()]
+    } else {
+        related_files
+            .into_iter()
+            .map(|f| format!("%{f}%"))
+            .collect()
+    };
+    let mut seen_diags: std::collections::HashSet<(String, i64, String, String)> =
+        std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(diag_sql) {
+        for pat in &diag_patterns {
+            if let Ok(rows) = stmt.query_map(duckdb::params![pat], |row| {
+                let fp: String = row.get(1)?;
+                let ls: i64 = row.get(2)?;
+                let code: String = row.get(6)?;
+                let ev: String = row.get(8)?;
+                Ok((
+                    (fp.clone(), ls, code.clone(), ev.clone()),
+                    json!({
+                        "crate_name": row.get::<_, String>(0)?,
+                        "file_path": fp,
+                        "line_start": ls,
+                        "line_end": row.get::<_, i64>(3)?,
+                        "col_start": row.get::<_, i64>(4)?,
+                        "severity": row.get::<_, String>(5)?,
+                        "code": code,
+                        "message": row.get::<_, String>(7)?,
+                        "evidence_source": ev,
+                    }),
+                ))
+            }) {
+                for (key, item) in rows.flatten() {
+                    if !seen_diags.insert(key) {
+                        continue;
+                    }
+                    if item["code"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("inactive_code"))
+                    {
+                        inactive_regions.push(item.clone());
+                    }
+                    diagnostics.push(item);
+                }
+            }
+        }
+    }
+
+    let inactive_feature_hint = if (has_zero_edge_or_inactive || !inactive_regions.is_empty())
+        && !available_features.is_empty()
+    {
+        Some(format!(
+            "Code in this file/symbol is inactive under current features; try parseltongue index --features {} (available: {})",
+            available_features.join(","),
+            available_features.join(", ")
+        ))
+    } else {
+        None
+    };
+
+    let has_rustc_errors = diagnostics
+        .iter()
+        .any(|d| d["evidence_source"] == "rustc" && d["severity"] == "error");
+    let l2_status = if has_rustc_errors {
+        "unavailable_or_partial_rustc_failed"
+    } else {
+        "available"
+    };
+
+    Ok(json!({
+        "query": trimmed,
+        "query_kind": query_kind,
+        "freshness": freshness.as_str(),
+        "features_indexed": features_indexed,
+        "available_features": available_features,
+        "cbm_project_name": cbm_project_name,
+        "definitions": definitions,
+        "trait_impls": {
+            "verified_impls": verified_impls,
+            "structural_impls": structural_impls,
+        },
+        "calls": {
+            "outgoing": outgoing_calls,
+            "incoming": incoming_calls,
+        },
+        "mir_hazards": {
+            "l2_status": l2_status,
+            "implicit_try": implicit_try,
+            "drops_and_unwind": drops_and_unwind,
+            "lock_guards_held": lock_guards_held,
+            "vtables": vtables,
+        },
+        "cfg_status": {
+            "workspace_files": workspace_files,
+            "inactive_regions": inactive_regions,
+            "inactive_feature_hint": inactive_feature_hint,
+        },
+        "diagnostics": diagnostics,
+    }))
+}
+
+/// Validate a `parseltongue cbm <TOOL>` subcommand against CBM 0.12.1 tools.
+pub fn validate_cbm_tool_name(tool: &str) -> Result<(), String> {
+    const VALID_CBM_TOOLS: &[&str] = &[
+        "list_projects",
+        "index_repository",
+        "search_graph",
+        "search_code",
+        "trace_path",
+        "get_code_snippet",
+        "get_architecture",
+        "query_graph",
+        "get_graph_schema",
+        "index_status",
+        "detect_changes",
+        "manage_adr",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+    ];
+    if VALID_CBM_TOOLS.contains(&tool) {
+        Ok(())
+    } else {
+        Err(format!(
+            "unknown CBM tool '{tool}'. Valid codebase-memory-mcp tools: list_projects, index_repository, search_graph (--name-pattern), search_code (--pattern), trace_path (--function-name --direction --mode), get_code_snippet (--qualified-name), get_architecture, query_graph, get_graph_schema, index_status, detect_changes, manage_adr"
+        ))
+    }
 }

@@ -8,14 +8,16 @@ Parseltongue is an **offline Rust LSP for coding agents**. Deep-Work Principle: 
 
 `parseltongue index` runs **four concurrent jobs** and persists into **two separate local stores**:
 
-| Store | Engine / Job | Tables / Artifacts | Feature Scope | Works on Broken Repos? |
+| Store | Engine / Job | Tables / Views (Unconditionally Created) | Feature Scope | Works on Broken Repos? |
 |---|---|---|---|---|
-| `.parseltongue/graph.duckdb` | **1. `rustc` THIR + MIR** | `v2_edges`, `v2_build_coverage`, `v2_index_metadata` | **Exact per `--features`** (`build_config`) | L1 fallback only; L2 `unavailable` |
-| `.parseltongue/graph.duckdb` | **2. `rust-analyzer lsif`** | `v2_ra_symbols`, `v2_ra_references` | **Workspace default features only** | Yes |
-| `.parseltongue/graph.duckdb` | **3. `rust-analyzer diagnostics`** | `v2_ra_diagnostics` (bounded by `--ra-timeout-secs`, default `60s`) | **Workspace default features only** | Yes |
-| CBM local graph DB | **4. `codebase-memory-mcp` (v0.12.1)** | Separate structural graph (21 node labels, 23 edge types incl. `CALLS`, `IMPLEMENTS`, `OVERRIDE`, `IMPORTS`, `TESTS`) | Source-level, feature-agnostic | Yes |
+| `.parseltongue/graph.duckdb` | **1. `rustc` THIR + MIR** | `v2_edges` (views: `v2_call_edges`, `v2_mir_control_flow`), `v2_trait_impls`, `v2_workspace_files`, `v2_build_coverage`, `v2_index_metadata` | **Exact per `--features` / `--package`** (`features_csv`) | L1 fallback + `rustc` JSON errors in `v2_diagnostics` |
+| `.parseltongue/graph.duckdb` | **2. `rust-analyzer lsif`** | `v2_ra_symbols`, `v2_ra_references`, structural rows in `v2_trait_impls` | **Workspace default features only** | Yes |
+| `.parseltongue/graph.duckdb` | **3. Unified Diagnostics (`rustc` + RA)** | `v2_diagnostics` (compat view: `v2_ra_diagnostics`), bounded by `--ra-timeout-secs` (default `60s`) | `rustc` per `--features`; RA default features | Yes (`E0382`/`E0053` + RA) |
+| CBM local graph DB | **4. `codebase-memory-mcp` (v0.12.1)** | Separate structural graph (use `cbm_project_name` from `v2_index_metadata`) | Source-level, feature-agnostic | Yes |
 
-> **Critical boundary rule:** CBM data does **not** live inside `.parseltongue/graph.duckdb`. Query DuckDB with `lookup` / `impls` / `sql`, and query CBM with `parseltongue cbm <tool> --flags...`.
+> **4-Command Primary Interface:** Use **`index` / `reindex`**, **`inspect <SYMBOL_OR_FILE>`** (one-shot `< 50 ms` context card covering definitions, verified vs. structural trait impls, callers/callees, inline MIR hazards, `#[cfg]` status, and `rustc` + RA diagnostics), **`sql`**, and **`cbm`** (`lookup` and `impls` remain supported as backward-compatible aliases).
+>
+> **Critical boundary rule:** CBM data does **not** live inside `.parseltongue/graph.duckdb`. Query DuckDB with `inspect` / `sql` (or `lookup` / `impls`), and query CBM with `parseltongue cbm <tool> --flags...`.
 
 ---
 
@@ -33,12 +35,16 @@ Follow these phases in order. Most agent failures happen in the gaps between com
 
 ### P1 — Feature-Aware Index & Coverage Gate (Mandatory Before Any Graph Query)
 ```bash
-# Default build (reuses unchanged snapshot in ~100ms; pass --force to rebuild)
+# Default build (reuses unchanged snapshot in ~100ms; 180s cooldown on repeated .rs edits)
 parseltongue index .
-# Feature-enabled build (MANDATORY whenever the issue touches #[cfg(feature = "...")] code!)
+# Manual immediate rebuild (bypasses 3-minute cooldown)
+parseltongue reindex .
+# Feature-enabled or single-package build (MANDATORY when touching #[cfg(feature = "...")] or large monorepos)
 parseltongue index . --features serde,alloc
-# Raise diagnostics timeout on large multi-crate workspaces if ra_diagnostics_timed_out=true
-parseltongue index . --force --ra-timeout-secs 180
+parseltongue index . --package my-crate
+# One-shot context card for any symbol, trait, or .rs file (< 50 ms offline!)
+parseltongue inspect FastCodec .
+parseltongue inspect src/bin/server.rs .
 ```
 **Post-index coverage gate (mandatory on feature-sensitive tasks):**
 ```sql

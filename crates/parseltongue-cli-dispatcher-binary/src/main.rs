@@ -17,9 +17,10 @@ use parseltongue_v2_rustc_adapter::{
     collect_workspace_rs_files, compute_manifest_max_mtime_ns, compute_workspace_file_stamp,
     evaluate_reindex_cooldown_gate, evaluate_workspace_metadata_freshness,
     execute_ranked_symbol_lookup, execute_readonly_sql_json, execute_trait_impl_audit,
-    extract_workspace_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_summary,
-    read_current_rustc_version, read_optional_git_revision, read_snapshot_index_metadata,
-    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
+    execute_unified_symbol_inspect, extract_workspace_ra_diagnostics, filter_workspace_only_edges,
+    inspect_database_schema_summary, materialize_workspace_trait_impls, read_current_rustc_version,
+    read_optional_git_revision, read_snapshot_index_metadata, resolve_vendor_binary,
+    resolve_vendor_binary_detailed, third_party_licenses_text, validate_cbm_tool_name,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -42,13 +43,11 @@ fn usage_text() -> String {
         "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
 Usage:
-  parseltongue index [DIR] [--features F1,F2] [--force] [--ra-timeout-secs N]
+  parseltongue index [DIR] [--features F1,F2] [--all-features] [--package PKG] [--cooldown-secs 180] [--force]
                                                 Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <DIR>/.parseltongue/graph.duckdb
-  parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] [DIR]
-                                                Ranked offline compiler + RA semantic lookup by symbol + source span
-  parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [DIR]
-                                                Offline source-classified trait impl & overridden/inherited method audit
-  parseltongue cbm <ARGS...>                    Forward arguments verbatim to vendored codebase-memory-mcp cli
+  parseltongue reindex [DIR] [FLAGS...]         Manual immediate rebuild (bypasses 3-minute cooldown)
+  parseltongue inspect <SYMBOL_OR_FILE> [DIR]   One-shot offline context card (defs, verified/structural impls, calls, MIR hazards, cfg, diagnostics)
+  parseltongue cbm <TOOL> <ARGS...>             Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
   parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
   parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
   parseltongue sop                              Read the embedded agent guide and worked CLI examples
@@ -651,6 +650,15 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
         .collect();
     store.set_workspace_files(ws_file_records);
 
+    let trait_impls = materialize_workspace_trait_impls(
+        &workspace_root,
+        store.all_edges(),
+        store.ra_symbol_records(),
+        store.ra_reference_records(),
+    );
+    let trait_impls_indexed = trait_impls.len();
+    store.set_trait_impls(trait_impls);
+
     if let Some(ref err) = cbm_error {
         let _ = writeln!(io::stderr(), "warning: {err}");
     }
@@ -701,12 +709,14 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
         }
     }
 
+    let write_start = Instant::now();
     let should_persist =
         targets_succeeded > 0 || targets_ra_overlay > 0 || targets_prior_preserved > 0;
     if should_persist && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path) {
         let _ = writeln!(io::stderr(), "{err}");
         return ExitCode::from(4);
     }
+    let duckdb_write_ms = write_start.elapsed().as_millis() as u64;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let level2_status = if targets_ra_overlay == 0 && targets_failed.is_empty() {
@@ -717,6 +727,21 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
         "unavailable"
     };
     let coverage = store.query_build_coverage_summary().unwrap_or_default();
+    let build_coverage_json: Vec<Value> = coverage
+        .iter()
+        .map(|c| {
+            json!({
+                "build_config": c.build_config.as_str(),
+                "crate_name": c.crate_name,
+                "edge_count": c.edge_count,
+                "evidence_source": c.evidence_source.as_str(),
+            })
+        })
+        .collect();
+    let stage_timings_json = json!({
+        "duckdb_write_ms": duckdb_write_ms,
+        "total_ms": elapsed_ms,
+    });
     let payload = json!({
         "workspace_root": workspace_root.display().to_string(),
         "output_db_path": output_path.display().to_string(),
@@ -746,19 +771,16 @@ fn run_index_command(args: &[String], force_default: bool) -> ExitCode {
         "level2_mir_lifecycle": level2_mir_lifecycle,
         "level2_status": level2_status,
         "rust_analyzer_version": ra_version,
+        "trait_impls_indexed": trait_impls_indexed,
         "ra_symbols_indexed": ra_symbols_indexed,
         "ra_references_indexed": ra_references_indexed,
         "ra_diagnostics_indexed": ra_diagnostics_indexed,
+        "stage_timings_ms": stage_timings_json,
         "ra_diagnostics_timed_out": ra_diagnostics_timed_out,
         "ra_fallback_error": ra_fallback_error,
         "ra_diagnostics_count": ra_diagnostics_count,
         "ra_sample_diagnostics": ra_sample_diagnostics,
-        "build_coverage": coverage.iter().map(|c| json!({
-            "build_config": c.build_config.as_str(),
-            "crate_name": c.crate_name,
-            "edge_count": c.edge_count,
-            "evidence_source": c.evidence_source.as_str(),
-        })).collect::<Vec<_>>(),
+        "build_coverage": build_coverage_json,
         "elapsed_ms": elapsed_ms,
     });
     write_json_response(payload);
@@ -774,8 +796,17 @@ fn run_cbm_command(args: &[String]) -> ExitCode {
     if args.is_empty() {
         let _ = writeln!(
             io::stderr(),
-            "missing arguments for `parseltongue cbm <ARGS...>`"
+            "missing arguments for parseltongue cbm <TOOL> <ARGS...>"
         );
+        return ExitCode::from(2);
+    }
+    let has_cbm_override = std::env::var_os("PARSELTongue_CBM_BIN").is_some()
+        || std::env::var_os("PARSELTONGUE_CBM_BIN").is_some();
+    if !has_cbm_override
+        && let Some(first_arg) = args.first()
+        && let Err(msg) = validate_cbm_tool_name(first_arg)
+    {
+        let _ = writeln!(io::stderr(), "{msg}");
         return ExitCode::from(2);
     }
     let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
@@ -905,6 +936,44 @@ fn parse_lookup_args(args: &[String]) -> Result<(V2SymbolLookupRequest, PathBuf)
         },
         dir.unwrap_or_else(|| PathBuf::from(".")),
     ))
+}
+
+fn run_inspect_command(args: &[String]) -> ExitCode {
+    let mut query: Option<String> = None;
+    let mut dir: Option<PathBuf> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            let _ = writeln!(io::stderr(), "unknown option for inspect: {arg}");
+            return ExitCode::from(2);
+        }
+        if query.is_none() {
+            query = Some(arg.clone());
+        } else if dir.is_none() {
+            dir = Some(PathBuf::from(arg));
+        } else {
+            let _ = writeln!(io::stderr(), "unexpected extra argument for inspect: {arg}");
+            return ExitCode::from(2);
+        }
+    }
+    let Some(query) = query else {
+        let _ = writeln!(
+            io::stderr(),
+            "missing symbol or file: parseltongue inspect <SYMBOL_OR_FILE> [DIR]"
+        );
+        return ExitCode::from(2);
+    };
+    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+    let db_path = default_db_path(&dir);
+    match execute_unified_symbol_inspect(&db_path, &dir, &query) {
+        Ok(card) => {
+            write_json_response(card);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            map_store_error_exit_code(&err)
+        }
+    }
 }
 
 fn run_lookup_command(args: &[String]) -> ExitCode {
@@ -1050,6 +1119,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         }
         "index" => run_index_command(&args[1..], false),
         "reindex" => run_index_command(&args[1..], true),
+        "inspect" => run_inspect_command(&args[1..]),
         "lookup" => run_lookup_command(&args[1..]),
         "impls" => run_impls_command(&args[1..]),
         "cbm" => run_cbm_command(&args[1..]),

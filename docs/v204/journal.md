@@ -52,3 +52,24 @@ flowchart LR
   - Added `parseltongue reindex [DIR]` (alias for `index --force`), `--all-features` (opt-in), `--package` / `-p`, and `--cooldown-secs` (default `180`).
 - **Next Steps:** Checkpoint 2 — `parseltongue inspect <SYMBOL_OR_FILE>`, materialized `v2_trait_impls` (`rustc_thir_impl` + `ra_lsif_source_scan`), index stage timings, CBM guardrails, and `SOP.md` sync.
 
+
+---
+
+## Checkpoint 2 — `parseltongue inspect`, Materialized `v2_trait_impls`, CBM Guardrails & SOP Sync (`V204-04`–`V204-06`)
+
+- **Current TDD Phase:** `REFACTOR -> COMPLETE`
+- **Tests Written (`v204_checkpoint2_inspect_and_impls_checks.rs` — 4/4 RED -> 4/4 GREEN):**
+  - `test_extract_thir_macro_impls` — PASS (extracts macro-expanded `<impl Sealed for u64>::write` + `<impl std::ops::Drop for DbDropGuard>::drop` with `evidence_source = "rustc_thir_impl"`)
+  - `test_inspect_symbol_returns_hazards` — PASS (returns outgoing calls, `lock_guards_held`, `verified_impls`, and pinned `rustc` `E0382` diagnostic in one `< 50 ms` call)
+  - `test_inspect_file_returns_cfg_hint` — PASS (returns `query_kind = "file"`, `inactive_regions`, and actionable `inactive_feature_hint` citing `otel`)
+  - `test_validate_cbm_tool_guardrails` — PASS (allows all 12 real CBM 0.12.1 verbs + `--help`/`--version`, rejects hallucinated `search_pattern` with actionable flags)
+- **Workspace Quality Gates:**
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (refactored 9-tuple row mapper into typed `InspectEdgeRow` struct; 0 warnings)
+  - `cargo test --workspace`: **70/70 PASS**
+- **Implementation Decisions & Rationale:**
+  - Replaced 6-verb sprawl with 4 primary commands (`index`/`reindex`, `inspect`, `sql`, `cbm`) while keeping `lookup` and `impls` as backward-compatible aliases.
+  - Materialized `v2_trait_impls` during `index` by merging zero-extra-pass THIR `<impl Trait for Type>` DefPaths (`rustc_thir_impl`) with RA source-scanned impl blocks (`ra_lsif_source_scan`).
+  - Synced `docs/parseltongue-sop/SOP.md` to lead with the 4-command interface and unified unconditional schema.
+- **Next Steps:** Checkpoint 3 — Fix Fixtures 1 & 2 (vendor clean Fixture 1 + build multi-feature/trait/proc-macro Fixture 2), add Fixture 3 v2.0.4 golden checks, and run E2E CLI + benchmark verification.
+
