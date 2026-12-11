@@ -1,8 +1,8 @@
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind,
-    V2BrokenOverlayCaseRecord, V2RaCrosscheckSummary, V2RaOverlayExtractionResult,
-    V2RaReferenceRecord, V2RaSemanticEnrichment, V2RaSymbolRecord, V2SemanticEdgeRecord,
-    V2SourceSpanRange,
+    V2BrokenOverlayCaseRecord, V2RaCrosscheckSummary, V2RaDiagnosticRecord, V2RaDiagnosticSeverity,
+    V2RaDiagnosticsExtraction, V2RaOverlayExtractionResult, V2RaReferenceRecord,
+    V2RaSemanticEnrichment, V2RaSymbolRecord, V2SemanticEdgeRecord, V2SourceSpanRange,
 };
 use parseltongue_table_store_traits::{V2OverlayDiagnosticPort, V2StoreQueryError};
 use serde_json::Value;
@@ -1047,5 +1047,185 @@ pub fn extract_workspace_semantic_enrichment(
         symbols,
         references,
         rust_analyzer_version,
+    })
+}
+
+/// Run a rust-analyzer subcommand with a pure-stdlib bounded timeout (REQ-RUST-027.2).
+/// Drains stdout/stderr on scoped threads so large outputs never deadlock pipes.
+/// Returns Ok(None) if the process timed out and was terminated cleanly.
+pub fn run_bounded_ra_subcommand(
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<Option<std::process::Output>, V2StoreQueryError> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut cmd = rust_analyzer_command();
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| V2StoreQueryError::IoFailure {
+        detail: format!("failed spawning rust-analyzer {:?}: {e}", args),
+    })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let start = std::time::Instant::now();
+
+    std::thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(V2StoreQueryError::IoFailure {
+                        detail: format!("failed waiting on rust-analyzer: {e}"),
+                    });
+                }
+            }
+        };
+
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
+        Ok(status.map(|st| std::process::Output {
+            status: st,
+            stdout,
+            stderr,
+        }))
+    })
+}
+
+fn parse_line_col_pair(raw: &str) -> Option<(u32, u32)> {
+    let inner = raw.trim().strip_prefix("LineCol {")?.strip_suffix('}')?;
+    let mut line: Option<u32> = None;
+    let mut col: Option<u32> = None;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix("line:") {
+            line = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = p.strip_prefix("col:") {
+            col = v.trim().parse::<u32>().ok();
+        }
+    }
+    Some((line? + 1, col? + 1))
+}
+
+fn normalize_diag_file_path(raw_path: &str, workspace_root: &Path) -> String {
+    let p = Path::new(raw_path.trim());
+    if let Ok(rel) = p.strip_prefix(workspace_root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if let (Ok(canon_p), Ok(canon_ws)) = (p.canonicalize(), workspace_root.canonicalize())
+        && let Ok(rel) = canon_p.strip_prefix(&canon_ws)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    raw_path.trim().replace('\\', "/")
+}
+
+fn parse_diag_header_line(line: &str, workspace_root: &Path) -> Option<V2RaDiagnosticRecord> {
+    let rest = line.strip_prefix("at crate ")?;
+    let (crate_name, after_crate) = rest.split_once(", file ")?;
+    let (raw_file, after_file) = after_crate.split_once(": ")?;
+    let (sev_and_code, after_from) = after_file.split_once(" from ")?;
+    let (start_lc_str, after_to) = after_from.split_once(" to ")?;
+    let (end_lc_inner, msg_head) = after_to.split_once("}: ")?;
+    let end_lc_str = format!("{end_lc_inner}}}");
+
+    let mut parts = sev_and_code.trim().splitn(2, char::is_whitespace);
+    let sev_str = parts.next()?.trim();
+    let code_str = parts.next().unwrap_or("").trim();
+    let (line_start, col_start) = parse_line_col_pair(start_lc_str)?;
+    let (line_end, _) = parse_line_col_pair(&end_lc_str)?;
+
+    Some(V2RaDiagnosticRecord {
+        crate_name: crate_name.trim().to_string(),
+        file_path: normalize_diag_file_path(raw_file, workspace_root),
+        line_start,
+        line_end,
+        col_start,
+        severity: V2RaDiagnosticSeverity::parse_label(sev_str),
+        code: code_str.to_string(),
+        message: msg_head.trim().to_string(),
+        evidence_source: "ra_diagnostics".to_string(),
+    })
+}
+
+/// Parse multi-line rust-analyzer diagnostics stdout into normalized 1-based records (REQ-RUST-027.2).
+pub fn parse_ra_diagnostics_output(
+    stdout: &str,
+    workspace_root: &Path,
+) -> Vec<V2RaDiagnosticRecord> {
+    let mut records: Vec<V2RaDiagnosticRecord> = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rec) = parse_diag_header_line(line, workspace_root) {
+            records.push(rec);
+        } else if !line.trim().is_empty()
+            && let Some(last) = records.last_mut()
+            && !line.starts_with("processing crate:")
+            && !line.starts_with("diagnostic scan complete")
+        {
+            if !last.message.is_empty() {
+                last.message.push('\n');
+            }
+            last.message.push_str(line.trim());
+        }
+    }
+    records.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line_start.cmp(&b.line_start))
+            .then_with(|| a.col_start.cmp(&b.col_start))
+            .then_with(|| a.severity.cmp(&b.severity))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    records.dedup();
+    records
+}
+
+/// Extract workspace diagnostics via bounded rust-analyzer diagnostics (REQ-RUST-027.2).
+pub fn extract_workspace_ra_diagnostics(
+    workspace_root: &Path,
+    timeout: std::time::Duration,
+) -> Result<V2RaDiagnosticsExtraction, V2StoreQueryError> {
+    let ws_str = workspace_root.to_string_lossy();
+    let Some(output) = run_bounded_ra_subcommand(&["diagnostics", ws_str.as_ref()], timeout)?
+    else {
+        return Ok(V2RaDiagnosticsExtraction {
+            diagnostics: Vec::new(),
+            timed_out: true,
+        });
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let diagnostics = parse_ra_diagnostics_output(&combined, workspace_root);
+    Ok(V2RaDiagnosticsExtraction {
+        diagnostics,
+        timed_out: false,
     })
 }

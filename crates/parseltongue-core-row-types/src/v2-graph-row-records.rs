@@ -224,3 +224,86 @@ pub struct V2RaSemanticEnrichment {
     pub references: Vec<V2RaReferenceRecord>,
     pub rust_analyzer_version: String,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum V2RaDiagnosticSeverity {
+    Error,
+    Warning,
+    WeakWarning,
+    Hint,
+}
+
+impl V2RaDiagnosticSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::WeakWarning => "weak_warning",
+            Self::Hint => "hint",
+        }
+    }
+
+    pub fn parse_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "error" => Self::Error,
+            "warning" => Self::Warning,
+            "weakwarning" | "weak_warning" => Self::WeakWarning,
+            _ => Self::Hint,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2RaDiagnosticRecord {
+    pub crate_name: String,
+    pub file_path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub col_start: u32,
+    pub severity: V2RaDiagnosticSeverity,
+    pub code: String,
+    pub message: String,
+    pub evidence_source: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct V2RaDiagnosticsExtraction {
+    pub diagnostics: Vec<V2RaDiagnosticRecord>,
+    pub timed_out: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum V2TraitRefKind {
+    ImplBlock,
+    TraitBound,
+    UseImport,
+    OtherRef,
+}
+
+impl V2TraitRefKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ImplBlock => "impl_block",
+            Self::TraitBound => "trait_bound",
+            Self::UseImport => "use_import",
+            Self::OtherRef => "other_ref",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum V2DefaultMethodsStatus {
+    Enumerated,
+    ExternalTraitDefaultsNotEnumerated,
+    TraitDefinitionNotFound,
+}
+
+impl V2DefaultMethodsStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Enumerated => "enumerated",
+            Self::ExternalTraitDefaultsNotEnumerated => "external_trait_defaults_not_enumerated",
+            Self::TraitDefinitionNotFound => "trait_definition_not_found",
+        }
+    }
+}

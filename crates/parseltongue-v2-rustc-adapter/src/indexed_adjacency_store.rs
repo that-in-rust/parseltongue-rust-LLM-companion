@@ -1,8 +1,9 @@
 use duckdb::{Connection, params};
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, SnapshotFreshnessState,
-    V2BuildCoverageRecord, V2IndexMetadataRecord, V2RaReferenceRecord, V2RaSymbolRecord,
-    V2SemanticEdgeRecord, V2SourceSpanRange, WorkspaceFileStamp,
+    V2BuildCoverageRecord, V2IndexMetadataRecord, V2RaDiagnosticRecord, V2RaDiagnosticSeverity,
+    V2RaReferenceRecord, V2RaSymbolRecord, V2SemanticEdgeRecord, V2SourceSpanRange,
+    WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
@@ -16,6 +17,7 @@ pub struct V2IndexedAdjacencyStore {
     metadata_by_features: BTreeMap<String, V2IndexMetadataRecord>,
     ra_symbols: Vec<V2RaSymbolRecord>,
     ra_references: Vec<V2RaReferenceRecord>,
+    ra_diagnostics: Vec<V2RaDiagnosticRecord>,
     edges: Vec<V2SemanticEdgeRecord>,
     outgoing_by_owner: HashMap<String, Vec<usize>>,
     incoming_by_target: HashMap<String, Vec<usize>>,
@@ -58,6 +60,14 @@ impl V2IndexedAdjacencyStore {
 
     pub fn ra_reference_records(&self) -> &[V2RaReferenceRecord] {
         &self.ra_references
+    }
+
+    pub fn set_ra_diagnostics(&mut self, diagnostics: Vec<V2RaDiagnosticRecord>) {
+        self.ra_diagnostics = diagnostics;
+    }
+
+    pub fn ra_diagnostic_records(&self) -> &[V2RaDiagnosticRecord] {
+        &self.ra_diagnostics
     }
 
     fn rebuild_indexes(&mut self) {
@@ -278,6 +288,29 @@ impl V2IndexedAdjacencyStore {
             })
         }) {
             store.ra_references = ref_rows.flatten().collect();
+        }
+        if let Ok(mut diag_stmt) = conn.prepare(
+            "SELECT crate_name, file_path, line_start, line_end, col_start,
+                    severity, code, message, evidence_source
+             FROM v2_ra_diagnostics",
+        ) && let Ok(diag_rows) = diag_stmt.query_map([], |row| {
+            let line_start: i64 = row.get(2)?;
+            let line_end: i64 = row.get(3)?;
+            let col_start: i64 = row.get(4)?;
+            let sev_str: String = row.get(5)?;
+            Ok(V2RaDiagnosticRecord {
+                crate_name: row.get(0)?,
+                file_path: row.get(1)?,
+                line_start: line_start.max(0) as u32,
+                line_end: line_end.max(0) as u32,
+                col_start: col_start.max(0) as u32,
+                severity: V2RaDiagnosticSeverity::parse_label(&sev_str),
+                code: row.get(6)?,
+                message: row.get(7)?,
+                evidence_source: row.get(8)?,
+            })
+        }) {
+            store.ra_diagnostics = diag_rows.flatten().collect();
         }
         store.rebuild_indexes();
         Ok(store)
@@ -588,6 +621,47 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                     ])
                     .map_err(|e| V2StoreQueryError::IoFailure {
                         detail: format!("failed appending v2_ra_references row: {e}"),
+                    })?;
+            }
+        }
+
+        if !self.ra_diagnostics.is_empty() {
+            conn.execute_batch(
+                "CREATE TABLE v2_ra_diagnostics (
+                    crate_name VARCHAR NOT NULL,
+                    file_path VARCHAR NOT NULL,
+                    line_start BIGINT NOT NULL,
+                    line_end BIGINT NOT NULL,
+                    col_start BIGINT NOT NULL,
+                    severity VARCHAR NOT NULL,
+                    code VARCHAR NOT NULL,
+                    message VARCHAR NOT NULL,
+                    evidence_source VARCHAR NOT NULL
+                );",
+            )
+            .map_err(|e| V2StoreQueryError::IoFailure {
+                detail: format!("failed creating v2_ra_diagnostics table: {e}"),
+            })?;
+            let mut appender =
+                conn.appender("v2_ra_diagnostics")
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed opening v2_ra_diagnostics appender: {e}"),
+                    })?;
+            for d in &self.ra_diagnostics {
+                appender
+                    .append_row(params![
+                        d.crate_name,
+                        d.file_path,
+                        i64::from(d.line_start),
+                        i64::from(d.line_end),
+                        i64::from(d.col_start),
+                        d.severity.as_str(),
+                        d.code,
+                        d.message,
+                        d.evidence_source,
+                    ])
+                    .map_err(|e| V2StoreQueryError::IoFailure {
+                        detail: format!("failed appending v2_ra_diagnostics row: {e}"),
                     })?;
             }
         }

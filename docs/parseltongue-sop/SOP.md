@@ -109,7 +109,34 @@ LIMIT 30;
 
 ---
 
+### E. Source-Classified Trait Impls & Overridden vs. Inherited Methods (`parseltongue impls`)
+Use `parseltongue impls` to separate actual `impl Trait for Type` blocks from `use` imports and `where` bounds, and inspect overridden vs. inherited default methods offline in `< 50 ms`:
+```bash
+parseltongue impls serde::Serializer .
+parseltongue impls MyWorkspaceTrait --file src/ .
+```
+
+### F. Query `v2_ra_diagnostics` (Errors, Warnings, & `#[cfg]` Inactive Code)
+`v2_ra_diagnostics(crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source)` persists `rust-analyzer diagnostics` across the entire workspace (1-based line/column spans, `evidence_source = 'ra_diagnostics'`):
+```sql
+-- Active errors & warnings (excluding #[cfg] inactive_code hints)
+SELECT crate_name, file_path, line_start, severity, code, message
+FROM v2_ra_diagnostics
+WHERE code NOT LIKE '%inactive_code%'
+ORDER BY file_path, line_start
+LIMIT 40;
+
+-- Specifically audit #[cfg]-disabled blocks
+SELECT crate_name, file_path, line_start, line_end, message
+FROM v2_ra_diagnostics
+WHERE code LIKE '%inactive_code%'
+ORDER BY file_path, line_start;
+```
+
+---
+
 ## Truthfulness & Provenance Rules
 - **Check `freshness`**: If `freshness` is `stale`, source files changed since indexing — re-run `parseltongue index .` before trusting compiler rows.
-- **Check `match_quality` on `lookup`**: `exact_symbol_span` / `exact_symbol` means direct compiler call-edge hits; `file_only` / `not_found` means no direct call edge matched, so inspect `semantic_symbols` and `semantic_references` from `rust-analyzer` LSIF.
-- **Broken workspaces**: Level 1 navigation falls back to `ra-hir` / `ra_lsif`, while Level 2 MIR/THIR control-flow facts are explicitly `unavailable` until the crate compiles. Never guess missing L2 facts.
+- **Feature-scope caveat (`v2_edges` vs. `v2_ra_*`)**: `rustc` THIR/MIR `v2_edges` is exact per `--features` build (`build_config`). `v2_ra_symbols`, `v2_ra_references`, and `v2_ra_diagnostics` reflect workspace default features (`rust-analyzer` CLI default-feature scope).
+- **Check `match_quality` on `lookup`**: `exact_symbol_span` / `exact_symbol` means direct compiler call-edge hits; `file_only` / `not_found` means no direct call edge matched, so inspect `semantic_symbols`, `semantic_references`, or run `parseltongue impls <TRAIT>`.
+- **Broken workspaces**: Level 1 navigation falls back to `ra-hir` / `ra_lsif` + `v2_ra_diagnostics`, while Level 2 MIR/THIR control-flow facts are explicitly `unavailable` until the crate compiles. Never guess missing L2 facts.

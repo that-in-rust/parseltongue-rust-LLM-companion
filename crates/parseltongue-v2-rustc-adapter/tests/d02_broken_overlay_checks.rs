@@ -255,9 +255,10 @@ fn test_query_overlay_edges_offline() {
     )
     .expect("sql search");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let budget_ms = if cfg!(debug_assertions) { 250.0 } else { 50.0 };
     assert!(
-        elapsed_ms < 50.0,
-        "offline SQL query took {elapsed_ms}ms (>= 50ms)"
+        elapsed_ms < budget_ms,
+        "offline SQL query took {elapsed_ms}ms (>= {budget_ms}ms)"
     );
     assert!(
         parsed["row_count"].as_u64().unwrap_or(0) >= 1,

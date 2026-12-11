@@ -2,8 +2,8 @@
 
 use duckdb::{AccessMode, Config, Connection, types::ValueRef};
 use parseltongue_core_row_types::{
-    LookupMatchQuality, SnapshotFreshnessState, V2IndexMetadataRecord, V2SymbolLookupRequest,
-    WorkspaceFileStamp,
+    LookupMatchQuality, SnapshotFreshnessState, V2DefaultMethodsStatus, V2IndexMetadataRecord,
+    V2SymbolLookupRequest, V2TraitRefKind, WorkspaceFileStamp,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use serde_json::{Map, Value, json};
@@ -582,4 +582,270 @@ fn query_ra_semantic_matches(
         .map(|(_, _, _, v)| v)
         .collect();
     (symbols_out, refs_out)
+}
+
+fn extract_fn_ident_from_line(trimmed: &str) -> Option<String> {
+    let after_fn = if let Some(rest) = trimmed.strip_prefix("fn ") {
+        rest
+    } else {
+        let idx = trimmed.find(" fn ")?;
+        &trimmed[idx + 4..]
+    };
+    let ident: String = after_fn
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() { None } else { Some(ident) }
+}
+
+fn collect_brace_block_lines(lines: &[&str], start_idx: usize) -> Vec<String> {
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    let mut out = Vec::new();
+    for line in lines.iter().skip(start_idx) {
+        out.push((*line).to_string());
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+                opened = true;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        if opened && depth <= 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_methods_from_impl_block(lines: &[&str], impl_start_idx: usize) -> (String, Vec<String>) {
+    let block = collect_brace_block_lines(lines, impl_start_idx);
+    let mut header_parts = Vec::new();
+    for l in &block {
+        let t = l.trim();
+        if let Some((before, _)) = t.split_once('{') {
+            if !before.trim().is_empty() {
+                header_parts.push(before.trim().to_string());
+            }
+            break;
+        }
+        if !t.is_empty() {
+            header_parts.push(t.to_string());
+        }
+    }
+    let header = header_parts.join(" ");
+
+    let mut methods = Vec::new();
+    let mut depth: i32 = 0;
+    for l in &block {
+        let trimmed = l.trim();
+        if depth == 1
+            && !trimmed.starts_with("//")
+            && let Some(name) = extract_fn_ident_from_line(trimmed)
+            && !methods.contains(&name)
+        {
+            methods.push(name);
+        }
+        for ch in l.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+    }
+    (header, methods)
+}
+
+fn extract_default_methods_from_trait(lines: &[&str], trait_start_idx: usize) -> Vec<String> {
+    let block = collect_brace_block_lines(lines, trait_start_idx);
+    let mut defaults = Vec::new();
+    let mut depth: i32 = 0;
+    let mut pending_fn: Option<String> = None;
+
+    for l in &block {
+        let trimmed = l.trim();
+        if depth == 1 && !trimmed.starts_with("//") {
+            if let Some(name) = extract_fn_ident_from_line(trimmed) {
+                pending_fn = Some(name);
+            }
+            if let Some(ref fname) = pending_fn {
+                if trimmed.contains('{') {
+                    if !defaults.contains(fname) {
+                        defaults.push(fname.clone());
+                    }
+                    pending_fn = None;
+                } else if trimmed.contains(';') {
+                    pending_fn = None;
+                }
+            }
+        }
+        for ch in l.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+    }
+    defaults
+}
+
+fn classify_reference_in_source(lines: &[&str], line_idx: usize) -> (V2TraitRefKind, usize) {
+    let line = lines.get(line_idx).copied().unwrap_or("").trim();
+    if line.starts_with("use ")
+        || line.starts_with("pub use ")
+        || line.starts_with("pub(crate) use ")
+    {
+        return (V2TraitRefKind::UseImport, line_idx);
+    }
+    let start_scan = line_idx.saturating_sub(5);
+    for idx in (start_scan..=line_idx).rev() {
+        let t = lines.get(idx).copied().unwrap_or("").trim();
+        if t.starts_with("impl ")
+            || t.starts_with("impl<")
+            || t.starts_with("unsafe impl ")
+            || t.starts_with("unsafe impl<")
+        {
+            return (V2TraitRefKind::ImplBlock, idx);
+        }
+        if idx < line_idx && (t.ends_with(';') || t.ends_with('}')) {
+            break;
+        }
+    }
+    if line.contains("where ") || line.contains(": ") || line.contains("+ ") {
+        return (V2TraitRefKind::TraitBound, line_idx);
+    }
+    (V2TraitRefKind::OtherRef, line_idx)
+}
+
+/// Offline source-classified trait-impl and method audit (REQ-RUST-028.2).
+pub fn execute_trait_impl_audit(
+    db_path: &Path,
+    workspace_root: &Path,
+    trait_or_type: &str,
+    file_filter: Option<&str>,
+) -> Result<Value, V2StoreQueryError> {
+    let query = trait_or_type.trim();
+    if query.is_empty() {
+        return Err(V2StoreQueryError::InvalidRequest {
+            detail: "impls query must be non-empty".to_string(),
+        });
+    }
+    let conn = open_readonly_connection(db_path)?;
+    let (sem_syms, sem_refs) = query_ra_semantic_matches(&conn, query, file_filter, None, 64);
+
+    let trait_symbol = sem_syms
+        .iter()
+        .find(|s| s["symbol_kind"].as_str() == Some("trait"))
+        .or_else(|| sem_syms.first())
+        .cloned();
+
+    let (default_methods_status, trait_default_methods) = match &trait_symbol {
+        None => (V2DefaultMethodsStatus::TraitDefinitionNotFound, Vec::new()),
+        Some(sym) => match (sym["def_file"].as_str(), sym["def_line"].as_u64()) {
+            (Some(def_file), Some(def_line)) if def_line >= 1 => {
+                let full_path = workspace_root.join(def_file);
+                if let Ok(content) = std::fs::read_to_string(&full_path) {
+                    let lines: Vec<&str> = content.lines().collect();
+                    let defaults =
+                        extract_default_methods_from_trait(&lines, (def_line as usize) - 1);
+                    (V2DefaultMethodsStatus::Enumerated, defaults)
+                } else {
+                    (V2DefaultMethodsStatus::TraitDefinitionNotFound, Vec::new())
+                }
+            }
+            _ => (
+                V2DefaultMethodsStatus::ExternalTraitDefaultsNotEnumerated,
+                Vec::new(),
+            ),
+        },
+    };
+
+    let mut file_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut implementations: Vec<Value> = Vec::new();
+    let mut other_references: Vec<Value> = Vec::new();
+    let mut seen_impl_keys: std::collections::BTreeSet<(String, usize)> =
+        std::collections::BTreeSet::new();
+
+    for r in &sem_refs {
+        let Some(rel_file) = r["file_path"].as_str() else {
+            continue;
+        };
+        let line_start = r["line_start"].as_u64().unwrap_or(0) as usize;
+        if line_start == 0 {
+            continue;
+        }
+        let content = file_cache.entry(rel_file.to_string()).or_insert_with(|| {
+            std::fs::read_to_string(workspace_root.join(rel_file)).unwrap_or_default()
+        });
+        let lines: Vec<&str> = content.lines().collect();
+        let line_idx = line_start.saturating_sub(1);
+        let (kind, header_idx) = classify_reference_in_source(&lines, line_idx);
+
+        match kind {
+            V2TraitRefKind::ImplBlock => {
+                if !seen_impl_keys.insert((rel_file.to_string(), header_idx)) {
+                    continue;
+                }
+                let (impl_header, overridden_methods) =
+                    extract_methods_from_impl_block(&lines, header_idx);
+                let inherited_default_methods: Vec<String> =
+                    if default_methods_status == V2DefaultMethodsStatus::Enumerated {
+                        trait_default_methods
+                            .iter()
+                            .filter(|m| !overridden_methods.contains(m))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                implementations.push(json!({
+                    "file_path": rel_file,
+                    "line_start": header_idx + 1,
+                    "ref_line": line_start,
+                    "impl_header": impl_header,
+                    "overridden_methods": overridden_methods,
+                    "inherited_default_methods": inherited_default_methods,
+                    "evidence_source": "ra_lsif",
+                }));
+            }
+            _ => {
+                let snippet = lines.get(line_idx).copied().unwrap_or("").trim();
+                other_references.push(json!({
+                    "file_path": rel_file,
+                    "line_start": line_start,
+                    "ref_kind": kind.as_str(),
+                    "snippet": snippet,
+                    "evidence_source": "ra_lsif",
+                }));
+            }
+        }
+    }
+
+    let diagnostic = if implementations.is_empty() {
+        Some(format!(
+            "no impl blocks matched '{query}' in indexed v2_ra_references (other_references={})",
+            other_references.len()
+        ))
+    } else if default_methods_status == V2DefaultMethodsStatus::ExternalTraitDefaultsNotEnumerated {
+        Some(
+            "trait is defined in an external crate; all workspace impl blocks and overridden methods are listed, while external default methods are not enumerated"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "query": query,
+        "trait_symbol": trait_symbol.unwrap_or(Value::Null),
+        "implementations": implementations,
+        "other_references": other_references,
+        "default_methods_status": default_methods_status.as_str(),
+        "diagnostic": diagnostic,
+    }))
 }

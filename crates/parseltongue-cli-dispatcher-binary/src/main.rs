@@ -14,10 +14,10 @@ use parseltongue_table_store_traits::{
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
     compute_workspace_file_stamp, evaluate_workspace_metadata_freshness,
-    execute_ranked_symbol_lookup, execute_readonly_sql_json, filter_workspace_only_edges,
-    inspect_database_schema_summary, read_current_rustc_version, read_optional_git_revision,
-    read_snapshot_index_metadata, resolve_vendor_binary, resolve_vendor_binary_detailed,
-    third_party_licenses_text,
+    execute_ranked_symbol_lookup, execute_readonly_sql_json, execute_trait_impl_audit,
+    extract_workspace_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_summary,
+    read_current_rustc_version, read_optional_git_revision, read_snapshot_index_metadata,
+    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -40,10 +40,12 @@ fn usage_text() -> String {
         "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
 Usage:
-  parseltongue index [DIR] [--features F1,F2] [--force]
-                                                Index via CBM + rustc THIR/MIR (+ RA fallback) -> <DIR>/.parseltongue/graph.duckdb
+  parseltongue index [DIR] [--features F1,F2] [--force] [--ra-timeout-secs N]
+                                                Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <DIR>/.parseltongue/graph.duckdb
   parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] [DIR]
-                                                Ranked offline compiler lookup by symbol + source span
+                                                Ranked offline compiler + RA semantic lookup by symbol + source span
+  parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [DIR]
+                                                Offline source-classified trait impl & overridden/inherited method audit
   parseltongue cbm <ARGS...>                    Forward arguments verbatim to vendored codebase-memory-mcp cli
   parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
   parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
@@ -161,10 +163,11 @@ fn compute_live_freshness_label(dir: &Path, db_path: &Path) -> &'static str {
     evaluate_workspace_metadata_freshness(&records, &live_stamp).as_str()
 }
 
-fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool), String> {
+fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool, u64), String> {
     let mut dir: Option<PathBuf> = None;
     let mut features: Vec<String> = Vec::new();
     let mut force = false;
+    let mut ra_timeout_secs: u64 = 60;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -184,6 +187,15 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool), Str
                 force = true;
                 i += 1;
             }
+            "--ra-timeout-secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --ra-timeout-secs".to_string());
+                };
+                ra_timeout_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ra-timeout-secs value: {val}"))?;
+                i += 2;
+            }
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option for index: {arg}"));
             }
@@ -196,11 +208,16 @@ fn parse_index_args(args: &[String]) -> Result<(PathBuf, Vec<String>, bool), Str
             }
         }
     }
-    Ok((dir.unwrap_or_else(|| PathBuf::from(".")), features, force))
+    Ok((
+        dir.unwrap_or_else(|| PathBuf::from(".")),
+        features,
+        force,
+        ra_timeout_secs,
+    ))
 }
 
 fn run_index_command(args: &[String]) -> ExitCode {
-    let (workspace_root, features, force) = match parse_index_args(args) {
+    let (workspace_root, features, force, ra_timeout_secs) = match parse_index_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             let _ = writeln!(io::stderr(), "{msg}\n{}", usage_text());
@@ -287,7 +304,8 @@ fn run_index_command(args: &[String]) -> ExitCode {
     let mut ra_fallback_error: Option<String> = None;
     let mut ra_overlaid_packages = std::collections::BTreeSet::new();
 
-    let ((cbm_indexed, cbm_error), ra_enrichment_res) = std::thread::scope(|scope| {
+    let ra_timeout = std::time::Duration::from_secs(ra_timeout_secs);
+    let ((cbm_indexed, cbm_error), ra_enrichment_res, ra_diag_res) = std::thread::scope(|scope| {
         let ws_ref = &workspace_root;
         let cbm_handle = scope.spawn(move || {
             let _ = writeln!(io::stderr(), "[cbm] indexing {}", ws_ref.display());
@@ -304,6 +322,19 @@ fn run_index_command(args: &[String]) -> ExitCode {
                     "[ra-lsif] done (symbols={}, refs={})",
                     ok.symbols.len(),
                     ok.references.len()
+                );
+            }
+            res
+        });
+        let ra_diag_handle = scope.spawn(move || {
+            let _ = writeln!(io::stderr(), "[ra-diag] extracting workspace diagnostics");
+            let res = extract_workspace_ra_diagnostics(ws_ref, ra_timeout);
+            if let Ok(ref ok) = res {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[ra-diag] done (diagnostics={}, timed_out={})",
+                    ok.diagnostics.len(),
+                    ok.timed_out
                 );
             }
             res
@@ -420,7 +451,8 @@ fn run_index_command(args: &[String]) -> ExitCode {
             )
         });
         let ra_out = ra_enrich_handle.join().ok().and_then(Result::ok);
-        (cbm_out, ra_out)
+        let diag_out = ra_diag_handle.join().ok().and_then(Result::ok);
+        (cbm_out, ra_out, diag_out)
     });
 
     let mut ra_symbols_indexed = 0usize;
@@ -432,6 +464,14 @@ fn run_index_command(args: &[String]) -> ExitCode {
         ra_symbols_indexed = enriched.symbols.len();
         ra_references_indexed = enriched.references.len();
         store.set_ra_semantic_enrichment(enriched.symbols, enriched.references);
+    }
+
+    let mut ra_diagnostics_indexed = 0usize;
+    let mut ra_diagnostics_timed_out = false;
+    if let Some(diag_ext) = ra_diag_res {
+        ra_diagnostics_timed_out = diag_ext.timed_out;
+        ra_diagnostics_indexed = diag_ext.diagnostics.len();
+        store.set_ra_diagnostics(diag_ext.diagnostics);
     }
 
     if let Some(ref err) = cbm_error {
@@ -511,6 +551,8 @@ fn run_index_command(args: &[String]) -> ExitCode {
         "rust_analyzer_version": ra_version,
         "ra_symbols_indexed": ra_symbols_indexed,
         "ra_references_indexed": ra_references_indexed,
+        "ra_diagnostics_indexed": ra_diagnostics_indexed,
+        "ra_diagnostics_timed_out": ra_diagnostics_timed_out,
         "ra_fallback_error": ra_fallback_error,
         "ra_diagnostics_count": ra_diagnostics_count,
         "ra_sample_diagnostics": ra_sample_diagnostics,
@@ -690,6 +732,70 @@ fn run_lookup_command(args: &[String]) -> ExitCode {
     }
 }
 
+fn parse_impls_args(args: &[String]) -> Result<(String, Option<String>, PathBuf), String> {
+    let mut symbol: Option<String> = None;
+    let mut file_filter: Option<String> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --file".to_string());
+                };
+                file_filter = Some(val.clone());
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option for impls: {arg}"));
+            }
+            positional => {
+                if symbol.is_none() {
+                    symbol = Some(positional.to_string());
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(positional));
+                } else {
+                    return Err(format!("unexpected extra argument for impls: {positional}"));
+                }
+                i += 1;
+            }
+        }
+    }
+    let Some(symbol) = symbol else {
+        return Err(
+            "missing trait or type: parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [DIR]"
+                .to_string(),
+        );
+    };
+    Ok((
+        symbol,
+        file_filter,
+        dir.unwrap_or_else(|| PathBuf::from(".")),
+    ))
+}
+
+fn run_impls_command(args: &[String]) -> ExitCode {
+    let (symbol, file_filter, dir) = match parse_impls_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let db_path = default_db_path(&dir);
+    match execute_trait_impl_audit(&db_path, &dir, &symbol, file_filter.as_deref()) {
+        Ok(mut json_val) => {
+            json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
+            write_json_response(json_val);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            map_store_error_exit_code(&err)
+        }
+    }
+}
+
 fn run_sql_command(args: &[String]) -> ExitCode {
     let Some(query) = args.first() else {
         let _ = writeln!(
@@ -747,6 +853,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         }
         "index" => run_index_command(&args[1..]),
         "lookup" => run_lookup_command(&args[1..]),
+        "impls" => run_impls_command(&args[1..]),
         "cbm" => run_cbm_command(&args[1..]),
         "schema" => run_schema_command(&args[1..]),
         "sql" => run_sql_command(&args[1..]),
