@@ -1,8 +1,8 @@
-# Spec: Parseltongue v2.0.4 Lean 6-Table Compiler Graph            packet revision: 5   state: implementation_ready
+# Spec: Parseltongue v2.0.4 Lean 6-Table Compiler Graph            packet revision: 6   state: implementation_ready
 
 > Authored via `default:executable-specs` + `rust-executable-specs-01`. Zero legacy compatibility tables/views; obsolete legacy tests will be deleted.
 >
-> - **Current Revision Observed:** `a644db652` (main; Checkpoint 1 at `1fad67a61`, Checkpoint 2 at `94c0fee42`)
+> - **Current Revision Observed:** `7139ac98d` (main; Checkpoint 1 at `1fad67a61`, Checkpoint 2 at `94c0fee42`, Concrete Fixtures 1–3 at `7139ac98d`)
 > - **Next Authorized Action:** Reconcile working tree and implement Slices 1–3 via `STUB -> RED -> GREEN -> REFACTOR -> VERIFY` once approved.
 > - **Out of Scope for v2.0.4:** Legacy `v2_build_coverage` / `v2_ra_diagnostics` / `v2_workspace_files`, `stage_timings_ms` / millisecond ceilings, `package_name` / `file_role` DB columns, `RUSTC_WRAPPER` parallel extractor, `cargo expand`, cross-repo SQL federation, `parseltongue watch`.
 
@@ -75,9 +75,9 @@ Coding agents querying any single Rust repository via Parseltongue v2.0.4 get:
 
 ### REQ-RUST-234.1 — Span-Resolved `v2_trait_impls` (Trait, Inherent & Macro-Expanded) (`Claim: Accepted`)
 - **WHEN** `parseltongue index` or `reindex` materializes `v2_trait_impls`,
-- **THEN** each row **SHALL** persist `(trait_name, impl_type, impl_kind, impl_header, file_path, line_start, line_end, overridden_methods_json, inherited_default_methods_json, default_methods_status, evidence_source)` where `impl_kind` is a closed L1 enum (`trait` | `inherent` | `macro_expanded`),
+- **THEN** each row **SHALL** persist `(trait_name, impl_type, impl_kind, impl_header, file_path, line_start, line_end, overridden_methods_json, inherited_default_methods_json, default_methods_status, evidence_source)` where `impl_kind` is a closed L1 enum (`trait` | `inherent` | `macro_expanded`) and `default_methods_status` uses `not_applicable` for `inherent` and `macro_expanded` rows,
 - **AND** explicit trait and inherent `impl` blocks (from RA LSIF references **and** MIR `<impl at file:line>` source lines for `#[cfg(feature)]`-gated blocks) **SHALL** be cross-verified against `rustc` THIR/MIR edges by matching each edge `(file_path, line_start)` to its **narrowest enclosing `[line_start, line_end]`** impl span (`rustc_thir_verified` when matched, `ra_lsif_source_scan` otherwise),
-- **AND** macro-generated `{impl#N}` THIR blocks outside any literal `impl ... {` span **SHALL** be recorded with `impl_kind = 'macro_expanded'` and `evidence_source = 'rustc_thir_macro_impl'` at the macro call site (without `cargo expand`).
+- **AND** macro-generated `{impl#N}` THIR blocks outside any literal `impl ... {` span (covering both `macro_rules!` and `#[derive(...)]`) **SHALL** be keyed by compiler `{impl#N}` identity (NOT `(file_path, line_start)`, so `impl_unsigned!(u8, u16, u32, u64)` retains all 4 distinct rows) and recorded with `impl_kind = 'macro_expanded'` and `evidence_source = 'rustc_thir_macro_impl'` at the macro call site (without `cargo expand`).
 - **Failure / Negative case:** On a broken repo where `rustc` fails, source-scanned impls **SHALL** stay `ra_lsif_source_scan` (never `rustc_thir_verified`).
 
 ### REQ-RUST-235.1 — Read-Only `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH]` Context Card (`Claim: Accepted`)
@@ -86,7 +86,7 @@ Coding agents querying any single Rust repository via Parseltongue v2.0.4 get:
   - `query`, `query_kind` (`"symbol"` | `"file"`), `freshness`, `features_indexed`, `available_features`, `cbm_project_name`,
   - `definitions` (exact `symbol_short` matches ranked ahead of substring matches, filtered by `--file` when given),
   - `trait_impls` (`verified_impls` vs. `structural_impls`, covering trait, inherent, and macro impls),
-  - `calls` (`outgoing` + `incoming` joined by **both** symbol match AND **narrowest enclosing** `v2_trait_impls` `[line_start..=line_end]` span containment),
+  - `calls` (`outgoing` + `incoming` joined by **both** symbol match AND **narrowest enclosing** `v2_trait_impls` `[line_start..=line_end]` span containment, falling back directly to `v2_edges` when default-feature `v2_ra_symbols` has 0 rows for a `#[cfg(feature)]`-gated symbol such as `serde_bridge::encode_framed_json` or `audit_log`),
   - `mir_hazards` (`l2_status`, `implicit_try`, `drops_and_unwind`, `lock_guards_held`, `vtables`),
   - `cfg_status` (`inactive_code_files`, `inactive_regions`, `inactive_feature_hint`),
   - `diagnostics` (pinned `rustc` + `rust_analyzer` rows from `v2_diagnostics`).
@@ -97,9 +97,9 @@ Coding agents querying any single Rust repository via Parseltongue v2.0.4 get:
 - **THEN** it **SHALL** allow all 12 real CBM `0.12.1` tools plus `--help`/`-h`/`--version`/`-V` and reject unknown verbs with exit code `2`.
 
 ### REQ-RUST-237.1 — Self-Contained Fixtures 1, 2 & 3 E2E (`Claim: Accepted`)
-- **Fixture 1 (`test-fixtures/fixture-1/itoa/`):** Zero symlinks; verifies `rustc_thir_macro_impl`, `no-panic` feature, 0-row `v2_diagnostics`.
-- **Fixture 2 (`test-fixtures/fixture-2/`):** Self-contained 2-crate workspace (`codec-macro` + `codec-core`); verifies `Codec` overrides vs. inherited defaults, inherent `FastCodec::new`, `MutexGuard` `LiveGuardAtCall` + `?` under `--features audit`, `serde_bridge.rs` inactive-file detection under default vs. `--features serde_mode`, `--package`, 180s cooldown, and clean fresh-store `reindex`.
-- **Fixture 3 (`test-fixtures/fixture-3/mini-redis/`):** Preserves 3,384 frozen L1+L2 parity edges + `otel` feature manifest + `impl Drop for DbDropGuard` + `inspect src/bin/server.rs`.
+- **Fixture 1 (`test-fixtures/fixture-1/itoa/`, [`expected-6-table-spec.md`](../../test-fixtures/fixture-1/expected-6-table-spec.md)):** Zero symlinks; verifies 4 distinct `{impl#N}` `rustc_thir_macro_impl` rows + `#[derive(Clone)]`, `no-panic` feature, 0-row `v2_diagnostics`.
+- **Fixture 2 (`test-fixtures/fixture-2/`, [`expected-6-table-spec.md`](../../test-fixtures/fixture-2/expected-6-table-spec.md)):** Self-contained 2-crate workspace (`codec-macro` + `codec-core`); verifies `Codec` overrides vs. inherited defaults, inherent `FastCodec::new`, `MutexGuard` `LiveGuardAtCall` + `?` under `--features audit`, `serde_bridge.rs` inactive-file detection (excluding `tests/smoke.rs`), `inspect serde_bridge` fallback to `v2_edges`, `--package`, 180s cooldown, and clean fresh-store `reindex`.
+- **Fixture 3 (`test-fixtures/fixture-3/mini-redis/`, [`expected-6-table-spec.md`](../../test-fixtures/fixture-3/expected-6-table-spec.md)):** Preserves 3,384 frozen L1+L2 parity edges + `otel` feature manifest + `impl Drop for DbDropGuard` + `inspect src/bin/server.rs`.
 
 ### REQ-RUST-238.1 — Fixed-Harness 4-Task SWE-bench Verification (`Claim: Accepted`)
 - **WHEN** `REQ-RUST-230.1`–`REQ-RUST-237.1` are green,
@@ -123,7 +123,7 @@ flowchart TB
   COLLECT & SCAN & STORE & QUERY & TRAITS --> TYPES
 ```
 
-- **L1 Core (`parseltongue-core-row-types`):** Add closed enum `V2ImplKind` (`Trait`, `Inherent`, `MacroExpanded`) + `line_end: u32` on `V2TraitImplRecord`; replace `V2WorkspaceFileRecord` with `inactive_code_files_json: String` on `V2IndexMetadataRecord`.
+- **L1 Core (`parseltongue-core-row-types`):** Add closed enum `V2ImplKind` (`Trait`, `Inherent`, `MacroExpanded`), `V2DefaultMethodsStatus::NotApplicable`, and `line_end: u32` on `V2TraitImplRecord`; replace `V2WorkspaceFileRecord` with `inactive_code_files_json: String` on `V2IndexMetadataRecord`.
 - **L3 Store (`indexed_adjacency_store.rs`):** Persist/load **exactly 6 tables + 2 views**; remove `v2_build_coverage`, `v2_workspace_files`, and `v2_ra_diagnostics` view.
 - **L3 CLI (`main.rs`):** When `is_reindex == true`, construct `V2IndexedAdjacencyStore::new()` directly (zero prior DB loaded into RAM); on routine `index`, drop stale shards only after `targets_succeeded > 0`; persist whenever `rustc_diagnostics_indexed > 0 || ra_diagnostics_indexed > 0`; compute `inactive_code_files` by `edge_count == 0` while skipping `tests/`/`benches/`/`examples/`/`build.rs`.
 - **L3 Query (`readonly_sql_runner.rs`):** Narrowest-enclosing `[line_start, line_end]` span join for trait/inherent/feature-gated MIR impls + `rustc_thir_macro_impl` + exact `symbol_short` ranking + `--file` filter in `inspect`.
@@ -141,8 +141,8 @@ flowchart TB
 | `REQ-RUST-232.2` | `test_reindex_uses_fresh_empty_store` | E2E | `reindex` after `--features serde` leaves zero `serde` rows in fresh DB | 0 leftover shard rows | `pending` |
 | `REQ-RUST-232.3` | `test_drop_stale_shards_only_after_success` | integration | Stale shards dropped after `targets_succeeded > 0`; preserved as `prior-build` on failure | 0 stale mixed shards | `pending` |
 | `REQ-RUST-232.4` | `test_isolate_multi_repo_db_and_targets` | integration | Two repos get separate `.parseltongue/graph.duckdb` + `.gitignore` + target hashes | 0 cross-repo collisions | `pending` |
-| `REQ-RUST-234.1` | `test_materialize_trait_inherent_macro_impls` | integration + E2E | `rustc_thir_verified` (trait + inherent via narrowest span), `rustc_thir_macro_impl`, `ra_lsif_source_scan` | 100% provenance match | `red` |
-| `REQ-RUST-235.1` | `test_inspect_span_join_and_exact_ranking` | integration + E2E | `inspect FastCodec` returns `encode` MIR guard + `new` inherent call; exact-first + `--file` | read-only, 0 subprocesses | `red` |
+| `REQ-RUST-234.1` | `test_materialize_trait_inherent_macro_impls` | integration + E2E | `rustc_thir_verified` (trait + inherent via narrowest span, `not_applicable` on inherent/macro), distinct `{impl#N}` `rustc_thir_macro_impl` rows, `ra_lsif_source_scan` | 4 distinct `Sealed` rows + `#[derive]` | `red` |
+| `REQ-RUST-235.1` | `test_inspect_span_join_and_exact_ranking` | integration + E2E | `inspect FastCodec` returns `encode` MIR guard + `new` inherent call; `inspect encode_framed_json` falls back to `v2_edges`; exact-first + `--file` | read-only, 0 subprocesses | `red` |
 | `REQ-RUST-236.1` | `test_validate_cbm_tool_guardrails` | integration | 12 real CBM verbs pass; hallucinated verb exits `2` | exit code `2` on invalid | `verified (94c0fee42)` |
 | `REQ-RUST-237.1` | `v204_cli_and_fixtures_e2e` + Fixture 3 parity | E2E | Fixtures 1, 2, 3 self-contained and green | 3,384 Fixture 3 parity edges | `red` |
 | `REQ-RUST-238.1` | 4-task SWE-bench harness run | eval | `bincode-217`, `bincode-475`, `clap-2529`, `bytes-361` logged | 4/4 runs logged | `pending` |
