@@ -410,17 +410,7 @@ cargo build --release --bin parseltongue
 
 ---
 
-## 7. Honest limits
-
-- **You must name the switches.** A build you did not index is unknown, not empty.
-- **Broken code gives fewer facts.** rust-analyzer can stand in for names, types and calls. Code the compiler inserts is only known after a real build.
-- **rust-analyzer rows cover the default build only.** The per-build precision comes from the compiler rows.
-- **Compiler facts are read from the compiler's printed output.** A new compiler version can change that output.
-- **Two stores today.** CBM's graph and Parseltongue's database sit side by side and are queried separately.
-
----
-
-## 8. Where this is going: into the Codebase Memory ecosystem
+## 7. Where this is going: into the Codebase Memory ecosystem
 
 The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a separate product.
 
@@ -434,7 +424,7 @@ Plan: [v2.0.4 backlog](docs/v204/backlog.md) · Agent guide: [SOP](docs/parselto
 
 ---
 
-## 9. Benchmarks
+## 8. Benchmarks
 
 _To be added._
 
