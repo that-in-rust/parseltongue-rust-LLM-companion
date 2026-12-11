@@ -8,7 +8,7 @@ AI coding agents work better when they have a map of the code. Codebase Memory b
 
 **The story in four lines**
 
-| | |
+| Step | In one line |
 |---|---|
 | **Situation** | AI agents now edit large codebases. To do it well they need a map of the code. |
 | **Complication** | In Rust, part of what a program does is decided by the compiler and never written in the source. A map made from source cannot show it. |
@@ -105,6 +105,81 @@ flowchart LR
 ```
 
 > **Note.** Nobody is wrong. grep is right that both words are there. CBM is right that both calls are in the source, and it tells you they are calls between functions, which grep cannot. Parseltongue adds the last fact: which one is in the program you ship.
+
+### Why the answers differ: three architectures
+
+The three tools give different answers because they read different things. Follow the path a Rust program takes from text to running program, and see where each tool listens in.
+
+```text
+ what the programmer      what the Rust compiler does, step by step
+ wrote
+┌─────────────┐   ┌─────────────┐   ┌──────────────────┐   ┌──────────────────┐   ┌─────────┐
+│ source text │──>│ syntax tree │──>│ switches applied │──>│ inserted code    │──>│ program │
+│             │   │ (grammar)   │   │ names and types  │   │ (drops, unlocks, │   │         │
+│             │   │             │   │ settled          │   │  error handling) │   │         │
+└─────────────┘   └─────────────┘   └──────────────────┘   └──────────────────┘   └─────────┘
+       ▲                 ▲                    ▲                      ▲
+       │                 │                    │                      │
+     grep         Codebase Memory        Parseltongue           Parseltongue
+  reads letters   reads grammar, in     reads what the         reads what the
+                  165 languages         compiler decided       compiler added
+```
+
+**grep: search the text, every time.**
+
+```text
+  your question ──> scan every file for matching letters ──> matching lines
+                    (nothing is stored; the next question starts from zero)
+```
+
+**Codebase Memory: read once, build a map, answer from the map.**
+
+```text
+  all files ──> parse grammar ──> work out who calls whom ──> graph saved on disk
+  (any language)  (tree-sitter)    (its own type-aware pass)   (things + arrows)
+                                                                     │
+  your question ─────────────────────────────────────────────────────┴──> answer
+```
+
+**Parseltongue: let the compiler build it, record what the compiler decided.**
+
+```text
+  Rust project ──> run the compiler ──> read resolved calls ──> rows saved on disk
+  + switches       once per build       and inserted code       (build + proof)
+                                                                      │
+  your question ──────────────────────────────────────────────────────┴──> answer
+```
+
+```mermaid
+flowchart TB
+    subgraph G["grep: search the text"]
+        direction LR
+        G1["Source files"] --> G2["Scan for letters"] --> G3["Matching lines"]
+    end
+    subgraph C["Codebase Memory: map the structure"]
+        direction LR
+        C1["Source files<br/>any language"] --> C2["Parse the grammar<br/>resolve calls"] --> C3[("Graph<br/>things and arrows")] --> C4["Who calls what"]
+    end
+    subgraph P["Parseltongue: record the compiler"]
+        direction LR
+        P1["Rust project<br/>+ switches"] --> P2["Run the<br/>Rust compiler"] --> P3[("Rows<br/>per build, with proof")] --> P4["What this build does"]
+    end
+    G ~~~ C ~~~ P
+```
+
+| | grep | Codebase Memory | Parseltongue |
+|---|---|---|---|
+| **Reads** | Letters | Grammar and structure | The compiler's decisions |
+| **Works on** | Any text | 165 languages and formats | Rust only |
+| **Stores** | Nothing | A graph of things and arrows | Rows with build and proof |
+| **Needs the code to compile** | No | No | Yes (falls back to rust-analyzer if not) |
+| **Knows which build** | No | No | Yes |
+| **Sees code the compiler inserts** | No | No | Yes |
+
+> **Notes.**
+> - Each tool is the right one for its layer. grep is unbeatable for "find this exact word". CBM is unbeatable for "show me how this codebase is wired", in any language, even when the code is broken.
+> - CBM is smarter than a plain grammar reader: it has its own type-aware pass that works out which function a call refers to. It does this without running the compiler, which is why it is fast and works everywhere.
+> - Parseltongue pays a price for its depth: it is Rust-only and it needs a build. That is why it is a layer on top of CBM and not a replacement.
 
 ### What the stored data looks like
 
