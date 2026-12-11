@@ -1,142 +1,237 @@
-# Parseltongue v2 — Deep Rust Compiler + rust-analyzer Graph SOP
+# Parseltongue v2 — Deep Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
 
-Parseltongue is an **offline Rust LSP for coding agents**. During `parseltongue index`, it runs **three complementary engines in parallel** and persists their ground truth into a single DuckDB database (`.parseltongue/graph.duckdb`):
-
-1. **`rustc` THIR + MIR (`v2_edges`, `v2_build_coverage`)**: Exact build-active call graph, `#[cfg(feature = ...)]` compiled branches, proc-macro & declarative-macro expanded calls, Level 2 `?` early-return desugaring, and Level 2 MIR `Drop`, unwind cleanup, and live lock-guard lifetimes.
-2. **`rust-analyzer` LSIF (`v2_ra_symbols`, `v2_ra_references`)**: Runs on **both clean and broken workspaces** to enrich the graph with full type-resolved Rust signatures (`hoverResult`), traits, structs, enums, type aliases, fields, canonical monikers, and every workspace definition/reference site (including every `impl Trait for Type` reference site).
-3. **Codebase Memory MCP (`parseltongue cbm ...`)**: Fast source-level structural search across the entire repository.
+Parseltongue is an **offline Rust LSP for coding agents**. Deep-Work Principle: **depth and truthfulness come first** — never guess missing compiler facts, never skip escalation rungs, and never truncate exhaustive audits with arbitrary `LIMIT`s when completeness matters.
 
 ---
 
-## Quick Command Reference
+## 0. Architecture & Artifact Map (What Actually Runs Behind the Scenes)
+
+`parseltongue index` runs **four concurrent jobs** and persists into **two separate local stores**:
+
+| Store | Engine / Job | Tables / Artifacts | Feature Scope | Works on Broken Repos? |
+|---|---|---|---|---|
+| `.parseltongue/graph.duckdb` | **1. `rustc` THIR + MIR** | `v2_edges`, `v2_build_coverage`, `v2_index_metadata` | **Exact per `--features`** (`build_config`) | L1 fallback only; L2 `unavailable` |
+| `.parseltongue/graph.duckdb` | **2. `rust-analyzer lsif`** | `v2_ra_symbols`, `v2_ra_references` | **Workspace default features only** | Yes |
+| `.parseltongue/graph.duckdb` | **3. `rust-analyzer diagnostics`** | `v2_ra_diagnostics` (bounded by `--ra-timeout-secs`, default `60s`) | **Workspace default features only** | Yes |
+| CBM local graph DB | **4. `codebase-memory-mcp` (v0.12.1)** | Separate structural graph (21 node labels, 23 edge types incl. `CALLS`, `IMPLEMENTS`, `OVERRIDE`, `IMPORTS`, `TESTS`) | Source-level, feature-agnostic | Yes |
+
+> **Critical boundary rule:** CBM data does **not** live inside `.parseltongue/graph.duckdb`. Query DuckDB with `lookup` / `impls` / `sql`, and query CBM with `parseltongue cbm <tool> --flags...`.
+
+---
+
+## 1. Mandatory Operating Procedure (P0 -> P4)
+
+Follow these phases in order. Most agent failures happen in the gaps between commands (wrong feature shard, wrong escalation rung, or exploratory churn).
+
+### P0 — Feature & Symptom Triage (<= 2 reads)
+1. Read the issue / failing test and inspect `Cargo.toml` `[features]`.
+2. Classify the question:
+   - **(a) Trait / default-method coverage** (e.g., *"all `impl Trait` must override `foo`"*) -> route to **`parseltongue impls` FIRST**.
+   - **(b) Hidden control flow** (`?`, implicit `Drop`, panic/unwind cleanup, lock guards held across calls) -> route to **Level 2 `v2_edges` MIR SQL**.
+   - **(c) Feature-gated / `#[cfg]` behavior** -> record the exact feature names (e.g., `serde`, `full`, `alloc`).
+   - **(d) Callers / callees / macro-expanded call sites** -> route to **`parseltongue lookup`**.
+
+### P1 — Feature-Aware Index & Coverage Gate (Mandatory Before Any Graph Query)
+```bash
+# Default build (reuses unchanged snapshot in ~100ms; pass --force to rebuild)
+parseltongue index .
+# Feature-enabled build (MANDATORY whenever the issue touches #[cfg(feature = "...")] code!)
+parseltongue index . --features serde,alloc
+# Raise diagnostics timeout on large multi-crate workspaces if ra_diagnostics_timed_out=true
+parseltongue index . --force --ra-timeout-secs 180
+```
+**Post-index coverage gate (mandatory on feature-sensitive tasks):**
+```sql
+SELECT features_csv, freshness, cbm_indexed FROM v2_index_metadata;
+SELECT build_config, crate_name, edge_count, evidence_source FROM v2_build_coverage ORDER BY build_config;
+```
+- If the target feature is missing from `features_csv`, or an on-disk file under `#[cfg(feature)]` has zero rows in `v2_edges`, **re-index with `--features <F>` immediately**. Never treat absence from a default-only shard as absence from the codebase.
+- If `ra_diagnostics_timed_out` is `true`, `v2_ra_diagnostics` is **incomplete**, not clean — re-run with a higher `--ra-timeout-secs`.
+
+### P2 — Normative Query Escalation Ladder
+Use the right verb first; escalate cleanly instead of repeating failed queries:
+
+| Rung | Trigger | Exact Command | Next-Rung Rule |
+|---|---|---|---|
+| **1. Trait Impls** | Any trait / implementor / default-method audit | `parseltongue impls <TRAIT_OR_TYPE> [--file PATH] .` | Separates `impl` blocks from `use`/`where` in `< 50ms`. Cross-check with Recipe A if needed. |
+| **2. Ranked Lookup** | Symbol callers, callees, or span discovery | `parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] .` | If `exact_symbol_span`/`exact_symbol`, trust edges and read source. If `file_only`/`not_found`, go to Rung 3. |
+| **3. RA Semantic + Diagnostics SQL** | `lookup` missed or need full signatures / `#[cfg]` inactive blocks | `parseltongue sql "<SELECT ... FROM v2_ra_symbols/references/diagnostics>" .` | Check `v2_ra_diagnostics` for `inactive_code` if symbol seems missing. |
+| **4. Level 2 MIR SQL** | **Mandatory** for any `Drop`, unwind, `?`, or lock-guard hypothesis (or after `lookup` returns `not_found`) | `parseltongue sql "SELECT relation, owner_short, target_short, file_path, line_start, guard_types_json FROM v2_edges WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','negative_guard_released_before_call') AND file_path LIKE '%<file>' ORDER BY line_start" .` | Never conclude "no edge" on a memory/cleanup/panic bug without running this query. |
+| **5. CBM Structural Graph** | Cross-file architecture, call/data-flow path tracing, or source-level search | `parseltongue cbm <tool> --project <P> ...` (exact flags in Section 3) | Use verified flag syntax only; never guess tool names. |
+
+### P3 — Edit Horizon & Anti-Churn Guardrails
+- **Stop exploring once grounded:** As soon as the target file and span are located, read the source and make the edit. Allow **at most 1 further exploratory query** after identifying the edit site.
+- **No blind repetition:** After 2 consecutive queries returning zero new information, switch rung (e.g., `lookup` -> Level 2 SQL -> feature re-index -> `cbm`) or read the file directly.
+- **No zero-edit surrender:** Never conclude "nothing to fix" before completing the relevant rungs (including Level 2 MIR and feature-shard verification).
+
+### P4 — Targeted Verification
+- Run only the targeted test (`cargo test --offline [--features F] --test <name>` or `-p <crate>`), not a blanket `cargo test` across unrelated workspace members.
+- Optionally query `v2_ra_diagnostics` for `severity IN ('error', 'warning')` after re-indexing to confirm no new warnings/errors.
+
+---
+
+## 2. Complete CLI Reference
 
 ```bash
-# 1. Index workspace (reuses unchanged snapshot in ~100ms; pass --force to rebuild, --features foo,bar for feature builds)
-parseltongue index .
-parseltongue index --features full .
-
-# 2. Ranked symbol + span + rust-analyzer semantic lookup (start here before custom SQL!)
-parseltongue lookup <SYMBOL> [--file <PATH>] [--line <N>] [--limit <K>] .
-
-# 3. Inspect DuckDB schema and run read-only analytical SQL
-parseltongue schema .
-parseltongue sql "<READ_ONLY_SELECT>" .
+parseltongue index [DIR] [--features F1,F2] [--force] [--ra-timeout-secs N]
+parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] [DIR]
+parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [DIR]
+parseltongue sql "<READ_ONLY_SELECT>" [DIR]
+parseltongue schema [DIR]
+parseltongue cbm <TOOL> [--flag value ...]
+parseltongue sop
 ```
 
 ---
 
-## Complete DuckDB Schema (All 5 Tables)
+## 3. Codebase Memory MCP (`parseltongue cbm`) Exact Reference
+
+`parseltongue cbm` passes arguments directly to `codebase-memory-mcp cli`. **Use flag syntax only** (raw JSON args are deprecated). First discover the project name with `list_projects`:
+
+```bash
+# 1. Discover exact project name
+parseltongue cbm list_projects
+
+# 2. High-level architecture (21 node labels, 23 edge types, entry points, hotspots)
+parseltongue cbm get_architecture --project <P> --aspects all
+
+# 3. Search symbols in the graph (NOTE: --name-pattern, NOT --query)
+parseltongue cbm search_graph --project <P> --name-pattern "Serializer|SizeChecker" --label Struct
+
+# 4. Search source text (NOTE: --pattern, NOT --query)
+parseltongue cbm search_code --project <P> --pattern "CannotBorrowOwnedData" --file-pattern "*.rs"
+
+# 5. Trace call or data-flow paths (NOTE: trace_path, NOT trace_call_path)
+parseltongue cbm trace_path --project <P> --function-name "expand" --direction both --mode calls
+parseltongue cbm trace_path --project <P> --function-name "rebuild_vec" --direction outbound --mode data_flow
+
+# 6. Fetch exact source snippet for a graph node
+parseltongue cbm get_code_snippet --project <P> --qualified-name "<QN>"
+```
+
+**Banned CBM hallucinations:** Never invoke `--query` on `search_code`, never prefix `cli` (`parseltongue cbm cli ...`), never invent `search_pattern` or `search_codebase`, and never pass raw JSON when flags are available.
+
+---
+
+## 4. Complete DuckDB Schema (All 6 Tables in `.parseltongue/graph.duckdb`)
+
+All `parseltongue sql` queries are **read-only `SELECT` / `WITH` / `EXPLAIN`** (`INSERT`, `UPDATE`, `DELETE`, `ATTACH` are rejected). Always include deterministic `ORDER BY`; omit `LIMIT` when performing exhaustive audits.
 
 ### 1. `v2_edges` — Compiler Call Graph & Level 2 MIR/THIR Control Flow (`rustc`)
 | Column | Meaning |
 |---|---|
-| `crate_name`, `build_config` | Package & build target key (e.g. `default:async-trait:proc-macro`, `features=full:tokio:lib`). |
-| `relation` | `direct_fn_def`, `indirect_fn_ptr`, `other_callable`, `implicit_try` (`?`), `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `negative_guard_released_before_call`, `vtable_unsize`. |
+| `crate_name`, `build_config` | Package & build target key (e.g., `default:async-trait:proc-macro`, `features=serde:bincode:lib`). Always include `build_config` in cross-feature queries to avoid double-counting. |
+| `relation` | L1: `direct_fn_def`, `indirect_fn_ptr`, `other_callable`, `vtable_unsize`. L2: `implicit_try` (`?`), `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `negative_guard_released_before_call`. |
 | `owner`, `owner_short` | Enclosing function/method (full DefPath and short name). |
 | `target`, `target_short` | Callee or dropped/guarded type (full DefPath and short name). |
-| `file_path`, `line_start`, `col_start`, `line_end`, `col_end` | Exact compiler-resolved source span. |
-| `evidence_source` | `rustc_thir`, `rustc_mir`, `ra-hir` (broken-code fallback), or `prior-build` (preserved stale shard). |
-| `detail_label`, `secondary_type`, `guard_types_json` | Extra L2 metadata (e.g. held `MutexGuard`/`RwLockGuard` types across calls). |
+| `file_path`, `line_start`, `col_start`, `line_end`, `col_end` | Exact compiler-resolved 1-based source span. |
+| `evidence_source` | `rustc_thir`, `rustc_mir`, `ra-hir` (broken-code L1 fallback), or `prior-build` (preserved stale shard). |
+| `detail_label`, `secondary_type`, `guard_types_json` | Extra L2 metadata (held `MutexGuard`/`RwLockGuard` types, macro/expansion context). |
 
-### 2. `v2_ra_symbols` — Type-Resolved Symbols & Signatures (`rust-analyzer` LSIF)
+### 2. `v2_ra_symbols` — Type-Resolved Symbols & Signatures (`rust-analyzer` LSIF, default features)
 | Column | Meaning |
 |---|---|
-| `symbol_id` | Canonical LSIF moniker or resultSet identifier (e.g. `serde_core::ser::Serializer`). |
-| `symbol_short` | Short Rust identifier (e.g. `Serializer`, `SizeChecker`, `Layer`). |
-| `module_path` | Resolved defining module path (works for both workspace and external dependency traits/types). |
+| `symbol_id` | Canonical LSIF moniker or resultSet identifier (e.g., `serde_core::ser::Serializer`). |
+| `symbol_short` | Short Rust identifier (e.g., `Serializer`, `SizeChecker`). |
+| `module_path` | Resolved defining module path (workspace and external dependencies). |
 | `symbol_kind` | `trait`, `struct`, `enum`, `type`, `fn`, `const`, `static`, `mod`, `macro`, `field`, `unknown`. |
-| `signature` | Full type-resolved Rust signature from `rust-analyzer` hover (generics, `where` bounds, type alias targets). |
-| `def_file`, `def_line` | Workspace-relative definition location (`NULL` for external crate items such as `serde::Serializer`). |
-| `ref_count` | Number of workspace-local references to this symbol. |
+| `signature` | Full type-resolved Rust signature from `rust-analyzer` hover. |
+| `def_file`, `def_line` | Workspace-relative definition location (`NULL` for external crate items). |
+| `ref_count` | Workspace-local reference count. |
 | `evidence_source` | `ra_lsif`. |
 
-### 3. `v2_ra_references` — Cross-File Definition & Reference Sites (`rust-analyzer` LSIF)
+### 3. `v2_ra_references` — Cross-File Definition & Reference Sites (`rust-analyzer` LSIF, default features)
 | Column | Meaning |
 |---|---|
-| `symbol_id`, `symbol_short`, `symbol_kind` | Links back to `v2_ra_symbols`. |
+| `symbol_id`, `symbol_short`, `symbol_kind` | Joins to `v2_ra_symbols.symbol_id`. |
 | `ref_kind` | `definition` or `reference`. |
-| `file_path`, `line_start`, `col_start` | Exact workspace-relative file and 1-based line/column of every reference site. |
+| `file_path`, `line_start`, `col_start` | Workspace-relative file and 1-based line/column. |
 | `evidence_source` | `ra_lsif`. |
 
-### 4. `v2_build_coverage` — Per-Target Compilation & Provenance Coverage
-Tracks `build_config`, `crate_name`, `edge_count`, and `evidence_source` for every indexed Cargo target (including `lib`, `bin`, and `proc-macro`).
+### 4. `v2_ra_diagnostics` — Compiler/Analyzer Errors, Warnings & `#[cfg]` Inactive Code (`rust-analyzer diagnostics`, default features)
+| Column | Meaning |
+|---|---|
+| `crate_name` | Workspace crate emitting the diagnostic. |
+| `file_path`, `line_start`, `line_end`, `col_start` | Workspace-relative path and 1-based span. |
+| `severity` | `error`, `warning`, `weak_warning`, `hint`. |
+| `code` | Diagnostic code (e.g., `RustcHardError(...)`, `RaLint("inactive_code")`, `Clippy(...)`). |
+| `message` | Full multi-line diagnostic message. |
+| `evidence_source` | `ra_diagnostics`. |
 
-### 5. `v2_index_metadata` — Per-Feature Freshness & Workspace Stamp
-Keyed by `features_csv`. Stores `file_count`, `max_mtime_ns`, `total_bytes`, `rustc_version`, `git_rev`, `index_attempt_id`, `indexed_at_epoch_ms`, `cbm_indexed`, and `freshness` (`current` | `stale` | `unavailable`). Every `sql` and `lookup` response reports live `freshness` without spawning `rustc`.
+### 5. `v2_build_coverage` — Per-Target Compilation & Feature-Shard Coverage
+| Column | Meaning |
+|---|---|
+| `build_config`, `crate_name` | Exact Cargo target and feature shard indexed (including `lib`, `bin`, `proc-macro`). |
+| `edge_count`, `evidence_source` | Number of edges extracted and their provenance (`rustc_thir`, `ra-hir`, `prior-build`). Use this table to confirm a feature shard was actually compiled. |
 
----
-
-## High-Value Deep Investigation Recipes
-
-### A. Find EVERY `impl Trait` or Reference Site Across the Workspace (e.g., `serde::Serializer`, `Layer`)
-When auditing a trait or missing default-method override (such as `is_human_readable` or `downcast_raw`), **do not stop at `v2_edges` call sites** — query `parseltongue lookup <Trait>` (which returns `semantic_symbols` + `semantic_references`) or run:
-```sql
-SELECT s.symbol_kind, s.module_path, s.symbol_short, r.ref_kind, r.file_path, r.line_start, s.signature
-FROM v2_ra_symbols s
-JOIN v2_ra_references r ON s.symbol_id = r.symbol_id
-WHERE s.symbol_short = 'Serializer'
-ORDER BY r.file_path, r.line_start
-LIMIT 30;
-```
-This reveals every type and `impl` block referencing that trait across the entire workspace — including helper types like `SizeChecker` that share the same trait.
-
-### B. Inspect Full Type-Resolved Signatures & Type Aliases
-```sql
-SELECT symbol_kind, module_path, symbol_short, def_file, def_line, signature
-FROM v2_ra_symbols
-WHERE symbol_short IN ('Serializer', 'SizeChecker', 'Deserializer')
-ORDER BY def_file, def_line;
-```
-
-### C. Audit `#[cfg(feature = ...)]` Active vs. Inactive Code Paths
-Index default and feature-enabled builds into the same DuckDB snapshot, then compare `build_config`:
-```sql
-SELECT build_config, owner_short, target_short, file_path, line_start
-FROM v2_edges
-WHERE owner_short = 'my_fn'
-ORDER BY build_config, line_start;
-```
-
-### D. Trace Hidden Control Flow: `?` Early Returns, Implicit `Drop`, Unwind, & Held Lock Guards
-```sql
-SELECT relation, owner_short, target_short, file_path, line_start, guard_types_json
-FROM v2_edges
-WHERE relation IN ('implicit_try', 'implicit_drop', 'unwind_cleanup', 'live_guard_at_call')
-  AND file_path LIKE '%db.rs'
-ORDER BY line_start
-LIMIT 30;
-```
+### 6. `v2_index_metadata` — Per-Feature Freshness & Workspace Stamp
+Keyed by `features_csv`. Stores `file_count`, `max_mtime_ns`, `total_bytes`, `rustc_version`, `git_rev`, `index_attempt_id`, `indexed_at_epoch_ms`, `cbm_indexed`, and `freshness` (`current` | `stale` | `unavailable`). Every `sql`, `lookup`, and `impls` response reports live `freshness` without spawning `rustc`.
 
 ---
 
-### E. Source-Classified Trait Impls & Overridden vs. Inherited Methods (`parseltongue impls`)
-Use `parseltongue impls` to separate actual `impl Trait for Type` blocks from `use` imports and `where` bounds, and inspect overridden vs. inherited default methods offline in `< 50 ms`:
+## 5. High-Value SQL & CLI Cookbook
+
+### A. Exhaustive Trait Implementation Audit (Run `parseltongue impls` First)
 ```bash
 parseltongue impls serde::Serializer .
 parseltongue impls MyWorkspaceTrait --file src/ .
 ```
-
-### F. Query `v2_ra_diagnostics` (Errors, Warnings, & `#[cfg]` Inactive Code)
-`v2_ra_diagnostics(crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source)` persists `rust-analyzer diagnostics` across the entire workspace (1-based line/column spans, `evidence_source = 'ra_diagnostics'`):
+Cross-check with `v2_ra_symbols` + `v2_ra_references` (filter by `symbol_kind = 'trait'` so same-named structs do not collide):
 ```sql
--- Active errors & warnings (excluding #[cfg] inactive_code hints)
-SELECT crate_name, file_path, line_start, severity, code, message
-FROM v2_ra_diagnostics
-WHERE code NOT LIKE '%inactive_code%'
-ORDER BY file_path, line_start
-LIMIT 40;
+SELECT s.symbol_id, s.module_path, r.ref_kind, r.file_path, r.line_start, s.signature
+FROM v2_ra_symbols s
+JOIN v2_ra_references r ON s.symbol_id = r.symbol_id
+WHERE s.symbol_short = 'Serializer' AND s.symbol_kind = 'trait'
+ORDER BY r.file_path, r.line_start;
+```
 
--- Specifically audit #[cfg]-disabled blocks
+### B. Audit `#[cfg(feature = ...)]` Active vs. Inactive Code Paths
+1. Check `#[cfg]`-disabled blocks in `v2_ra_diagnostics`:
+```sql
 SELECT crate_name, file_path, line_start, line_end, message
 FROM v2_ra_diagnostics
 WHERE code LIKE '%inactive_code%'
 ORDER BY file_path, line_start;
 ```
+2. Index the feature build (`parseltongue index . --features <F>`) and compare `build_config` shards:
+```sql
+SELECT build_config, owner_short, target_short, file_path, line_start
+FROM v2_edges
+WHERE file_path LIKE '%serde%'
+ORDER BY build_config, file_path, line_start;
+```
+
+### C. Trace Hidden Control Flow: `?`, Implicit `Drop`, Unwind Cleanup & Held Lock Guards (L2 MIR)
+```sql
+SELECT build_config, relation, owner_short, target_short, file_path, line_start, guard_types_json
+FROM v2_edges
+WHERE relation IN ('implicit_try', 'implicit_drop', 'unwind_cleanup', 'live_guard_at_call', 'negative_guard_released_before_call')
+  AND file_path LIKE '%bytes.rs'
+ORDER BY file_path, line_start;
+```
+
+### D. Active Compiler/Analyzer Errors & Warnings (Excluding Hints & Inactive Code)
+```sql
+SELECT crate_name, file_path, line_start, severity, code, message
+FROM v2_ra_diagnostics
+WHERE severity IN ('error', 'warning')
+  AND code NOT LIKE '%inactive_code%'
+ORDER BY file_path, line_start;
+```
 
 ---
 
-## Truthfulness & Provenance Rules
-- **Check `freshness`**: If `freshness` is `stale`, source files changed since indexing — re-run `parseltongue index .` before trusting compiler rows.
-- **Feature-scope caveat (`v2_edges` vs. `v2_ra_*`)**: `rustc` THIR/MIR `v2_edges` is exact per `--features` build (`build_config`). `v2_ra_symbols`, `v2_ra_references`, and `v2_ra_diagnostics` reflect workspace default features (`rust-analyzer` CLI default-feature scope).
-- **Check `match_quality` on `lookup`**: `exact_symbol_span` / `exact_symbol` means direct compiler call-edge hits; `file_only` / `not_found` means no direct call edge matched, so inspect `semantic_symbols`, `semantic_references`, or run `parseltongue impls <TRAIT>`.
-- **Broken workspaces**: Level 1 navigation falls back to `ra-hir` / `ra_lsif` + `v2_ra_diagnostics`, while Level 2 MIR/THIR control-flow facts are explicitly `unavailable` until the crate compiles. Never guess missing L2 facts.
+## 6. Failure-Recovery Playbooks
+
+- **PB1 — File/symbol missing from `v2_edges`:** Confirm file exists on disk -> check `v2_build_coverage` and `v2_ra_diagnostics` (`inactive_code`) -> re-index with `--features <F>`. Never re-query the same incomplete shard.
+- **PB2 — `lookup` returns `file_only` or `not_found`:** Escalate through Rung 1 (`impls`), Rung 3 (`v2_ra_symbols`/`references`), Rung 4 (L2 MIR relations), and Rung 5 (`cbm search_code`).
+- **PB3 — `cbm` CLI error:** Stop guessing flags. Run `parseltongue cbm list_projects` and use only the exact verified flag syntax from Section 3.
+- **PB4 — `freshness = 'stale'` or `ra_diagnostics_timed_out = true`:** Re-run `parseltongue index . [--features ...] [--ra-timeout-secs 180]` before trusting rows.
+
+---
+
+## 7. Truthfulness & Provenance Rules
+- **Cite `evidence_source`** (`rustc_thir`, `rustc_mir`, `ra_lsif`, `ra_diagnostics`, `ra-hir`, `prior-build`) when making compiler-grounded claims.
+- **Check `freshness` per `features_csv`**: `prior-build` shards are preserved from earlier runs and may be stale relative to current edits.
+- **Feature-scope honesty**: `v2_edges` is exact per `--features` `build_config`; `v2_ra_symbols`, `v2_ra_references`, and `v2_ra_diagnostics` reflect workspace default features only.
+- **Broken workspaces**: Use `v2_ra_diagnostics` to locate compile errors, `v2_ra_symbols`/`references` + CBM for navigation, and treat Level 2 MIR control-flow facts as explicitly `unavailable` until the crate compiles. Never guess missing L2 facts.
