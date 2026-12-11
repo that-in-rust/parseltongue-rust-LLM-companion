@@ -1,32 +1,65 @@
-# Fixture 1 (`itoa-fixture`) — Hand-Reasoned Strict 6-Table Expectations
+# Fixture 1 (`itoa-fixture`) — Concrete 6-Table Snapshot
 
-Target: `test-fixtures/fixture-1/itoa/` (single `lib` crate, zero external crates).
+Source: [`itoa/src/lib.rs`](./itoa/src/lib.rs) (67 lines, default build, zero warnings, zero external crates).
 
-## 1. `v2_index_metadata`
-- `available_features_json`: `["no-panic"]`
-- `inactive_code_files_json`: `[]` under default features (`src/lib.rs` has active edges; only the `#[cfg(feature = "no-panic")]` item inside it is feature-gated).
-- `features_csv`: `""` (default) or `"no-panic"` (with `--features no-panic`).
+## Table 1: `v2_edges` (and views `v2_call_edges`, `v2_mir_control_flow`)
 
-## 2. `v2_edges` (+ views `v2_call_edges`, `v2_mir_control_flow`)
-- Default build:
-  - `Buffer::default` -> `Buffer::new` (`DirectFnDefCall`)
-  - `Buffer::format` -> `private::Sealed::write` (`DirectFnDefCall`)
-  - Macro-expanded `Sealed::write` for `{u8, u16, u32, u64}` -> `write_unsigned` (`DirectFnDefCall`)
-  - `write_unsigned` -> `core::str::from_utf8` (`DirectFnDefCall`)
-- `--features no-panic` build adds:
-  - `format_no_panic` -> `Buffer::new`, `Buffer::format`, `ToString::to_string` (`DirectFnDefCall`) + `ImplicitDrop` / `UnwindCleanup` on `String`.
+| build_config | features_csv | crate_name | owner | owner_short | relation | target | target_short | file_path | line_start | evidence_source |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::{impl#0}::default` | `default` | `direct_fn_def` | `itoa_fixture::Buffer::new` | `new` | `src/lib.rs` | 12 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::{impl#1}::format` | `format` | `direct_fn_def` | `itoa_fixture::private::Sealed::write` | `write` | `src/lib.rs` | 22 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::write_unsigned` | `write_unsigned` | `direct_fn_def` | `core::str::from_utf8` | `from_utf8` | `src/lib.rs` | 44 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::write_unsigned` | `write_unsigned` | `direct_fn_def` | `core::result::Result::unwrap_or` | `unwrap_or` | `src/lib.rs` | 44 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::{impl#3}::write` *(u8)* | `write` | `direct_fn_def` | `itoa_fixture::write_unsigned` | `write_unsigned` | `src/lib.rs` | 54 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::{impl#5}::write` *(u16)* | `write` | `direct_fn_def` | `itoa_fixture::write_unsigned` | `write_unsigned` | `src/lib.rs` | 54 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::{impl#7}::write` *(u32)* | `write` | `direct_fn_def` | `itoa_fixture::write_unsigned` | `write_unsigned` | `src/lib.rs` | 54 | `rustc_thir` |
+| `default:itoa-fixture:lib` | `""` | `itoa_fixture` | `itoa_fixture::{impl#9}::write` *(u64)* | `write` | `direct_fn_def` | `itoa_fixture::write_unsigned` | `write_unsigned` | `src/lib.rs` | 54 | `rustc_thir` |
 
-## 3. `v2_trait_impls`
-- Explicit trait impl: `impl Default for Buffer` (`impl_kind = 'trait'`, `evidence_source = 'rustc_thir_verified'`, `overridden_methods = ["default"]`).
-- Inherent impl: `impl Buffer` (`impl_kind = 'inherent'`, `evidence_source = 'rustc_thir_verified'`, `overridden_methods = ["new", "format"]`).
-- Macro-generated impls (4 `Sealed::write` blocks from `impl_unsigned!(u8, u16, u32, u64)`): `impl_kind = 'macro_expanded'`, `evidence_source = 'rustc_thir_macro_impl'`, macro call-site span in `src/lib.rs`, `overridden_methods = ["write"]`.
+*(With `--features no-panic`, adds `features_csv = "no-panic"` rows for `format_no_panic` at `src/lib.rs:65-66` calling `Buffer::new`, `Buffer::format`, `ToString::to_string`, plus `v2_mir_control_flow` `implicit_drop` / `unwind_cleanup` on `String`.)*
 
-## 4. `v2_ra_symbols` & `v2_ra_references`
-- Defines `Buffer`, `Integer`, `Sealed`, `write_unsigned`, `Buffer::new`, `Buffer::format`.
+## Table 2: `v2_trait_impls`
 
-## 5. `v2_diagnostics`
-- **0 rows** on clean build (table MUST exist; `SELECT COUNT(*) FROM v2_diagnostics` returns `0` with exit code `0`).
+| trait_name | impl_type | impl_kind | impl_header | file_path | line_start | line_end | overridden_methods_json | inherited_default_methods_json | default_methods_status | evidence_source |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Clone` | `Buffer` | `macro_expanded` | `#[derive(Clone)]` | `src/lib.rs` | 5 | 5 | `["clone"]` | `[]` | `not_applicable` | `rustc_thir_macro_impl` |
+| `Default` | `Buffer` | `trait` | `impl Default for Buffer` | `src/lib.rs` | 10 | 14 | `["default"]` | `[]` | `external_trait_defaults_not_enumerated` | `rustc_thir_verified` |
+| `""` | `Buffer` | `inherent` | `impl Buffer` | `src/lib.rs` | 16 | 24 | `["new","format"]` | `[]` | `not_applicable` | `rustc_thir_verified` |
+| `""` | `{impl#3}` *(u8)* | `macro_expanded` | `impl_unsigned! ({impl#3})` | `src/lib.rs` | 54 | 54 | `["write"]` | `[]` | `not_applicable` | `rustc_thir_macro_impl` |
+| `""` | `{impl#5}` *(u16)* | `macro_expanded` | `impl_unsigned! ({impl#5})` | `src/lib.rs` | 54 | 54 | `["write"]` | `[]` | `not_applicable` | `rustc_thir_macro_impl` |
+| `""` | `{impl#7}` *(u32)* | `macro_expanded` | `impl_unsigned! ({impl#7})` | `src/lib.rs` | 54 | 54 | `["write"]` | `[]` | `not_applicable` | `rustc_thir_macro_impl` |
+| `""` | `{impl#9}` *(u64)* | `macro_expanded` | `impl_unsigned! ({impl#9})` | `src/lib.rs` | 54 | 54 | `["write"]` | `[]` | `not_applicable` | `rustc_thir_macro_impl` |
 
-## 6. Strict Schema Check
-- Exactly 6 tables (`v2_edges`, `v2_ra_symbols`, `v2_ra_references`, `v2_trait_impls`, `v2_diagnostics`, `v2_index_metadata`) and 2 views (`v2_call_edges`, `v2_mir_control_flow`).
-- Zero legacy tables (`v2_build_coverage`, `v2_workspace_files`) and zero legacy views (`v2_ra_diagnostics`).
+> **Schema Lesson:** All 4 `macro_rules!` `Sealed::write` impls share `(src/lib.rs, line 54)`, so macro impl deduplication MUST key on compiler `{impl#N}` identity, not `(file_path, line_start)`.
+
+## Table 3: `v2_ra_symbols`
+
+| symbol_short | module_path | symbol_kind | def_file | def_line | evidence_source |
+|---|---|---|---|---|---|
+| `Buffer` | `itoa_fixture` | `struct` | `src/lib.rs` | 6 | `rust_analyzer_lsif` |
+| `new` | `itoa_fixture::Buffer` | `function` | `src/lib.rs` | 17 | `rust_analyzer_lsif` |
+| `format` | `itoa_fixture::Buffer` | `method` | `src/lib.rs` | 21 | `rust_analyzer_lsif` |
+| `Integer` | `itoa_fixture` | `trait` | `src/lib.rs` | 26 | `rust_analyzer_lsif` |
+| `Sealed` | `itoa_fixture::private` | `trait` | `src/lib.rs` | 29 | `rust_analyzer_lsif` |
+| `write_unsigned` | `itoa_fixture` | `function` | `src/lib.rs` | 34 | `rust_analyzer_lsif` |
+
+## Table 4: `v2_ra_references`
+
+| symbol_short | file_path | line_start | col_start | is_definition |
+|---|---|---|---|---|
+| `Buffer` | `src/lib.rs` | 6 | 12 | `true` |
+| `Buffer` | `src/lib.rs` | 10 | 18 | `false` |
+| `Buffer` | `src/lib.rs` | 16 | 6 | `false` |
+| `Integer` | `src/lib.rs` | 21 | 22 | `false` |
+| `Sealed` | `src/lib.rs` | 26 | 29 | `false` |
+
+## Table 5: `v2_diagnostics`
+
+| crate_name | file_path | line_start | severity | code | message | evidence_source |
+|---|---|---|---|---|---|---|
+| *(0 rows on clean build — table exists unconditionally, `SELECT COUNT(*) FROM v2_diagnostics` returns `0`)* | | | | | | |
+
+## Table 6: `v2_index_metadata`
+
+| features_csv | freshness | available_features_json | inactive_code_files_json | cbm_project_name | ra_lsif_status | ra_diagnostics_status |
+|---|---|---|---|---|---|---|
+| `""` | `current` | `["no-panic"]` | `[]` | `...test-fixtures-fixture-1-itoa` | `ok` | `ok` |
