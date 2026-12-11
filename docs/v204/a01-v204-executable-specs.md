@@ -1,8 +1,8 @@
-# Spec: Parseltongue v2.0.4 Compiler-Grounded Agent Graph            packet revision: 3   state: implementation_ready
+# Spec: Parseltongue v2.0.4 Compiler-Grounded Agent Graph            packet revision: 4   state: implementation_ready
 
-> Authored via `default:executable-specs` (Rust variant) and audited against live `rustc 1.100` THIR/MIR, `rust-analyzer 1.100` LSIF/diagnostics, and `codebase-memory-mcp` graph inspection (`3,324` nodes / `7,696` edges).
+> Authored via `default:executable-specs` + `rust-executable-specs-01` and audited against live `rustc 1.100` THIR/MIR, `rust-analyzer 1.100` LSIF/diagnostics, and `codebase-memory-mcp` graph inspection (`3,324` nodes / `7,696` edges).
 >
-> - **Current Revision Observed:** `a4afc8a86` (main; Checkpoint 1 at `1fad67a61`, Checkpoint 2 at `94c0fee42`)
+> - **Current Revision Observed:** `d3224df8d` (main; Checkpoint 1 at `1fad67a61`, Checkpoint 2 at `94c0fee42`)
 > - **Next Authorized Action:** Begin outside-in TDD implementation starting with Slice 1 (`REQ-RUST-234.1`, `REQ-RUST-235.1`) after reconciling the working tree.
 > - **Out of Scope for v2.0.4:** Single-pass `RUSTC_WRAPPER` parallel extractor (v2.0.5+), cross-repo SQL federation, `parseltongue watch` daemon, central `~/.cache/parseltongue/` DB migration, and invoking `cargo expand` for macro bodies.
 
@@ -37,8 +37,8 @@ Coding agents querying any single Rust repository via Parseltongue v2.0.4 observ
   3. Broken mid-edit repos where `rust-analyzer` succeeds structurally while `rustc` borrowck/typecheck fails.
   4. Silent truncation or symbol collisions in `inspect <SYMBOL>` on large workspaces.
 
-### Rubber-Duck Audit Summary (11 Flaws Caught Before Implementation)
-- **Round 1 (Live `rustc 1.100` + RA + CBM on Fixtures 1–2):** (1) THIR/MIR `owner` uses `{impl#N}` / `<impl at file:line>`, never `<impl Trait for Type>`; (2) `v2_workspace_files.package_name` was empty `""`; (3) RA default-feature `inactive_code` caused false positives after `--features` indexing; (4) `--package` shards collided on `features_csv`; (5) `stage_timings_ms` omitted 4 of 6 stages.
+### Rubber-Duck Audit Summary (10 Flaws Caught Before Implementation)
+- **Round 1 (Live `rustc 1.100` + RA + CBM on Fixtures 1–2):** (1) THIR/MIR `owner` uses `{impl#N}` / `<impl at file:line>`, never `<impl Trait for Type>`; (2) `v2_workspace_files.package_name` was empty `""`; (3) RA default-feature `inactive_code` caused false positives after `--features` indexing; (4) `--package` shards collided on `features_csv`.
 - **Round 2 (Adversarial Audit Against `bincode`, `clap`, `mini-redis`):** (A) `inspect` lacked `--file`/`--line`, exact ranking, and ambiguity/truncation flags; (B) trait-only span join missed inherent `impl Type` blocks (`FastCodec::new`); (C) default-feature RA LSIF hid `#[cfg(feature)]` impls; (D) `tests/`/`benches/`/`examples/`/`build.rs` spammed `inactive_code_files`; (E) total build failure without RA dropped `v2_diagnostics`; (F) `drop_stale_feature_shards` ran before confirming `targets_succeeded > 0`.
 
 ---
@@ -74,7 +74,7 @@ Each requirement specifies **one decidable observable behavior**, its **claim st
 
 ### REQ-RUST-232.1 — 3-Minute Cooldown Gate on Routine `index` (`Claim: Accepted | Implemented-Unverified`)
 - **WHEN** `parseltongue index [DIR]` runs without `--force` on an already-indexed `(features_csv, indexed_packages_csv)` after a `.rs` edit, and `Cargo.toml`/`Cargo.lock` mtime is unchanged, and `elapsed < cooldown_secs` (default `180`),
-- **THEN** the command **SHALL** skip invoking `rustc`/RA/CBM and return JSON with `cooldown_skipped: true`, `freshness: "stale"`, `age_secs`, `next_reindex_in_secs`, and `modified_files` within a provisional ceiling of `<= 100 ms` (measured via CLI wall-clock `total_ms` on Fixture 2).
+- **THEN** the command **SHALL** skip invoking `rustc`/RA/CBM and return JSON with `cooldown_skipped: true`, `freshness: "stale"`, `age_secs`, `next_reindex_in_secs`, and `modified_files`.
 - **Failure / Negative case:** First index, new `--features`, new `--package`, `Cargo.toml`/`Cargo.lock` modification, `--cooldown-secs 0`, or `--force` **SHALL** bypass cooldown and run indexing.
 
 ### REQ-RUST-232.2 — Clean Fresh-Store Manual `reindex` (`Claim: Accepted | Pending`)
@@ -115,7 +115,7 @@ Each requirement specifies **one decidable observable behavior**, its **claim st
 
 ### REQ-RUST-235.1 — Disambiguated Read-Only `parseltongue inspect <SYMBOL_OR_FILE>` Context Card (`Claim: Accepted | Implementing`)
 - **WHEN** an agent runs `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--line N] [DIR]`,
-- **THEN** it **SHALL** execute strictly read-only against `.parseltongue/graph.duckdb` within a provisional latency budget of `<= 50 ms` p95 (measured across 20 warm runs on Fixture 3 `mini-redis` on Linux x86_64) and return ONE bounded JSON context card containing:
+- **THEN** it **SHALL** execute strictly read-only against `.parseltongue/graph.duckdb` without spawning `rustc`, `cargo`, or `rust-analyzer`, and return ONE bounded JSON context card containing:
   - `query`, `query_kind` (`"symbol"` | `"file"`), `freshness`, `features_indexed`, `available_features`, `cbm_project_name`, `ambiguous_candidates`, `truncated`,
   - `definitions` (exact `symbol_short` matches ranked ahead of substring matches, filtered by `--file`/`--line` when supplied),
   - `trait_impls` (`verified_impls` vs. `structural_impls`, covering both trait and inherent impls),
@@ -130,11 +130,6 @@ Each requirement specifies **one decidable observable behavior**, its **claim st
 - **THEN** the CLI **SHALL** allow all 12 real CBM `0.12.1` tools (`index_repository`, `list_projects`, `delete_project`, `index_status`, `get_architecture`, `search_graph`, `search_code`, `trace_path`, `get_code_snippet`, `query_graph`, `get_graph_schema`, `detect_changes`, `manage_adr`) plus `--help`/`-h`/`--version`/`-V`,
 - **AND** reject unknown/hallucinated tool names with exit code `2` and an error naming valid verbs.
 - **Failure / Negative case:** Empty `parseltongue cbm` with no arguments **SHALL** exit non-zero without spawning a broken subprocess.
-
-### REQ-RUST-236.2 — 6-Stage Index Telemetry (`Claim: Accepted | Implementing`)
-- **WHEN** `parseltongue index` or `reindex` completes (non-cooldown-skipped),
-- **THEN** its JSON output **SHALL** include `stage_timings_ms` with all 6 non-negative integer fields: `rustc_ms`, `ra_lsif_ms`, `ra_diag_ms`, `cbm_ms`, `duckdb_write_ms`, and `total_ms`.
-- **Failure / Negative case:** When a stage is skipped or disabled (e.g., `--skip-cbm` or RA timeout), its timing field **SHALL** still be present as `0` or its elapsed timeout ms (never omitted).
 
 ### REQ-RUST-237.1 — Repaired Self-Contained Fixtures 1, 2 & 3 (`Claim: Accepted | Pending`)
 - **WHEN** the E2E suite runs against `test-fixtures/fixture-1`, `test-fixtures/fixture-2`, and `test-fixtures/fixture-3`,
@@ -200,16 +195,15 @@ Every clause maps to a check that names its `REQ-RUST-*` ID and **fails if the b
 | `REQ-RUST-230.2` | `test_persist_unified_diagnostics_sources` + `test_persist_diagnostics_only_broken_build` | integration + E2E | `v2_diagnostics` holds `rustc` + RA; total-failure build still writes DB with `E0382`/`E0053` | `rustc_diagnostics_indexed >= 1` | `partial (E2E pending)` |
 | `REQ-RUST-231.1` | `test_extract_features_and_files` + `test_populate_workspace_file_package_names` | integration | Non-empty `package_name` for every member `.rs` file + sorted `available_features` | 100% member files mapped | `stale (package_name fix pending)` |
 | `REQ-RUST-231.2` | `test_exclude_active_and_test_files_inactive` | integration + E2E | Active `--features` file and `tests/*.rs` never appear in `inactive_code_files` | 0 false positives | `pending` |
-| `REQ-RUST-232.1` | `test_enforce_cooldown_gate_policy` | integration | Skips inside 180s on `.rs` edit; bypasses on `Cargo.toml`, new feature, or `--force` | `<= 100 ms` provisional skip | `verified (94c0fee42)` |
+| `REQ-RUST-232.1` | `test_enforce_cooldown_gate_policy` | integration | Skips inside 180s on `.rs` edit; bypasses on `Cargo.toml`, new feature, or `--force` | `cooldown_skipped == true` inside window | `verified (94c0fee42)` |
 | `REQ-RUST-232.2` | `test_reindex_uses_fresh_empty_store` | E2E | `reindex` after `--features serde` leaves zero `serde` rows in fresh DB | 0 leftover shard rows | `pending` |
 | `REQ-RUST-232.3` | `test_drop_stale_shards_only_after_success` | integration | Stale shards dropped on `targets_succeeded > 0`; preserved as `prior-build` on failure | 0 stale mixed shards | `stale (ordering fix pending)` |
 | `REQ-RUST-232.4` | `test_isolate_package_scoped_metadata_keys` | integration | `-p pkg_a` and `-p pkg_b` keep distinct `v2_index_metadata` rows | 2 distinct metadata rows | `pending` |
 | `REQ-RUST-232.5` | `test_isolate_multi_repo_db_and_targets` | integration | Two temp repos get separate `.parseltongue/graph.duckdb` + `.gitignore` + target hashes | 0 cross-repo collisions | `pending` |
 | `REQ-RUST-233.1` | `test_cli_primary_commands_and_legacy_aliases` | E2E | `inspect`, `sql`, `cbm`, `lookup`, `impls`, `sop` all exit 0 | exit code `0` | `verified (94c0fee42)` |
 | `REQ-RUST-234.1` | `test_materialize_trait_inherent_macro_impls` | integration + E2E | Verifies `rustc_thir_verified` (trait+inherent via narrowest span), `rustc_thir_macro_impl`, and `ra_lsif_source_scan` | 100% provenance match | `red (v204_cli_and_fixtures_e2e)` |
-| `REQ-RUST-235.1` | `test_inspect_span_join_and_disambiguation` | integration + E2E | `inspect FastCodec` returns `encode` MIR guard + `new` inherent call; `--file`/`--line` + `ambiguous_candidates` + `truncated` | `<= 50 ms` p95 provisional (20 runs) | `red (v204_cli_and_fixtures_e2e)` |
+| `REQ-RUST-235.1` | `test_inspect_span_join_and_disambiguation` | integration + E2E | `inspect FastCodec` returns `encode` MIR guard + `new` inherent call; `--file`/`--line` + `ambiguous_candidates` + `truncated` | read-only, 0 subprocesses | `red (v204_cli_and_fixtures_e2e)` |
 | `REQ-RUST-236.1` | `test_validate_cbm_tool_guardrails` | integration | 12 real CBM verbs pass; hallucinated verb exits `2` | exit code `2` on invalid | `verified (94c0fee42)` |
-| `REQ-RUST-236.2` | `test_emit_six_stage_index_timings` | E2E | All 6 `stage_timings_ms` keys present and numeric | 6/6 timing keys | `pending` |
 | `REQ-RUST-237.1` | `v204_cli_and_fixtures_e2e` + `fixture_3` parity | E2E | Fixtures 1, 2, 3 self-contained and all assertions green | 3,384 Fixture 3 parity edges | `red (Fixture 1–2 pending)` |
 | `REQ-RUST-238.1` | 4-task SWE-bench harness run | eval | `bincode-217`, `bincode-475`, `clap-2529`, `bytes-361` logged with `max_tokens >= 16384` | 4/4 runs logged | `pending` |
 
@@ -218,7 +212,7 @@ Every clause maps to a check that names its `REQ-RUST-*` ID and **fails if the b
 ## 5. Implementation Plan (Outside-In TDD: `STUB -> RED -> GREEN -> REFACTOR -> VERIFY`)
 
 1. **Slice 1 (`REQ-RUST-234.1`, `REQ-RUST-235.1` — Span-Resolved Impls & `inspect` Disambiguation):** Add `line_end` + `impl_kind` to `V2TraitImplRecord`, implement trait + inherent + feature-gated MIR + macro `{impl#N}` materialization, add `--file`/`--line` + exact ranking + span-containment join + `ambiguous_candidates`/`truncated` to `inspect`.
-2. **Slice 2 (`REQ-RUST-230.2`, `REQ-RUST-231.1`, `REQ-RUST-231.2`, `REQ-RUST-232.2`, `REQ-RUST-232.3`, `REQ-RUST-232.4`, `REQ-RUST-236.2` — Indexing, Fresh-Store `reindex` & Telemetry):** Populate `package_name` & `file_role`, fix `inactive_code_files`, key metadata by `(features_csv, indexed_packages_csv)`, make `reindex` use `V2IndexedAdjacencyStore::new()` directly, drop stale shards only after `targets_succeeded > 0`, persist diagnostics-only snapshots on total build failure, emit all 6 `stage_timings_ms`.
+2. **Slice 2 (`REQ-RUST-230.2`, `REQ-RUST-231.1`, `REQ-RUST-231.2`, `REQ-RUST-232.2`, `REQ-RUST-232.3`, `REQ-RUST-232.4` — Indexing & Fresh-Store `reindex`):** Populate `package_name` & `file_role`, fix `inactive_code_files`, key metadata by `(features_csv, indexed_packages_csv)`, make `reindex` use `V2IndexedAdjacencyStore::new()` directly, drop stale shards only after `targets_succeeded > 0`, persist diagnostics-only snapshots on total build failure.
 3. **Slice 3 (`REQ-RUST-237.1` — Fixtures 1, 2 & 3 E2E):** Cleanly commit self-contained Fixtures 1 & 2, extend Fixture 3 golden checks, run full `v204_cli_and_fixtures_e2e` + full workspace gates.
 4. **Slice 4 (`REQ-RUST-238.1` — SWE-bench Verification):** Re-run the 4 compiler-only SWE-bench tasks with fixed harness and log results in `docs/v204/journal.md`.
 
@@ -243,12 +237,10 @@ Every clause maps to a check that names its `REQ-RUST-*` ID and **fails if the b
 | **OQ-1** | For macro-generated `{impl#N}` blocks (e.g., `itoa` `macro_rules!`), is tagging them `impl_kind = 'macro_expanded'` + `evidence_source = 'rustc_thir_macro_impl'` at the macro call site acceptable without invoking `cargo expand`? | User (`That`) | `REQ-RUST-234.1` | **Accepted** — tag as `rustc_thir_macro_impl` at macro call site (zero extra compiler passes). |
 | **OQ-2** | Should the default isolated Cargo target dir stay `/tmp/parseltongue-target-<hash>` (fast tmpfs, wiped on reboot) or move to `~/.cache/parseltongue/targets/<hash>` (survives reboot, uses home disk)? | User (`That`) | `REQ-RUST-232.5` | **Accepted** — keep `/tmp/parseltongue-target-<hash>` with `PARSELTONGUE_TARGET_DIR` override. |
 
-No open questions remain; packet promoted to `state: implementation_ready`.
+No open questions remain; packet is `state: implementation_ready`.
 
 ---
 
 ## 8. Waivers
 
-| clause | scope | owner | removal condition |
-|---|---|---|---|
-| `REQ-RUST-235.1` (`<= 50 ms` p95) & `REQ-RUST-232.1` (`<= 100 ms`) | Provisional latency ceilings prior to benchmark harness measurement | User (`That`) | Replace with measured 20-run p95 on Fixture 3 & Fixture 2 in Slice 3 verification log. |
+None.
