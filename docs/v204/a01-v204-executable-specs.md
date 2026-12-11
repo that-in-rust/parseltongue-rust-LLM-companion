@@ -28,6 +28,19 @@ Inspecting our own Checkpoints 1–2 code against live `rustc 1.100` output on `
 | **4** | **`--package` shards collide on `v2_index_metadata.features_csv`** | Indexing `--package codec-core` then `--package codec-macro` on the same `file_stamp` both use `features_csv = ""`, overwriting metadata. | **`REQ-RUST-232.2`**: Key metadata by `(features_csv, indexed_packages_csv)` so package-scoped shards remain independently addressable. |
 | **5** | **Incomplete `stage_timings_ms`** | `index` JSON only emitted `duckdb_write_ms` and `total_ms`, hiding `rustc` vs. RA vs. CBM latency on large workspaces. | **`REQ-RUST-236.1`**: Emit per-stage timings `rustc_ms`, `ra_lsif_ms`, `ra_diag_ms`, `cbm_ms`, `duckdb_write_ms`, and `total_ms`. |
 
+### Round 2 — Adversarial Spec-Level Rubber-Duck Audit (6 Deeper Flaws Caught Before Coding)
+
+Stress-testing our own proposed fixes above against real Rust workspaces (`bincode`, `clap`, `tokio`, `mini-redis`) exposed **6 additional spec-level flaws**:
+
+| # | Flaw in Our Own Spec | Failure Scenario | Spec Hardening |
+|---|---|---|---|
+| **A** | **`inspect <SYMBOL>` lacks `--file` / `--line` and uses blind `LIKE '%q%'`** | `inspect Error` or `inspect new` on `clap`/`mini-redis` matches 25 unrelated symbols and hits `LIMIT 120` silently, dropping real callers/hazards. | Add optional `--file PATH` & `--line N` to `inspect`, rank exact `symbol_short`/`owner_short` first, and emit `ambiguous_candidates` + `truncated` flags. |
+| **B** | **Span join via `v2_trait_impls` misses inherent `impl Type { fn new() }` blocks** | On Fixture 2, `FastCodec::new` has THIR owner `codec_core[0629]::{impl#0}::new` (an inherent impl, not a trait impl), so `inspect FastCodec` would still miss `new()`. | Add `impl_kind` (`'trait' | 'inherent' | 'macro_expanded'`) to `v2_trait_impls` so both trait AND inherent `impl` spans are indexed in one pass. |
+| **C** | **RA LSIF runs with default features only, hiding `#[cfg(feature)]` trait impls** | Under `--features serde_mode`, `rustc` compiles `serde_bridge.rs` + feature-gated impls, but default-feature RA LSIF emits `0` symbols/refs for them. | Also resolve MIR `<impl at file:line>` owners directly against source lines when outside any RA ref, and record `ra_features_scope = "default_only"` in metadata. |
+| **D** | **`v2_workspace_files` flags `tests/*.rs`, `benches/*.rs`, `examples/*.rs` as inactive** | `rustc` only indexes `lib`/`bin`/`proc-macro` targets, so every integration test file has `edge_count == 0` and spams `inactive_code_files`. | Classify file role (`src_target` vs. `test_bench_example` vs. `build_script`) and only report `src_target` files in `inactive_code_files`. |
+| **E** | **Total build failure without RA drops `v2_diagnostics` on the floor** | `main.rs` sets `should_persist = targets_succeeded > 0 || targets_ra_overlay > 0 || targets_prior_preserved > 0`, skipping DB write even when `rustc_diagnostics_indexed > 0`. | Persist snapshot whenever `rustc_diagnostics_indexed > 0 || ra_diagnostics_indexed > 0` so `inspect` always surfaces `E0382`/`E0053`. |
+| **F** | **`drop_stale_feature_shards` runs BEFORE knowing if the new build succeeds** | Editing a file with a syntax error and running `reindex` deletes older feature shards before discovering the new build failed. | Run `drop_stale_feature_shards` **only after** `targets_succeeded > 0` (clean build confirmed). |
+
 ---
 
 ## 3. Executable Requirements (`REQ-RUST-230.1` – `REQ-RUST-238.1`)
@@ -48,13 +61,13 @@ Inspecting our own Checkpoints 1–2 code against live `rustc 1.100` output on `
 ### REQ-RUST-231.2 — Truthful `#[cfg(feature)]` Inactivity Reporting
 - **WHEN** a workspace is indexed under default features and a file has `edge_count == 0` (or `inactive_diag_count > 0`) while `available_features` is non-empty,
 - **THEN** `index` JSON `inactive_code_files` and `inspect` `cfg_status.inactive_feature_hint` **SHALL** name the inactive file(s) and suggest `parseltongue index --features <...>`.
-- **Negative case:** When a file HAS `edge_count > 0` under the currently indexed `--features` shard, `index` JSON `inactive_code_files` **SHALL NOT** falsely report that file as unindexed merely because default-feature RA emitted an `inactive_code` warning.
+- **Negative case:** When a file HAS `edge_count > 0` under the currently indexed `--features` shard, OR when a file is a `tests/`, `benches/`, `examples/`, or `build.rs` file (not a `lib`/`bin`/`proc-macro` source file), `index` JSON `inactive_code_files` **SHALL NOT** falsely report it as feature-inactive.
 
 ### REQ-RUST-232.1 — Clean Stale Feature-Shard Dropping & 3-Minute Cooldown + `reindex`
 - **WHEN** `parseltongue index [DIR]` runs on an already-indexed `(features_csv, indexed_packages_csv)` after a `.rs` edit,
 - **THEN**:
   1. If `!force`, `cooldown_secs > 0` (default `180`), `Cargo.toml`/`Cargo.lock` mtime did not change, and `elapsed < cooldown_secs`, it **SHALL** skip re-indexing in `< 100 ms`, returning `cooldown_skipped: true`, `freshness: "stale"`, `age_secs`, and `next_reindex_in_secs`.
-  2. If `force` (`parseltongue reindex` or `index --force`), `elapsed >= cooldown_secs`, first index, new `--features`, or `Cargo.toml`/`Cargo.lock` changed, it **SHALL** run a full end-to-end re-index and **SHALL** drop any carried-over feature shards whose `file_stamp` differs from the current workspace stamp, reporting `dropped_stale_feature_shards`.
+  2. If `force` (`parseltongue reindex` or `index --force`), `elapsed >= cooldown_secs`, first index, new `--features`, or `Cargo.toml`/`Cargo.lock` changed, it **SHALL** run a full end-to-end re-index and — **only after `targets_succeeded > 0`** — **SHALL** drop any carried-over feature shards whose `file_stamp` differs from the current workspace stamp, reporting `dropped_stale_feature_shards`. If all targets fail to compile, prior shards **SHALL** be preserved as `prior-build` and `rustc` diagnostics **SHALL** still be persisted into `v2_diagnostics`.
 - **Negative case:** Query commands (`inspect`, `sql`, `schema`, `lookup`, `impls`) **SHALL** remain strictly read-only (`< 50 ms`) and never spawn `rustc`.
 
 ### REQ-RUST-232.2 — Package-Scoped & Opt-In All-Features Indexing
@@ -74,7 +87,7 @@ Inspecting our own Checkpoints 1–2 code against live `rustc 1.100` output on `
 - **AND** macro-generated `{impl#N}` blocks in THIR that do not fall inside any literal `impl ... {` source span (e.g., `itoa`'s `macro_rules! impl_unsigned!`) **SHALL** be recorded with `evidence_source = 'rustc_thir_macro_impl'` and their macro call-site `(file_path, line_start)` + method names.
 
 ### REQ-RUST-235.1 — One-Shot `< 50 ms` Offline `parseltongue inspect <SYMBOL_OR_FILE>` Context Card
-- **WHEN** an agent runs `parseltongue inspect <SYMBOL_OR_FILE> [DIR]`,
+- **WHEN** an agent runs `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--line N] [DIR]`,
 - **THEN** it **SHALL** execute read-only against `.parseltongue/graph.duckdb` in `<= 50 ms` (p95 on Fixture 3) and return ONE bounded JSON context card containing:
   - `query`, `query_kind` (`"symbol"` | `"file"`), `freshness`, `features_indexed`, `available_features`, `cbm_project_name`,
   - `definitions` (`v2_ra_symbols`),
