@@ -24,21 +24,42 @@ An AI agent that fixes a bug does not read the whole codebase. It looks things u
 There are three levels of lookup:
 
 ```text
-  Level 1: grep                Level 2: a code graph          Level 3: the compiler
-  finds TEXT                   knows STRUCTURE                knows WHAT GOT BUILT
-  "where is this word?"        "how is the code wired?"       "what will this build do?"
+  Level 1: grep            Level 2: a code graph       Level 3: compiler-grade analysis
+  finds TEXT               knows STRUCTURE             knows WHAT THE COMPILER KNOWS
+  "where is this word?"    "how is the code wired?"    "what will this build really do?"
 ```
 
-### Codebase Memory: the best map we know of
+Level 3 is static analysis done the way the Rust compiler does it. Parseltongue uses two engines for it. Code that builds, we build, and record what the real compiler decided. Code that does not build yet, we analyse with rust-analyzer, a library that simulates the compiler.
 
-[Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp) (CBM for short) is the tool that made Level 2 practical for agents. It reads a repository and turns it into a graph: every file, function and type becomes a dot, and every "calls", "defines" or "imports" becomes an arrow. An agent can then ask "who calls this?" and get the answer from the graph, instead of opening twenty files.
+```text
+                   Level 3: compiler-grade static analysis
+                          "Does this code build?"
+                 ┌───────────────────┴────────────────────┐
+                YES                                   NO (half-edited, broken)
+                 │                                        │
+     rustc, the real compiler                rust-analyzer, a compiler simulator
+     we build it and record                  reads Rust the way the compiler would,
+     what it decided                         without finishing a build
+                 │                                        │
+     exact calls in each build               names, types, references,
+     code the compiler inserts               error messages, the calls it can resolve
+                 │                                        │
+          DEEPER TRUTHS                       BEST AVAILABLE ANSWER, labelled as such
+```
 
-What makes it excellent:
+> **Note.** rust-analyzer runs on code that builds too, for names and references across files. Every stored fact says which engine produced it.
 
-- **It works on almost anything.** Its README lists 165 languages and file formats.
-- **It is fast and local.** A single native program written in C. No server, no API key, your code never leaves your machine.
-- **It remembers.** The graph is saved, so the agent does not rebuild its understanding in every session.
-- **It is built for agents.** 17 tools exposed through the Model Context Protocol (MCP), the standard way agents talk to tools.
+### Codebase Memory: the map agents already use
+
+[Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp) (CBM for short) is one of the most popular code tools for AI agents. In under a year it has gathered close to **50,000 stars** and over **4,000 forks** on GitHub. Developers recommend it to each other and run it beside their coding agents every day.
+
+What it does, in one line: **it reads your code with tree-sitter, turns it into facts, and keeps those facts.**
+
+- **Tree-sitter facts.** tree-sitter is the parser behind code highlighting and navigation in GitHub and editors like Neovim and Zed. CBM uses it to pull facts out of every file: this is a function, this calls that, this imports that.
+- **A type-aware pass on top.** Its "Hybrid LSP" layer works out which function a call really points to, the way an editor's "Go to definition" does.
+- **Persisted, not recomputed.** The facts live in a local graph database. The next question, and the next session, starts from the map instead of from zero.
+- **Built for agents, private by default.** Agents query it through MCP, the standard way agents talk to tools. It runs on your machine: no server, no API key.
+- **Research behind it.** Its design is written up in a paper on [arXiv](https://arxiv.org/abs/2603.27277).
 
 Parseltongue exists because CBM is this good. We did not want to build another map. We wanted to add one layer to the best one.
 
@@ -121,8 +142,8 @@ The three tools give different answers because they read different things. Follo
        ▲                 ▲                    ▲                      ▲
        │                 │                    │                      │
      grep         Codebase Memory        Parseltongue           Parseltongue
-  reads letters   reads grammar, in     reads what the         reads what the
-                  165 languages         compiler decided       compiler added
+  reads letters   reads grammar         reads what the         reads what the
+                  and types             compiler decided       compiler added
 ```
 
 **grep: search the text, every time.**
@@ -145,7 +166,8 @@ The three tools give different answers because they read different things. Follo
 
 ```text
   Rust project ──> run the compiler ──> read resolved calls ──> rows saved on disk
-  + switches       once per build       and inserted code       (build + proof)
+  + switches       (rust-analyzer       and inserted code       (build + proof)
+                    if it won't build)
                                                                       │
   your question ──────────────────────────────────────────────────────┴──> answer
 ```
@@ -162,17 +184,17 @@ flowchart TB
     end
     subgraph P["Parseltongue: record the compiler"]
         direction LR
-        P1["Rust project<br/>+ switches"] --> P2["Run the<br/>Rust compiler"] --> P3[("Rows<br/>per build, with proof")] --> P4["What this build does"]
+        P1["Rust project<br/>+ switches"] --> P2["Run rustc, or<br/>rust-analyzer if broken"] --> P3[("Rows<br/>per build, with proof")] --> P4["What this build does"]
     end
     G ~~~ C ~~~ P
 ```
 
 | | grep | Codebase Memory | Parseltongue |
 |---|---|---|---|
-| **Reads** | Letters | Grammar and structure | The compiler's decisions |
-| **Works on** | Any text | 165 languages and formats | Rust only |
+| **Reads** | Letters | Grammar and structure | The compiler's decisions, or rust-analyzer's if the code does not build |
+| **Works on** | Any text | Almost every popular language | Rust only |
 | **Stores** | Nothing | A graph of things and arrows | Rows with build and proof |
-| **Needs the code to compile** | No | No | Yes (falls back to rust-analyzer if not) |
+| **Needs the code to compile** | No | No | No. It builds what builds and simulates the rest |
 | **Knows which build** | No | No | Yes |
 | **Sees code the compiler inserts** | No | No | Yes |
 
@@ -233,11 +255,14 @@ The compiler already knows all of this. But asking it is slow, it has to be aske
 flowchart TD
     U["Coding agent or Rust programmer"] --> B["parseltongue<br/>one binary"]
     B --> I["parseltongue index"]
-    I --> C["Codebase Memory<br/>the map: files, functions, calls"]
-    I --> R["Rust compiler<br/>what was built, and what it inserted"]
-    I --> RA["rust-analyzer<br/>names, references, error messages"]
+    I --> C["Codebase Memory<br/>tree-sitter map: files, functions, calls"]
+    I --> K{"Does it build?"}
+    I --> RA["rust-analyzer, always<br/>names, types, references, errors"]
+    K -->|yes| R["rustc, the real compiler<br/>exact calls per build, inserted code"]
+    K -->|no| RF["rust-analyzer stands in<br/>the calls it can resolve"]
     C --> CS[("CBM graph")]
     R --> D[("graph.duckdb")]
+    RF --> D
     RA --> D
     CS --> Q1["parseltongue cbm ..."]
     D --> Q2["parseltongue inspect / sql"]
@@ -246,7 +271,8 @@ flowchart TD
 > **Notes.**
 > - One command, `parseltongue index`, runs all three at the same time.
 > - CBM keeps its own graph. Parseltongue does not copy or change it. `parseltongue cbm ...` hands the command straight to CBM.
-> - rust-analyzer is the engine behind Rust support in code editors. It still works when the code does not compile, so it is the fallback.
+> - rust-analyzer is the engine behind Rust support in code editors. It simulates the first half of the compiler (names and types) without finishing a build, so it works on broken code. Parseltongue always runs it for names, references and errors, and uses it in place of the compiler for any part that does not build.
+> - Every row records which engine produced it: `rustc_thir` or `rustc_mir` for the real compiler, `ra-hir` for rust-analyzer.
 > - Everything is stored on your machine and can be queried without running the compiler again.
 
 ### Which tool for which question
@@ -351,7 +377,8 @@ cd docs/fixtures/one-slot
 parseltongue index .
 parseltongue sql "SELECT relation, owner_short, target_short, line_start
                   FROM v2_edges
-                  WHERE relation IN ('implicit_drop','unwind_cleanup') AND target_short = 'MutexGuard'" .
+                  WHERE relation IN ('implicit_drop','unwind_cleanup')
+                    AND target_short = 'MutexGuard'" .
 ```
 
 > **Notes.**
@@ -364,9 +391,9 @@ parseltongue sql "SELECT relation, owner_short, target_short, line_start
 ## 6. Commands
 
 ```sh
-parseltongue index [DIR] [--features F1,F2]   # build the database (CBM + Rust compiler + rust-analyzer)
+parseltongue index [DIR] [--features F1,F2]   # build the database
 parseltongue reindex [DIR]                    # rebuild it now, after an edit
-parseltongue inspect <SYMBOL_OR_FILE> [DIR]   # one summary: callers, calls per build, implementations, inserted code
+parseltongue inspect <SYMBOL_OR_FILE> [DIR]   # one summary of a symbol or file
 parseltongue sql "<QUERY>" [DIR]              # read-only SQL on the database
 parseltongue schema [DIR]                     # tables, columns and allowed values
 parseltongue cbm <ARGS...>                    # pass a command straight to Codebase Memory
@@ -386,6 +413,7 @@ cargo build --release --bin parseltongue
 ## 7. Honest limits
 
 - **You must name the switches.** A build you did not index is unknown, not empty.
+- **Broken code gives fewer facts.** rust-analyzer can stand in for names, types and calls. Code the compiler inserts is only known after a real build.
 - **rust-analyzer rows cover the default build only.** The per-build precision comes from the compiler rows.
 - **Compiler facts are read from the compiler's printed output.** A new compiler version can change that output.
 - **Two stores today.** CBM's graph and Parseltongue's database sit side by side and are queried separately.
