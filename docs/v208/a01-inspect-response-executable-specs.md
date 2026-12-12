@@ -1,15 +1,29 @@
 # Parseltongue v2.0.8 inspect response
 
-Packet revision **1** · **review_ready** · All three claims **Proposed**
-Baseline `f777ae2c76c7484785966be6d365dd5df2e89435` · [Backlog](./backlog.md) · Next action **review the JSON compatibility and hint policy**.
+Packet revision **2** · **review_ready** · All four claims **Proposed**
+Baseline `f777ae2c76c7484785966be6d365dd5df2e89435` · [Backlog](./backlog.md) · Next action **review scope, JSON compatibility and hint policy**.
 
 ## Rust Work Mode
 
-**Spec + Reliability** for the Rust 2024 CLI. An agent needs to distinguish an inactive region in a related file from an inactive symbol, follow a call and choose a useful next query. Scope covers the read-only `inspect` JSON projection and its guidance.
+**Spec + Reliability** for the Rust 2024 CLI. An agent needs to distinguish an inactive region in a related file from an inactive symbol, follow a call and choose a useful next query. Scope covers the read-only `inspect` query scope, JSON projection and guidance.
 
-The [previous guidance contract](../v205/a01-v205-executable-specs.md) requires 5–6 examples. This proposal revises its **inspect** template selection. It retains the command count, SOP reminder and opt-out. The six tables, two views, indexing, SQL output, other commands’ guidance, graph traversal, ranking, row limits and benchmark runner are outside this change.
+The [previous guidance contract](../v205/a01-v205-executable-specs.md) requires 5–6 examples. This proposal revises its **inspect** template selection. It retains the command count, SOP reminder and opt-out. The six tables, two views, indexing, SQL output, other commands’ guidance, graph traversal, ranking criteria, cap values and benchmark runner are outside this change.
 
 ## Executable Requirements
+
+### REQ-RUST-252.1
+
+**Resolve scope before selecting rows.** This prerequisite for 249–251 adds a testable rule for every scoped lookup.
+
+- **A. WHEN** `inspect <symbol> --file <path>` selects definitions, impls or edges, **THEN** it **SHALL** apply the existing normalized path-component suffix predicate to the appropriate stored path before ranking and each cap. Use the definition file for definitions, the impl file for impls and the edge location for edges. Keep the existing ranking criteria and caps within the eligible rows. Preserve build identity on edges.
+- **B. WHEN** resolving the answer, **THEN** the adapter **SHALL** retain the matched identities, locations, evidence source, applicable build and freshness together through guidance selection. Distinguish a diagnostic covering the definition from a branch inside its body or a caller’s file. Related context may appear in the card. Only evidence meeting 249.B can justify activation. For multiple builds with ambiguous attribution, return a null hint and omit activation examples.
+- **C. WHEN** a fixture gains unrelated rows at fixed freshness, **THEN** the scoped identities, activation decision and follow-up commands **SHALL** be invariant under the paired changes below. Compare identities as multisets with their build and location where present. Compare commands as parsed arguments. Allow workspace counts and related diagnostic context to reflect the new rows.
+
+**Paired checks.** Start each pair from a fresh, controlled snapshot. Run the same CLI invocation before and after one change. Use a positive control for each pair so an implementation that always returns empty results fails.
+
+1. Seed two matching `new` definitions in the requested file, an impl and a call. Add 100 higher-ranked same-name definitions plus enough matching impls and edges in other files to exceed the 60 and 120 caps. Include a path ending in `otherlog_tracer.rs` for the short filter `log_tracer.rs`. Assert the original identities survive. Add an eligible definition in the requested file and expect three.
+2. Add an alphabetically first feature belonging to an unrelated package. Exercise both a missing symbol and a resolved function with no gate. Assert null advice and zero activation commands in both runs. Then give the resolved function a known, explicitly disabled gate in the applicable build and require the supported hint.
+3. With a caller already linked, add an inactive diagnostic in its file, then separately in a branch below the callee’s definition line. Neither establishes that the callee is disabled. Move the single supported gate to cover the definition and expect advice. Introduce conflicting build evidence and require abstention again.
 
 ### REQ-RUST-249.1
 
@@ -30,7 +44,7 @@ Example of a compact region on the tracing snapshot
 **Omit empty call metadata.**
 
 - **A. WHEN** serializing `calls.incoming[]` or `calls.outgoing[]`, **THEN** the CLI **SHALL** omit `detail_label` only for JSON null and `guard_types` only for an empty array. Preserve an empty string label and every populated value.
-- **B. WHEN** consumers restore omitted fields as `null` and `[]` respectively, **THEN** the two lists **SHALL** equal the baseline lists for the same ordered input, including multiplicity, `relation` (even `direct_fn_def`), `build_config`, `owner`, `target`, `file_path`, `line_start` and `evidence_source`. Keep empty directions as arrays. Apply this projection only to calls. Preserve MIR hazard objects and trait and definition evidence in full.
+- **B. WHEN** consumers restore omitted fields as `null` and `[]` respectively, **THEN** the two lists **SHALL** equal the lists before projection for the same ordered, scoped input, including multiplicity, `relation` (even `direct_fn_def`), `build_config`, `owner`, `target`, `file_path`, `line_start` and `evidence_source`. Keep empty directions as arrays. Apply this projection only to calls. Preserve MIR hazard objects and trait and definition evidence in full.
 
 ### REQ-RUST-251.1
 
@@ -55,8 +69,8 @@ The caller SQL matches three call sites. One forwarding function has the same sh
 ## Rust Design (L1/L2/L3 + Traits)
 
 - **L1** — Keep the existing row types and `CliGuidancePayload`. Use borrowed evidence to decide whether a feature recommendation is supported. Keep full diagnostics in storage.
-- **L2** — In the Rust adapter’s `readonly_sql_runner.rs`, project the result of `execute_unified_symbol_inspect` after scoping and deduplication. Determine feature eligibility before removing diagnostic fields. Select examples from query kind, exact definitions, locations and that same decision. Keep the public `build_cli_guidance_payload` entry point for existing callers.
-- **L3** — In the CLI’s `run_inspect_command`, pass the resolved card context to guidance. The current `load_snapshot_guidance_context` merges workspace features across builds, so it cannot establish activation. Keep output serialization, error mapping and `--no-hints` at the CLI boundary.
+- **L2** — In the Rust adapter’s `readonly_sql_runner.rs`, apply scope before limits in `execute_unified_symbol_inspect`. Carry resolved candidates and evidence in one internal Rust value through deduplication and selection. Determine feature eligibility before removing diagnostic fields. Select examples from query kind, exact definitions, locations and that same decision. Keep the public `build_cli_guidance_payload` entry point for existing callers.
+- **L3** — In the CLI’s `run_inspect_command`, render the answer and commands from that single resolved context. Skip the separate workspace metadata read for `inspect`. The current `load_snapshot_guidance_context` merges workspace features across builds, so it cannot establish activation. Keep output serialization, error mapping and `--no-hints` at the CLI boundary.
 - **Trait seam** — Reuse the existing store and read-only DuckDB boundary. Exercise pure selection with input values and persistence with `V2IndexedAdjacencyStore` snapshots. No new service, dependency or schema migration is needed.
 
 ## Verification Matrix
@@ -65,29 +79,33 @@ All tests below are planned unless explicitly described as baseline checks. Use 
 
 | Requirement | Test | Level | Failing condition | Status |
 | --- | --- | --- | --- | --- |
+| REQ-RUST-252.1 A, C | `test_scope_before_row_limits` | Adapter + CLI | Out-of-scope rows displace an eligible definition, impl or edge, a partial filename passes, build identity changes or a third eligible definition is missing | Pending |
+| REQ-RUST-252.1 B–C | `test_isolate_scoped_inspect_guidance` | Adapter + CLI | An unrelated feature, caller or branch changes the decision or commands, the positive control fails, or conflicting evidence permits advice | Pending |
 | REQ-RUST-249.1 A | `test_project_scoped_inactive_regions` | Adapter | Extra keys, duplicate or missing regions, lost source, changed rustc error, counts or partial MIR status, or missing raw SQL fields | Pending |
 | REQ-RUST-249.1 B–C | `test_require_disabled_feature_evidence` | Unit + adapter | A current file with a single explicit disabled gate lacks advice, or an enabled, unrelated, ambiguous, unknown, stale, conflicting, `doc`, `test` or empty case suggests activation | Pending |
 | REQ-RUST-250.1 A–B | `test_preserve_normalized_call_edges` | Adapter | Missing keys restore incorrectly for incoming/outgoing, direct/indirect, populated, empty string, empty array or zero-call cases. Compare full MIR, definitions and impls separately | Pending |
 | REQ-RUST-251.1 A–B | `test_select_contextual_inspect_examples` | CLI | Repeated lookup, wrong impl filter, ignored file constraint, invalid example, missing SOP or wrong count on function, type, trait, file, mixed, unmatched or narrowed queries | Pending |
 | REQ-RUST-251.1 C | `test_preserve_literal_query_arguments` | CLI | Quoted path or symbol changes after parsing, quiet card differs beyond two keys, missing `--file` value exits other than 2, or missing DB produces a success card | Pending |
-| REQ-RUST-249.1 A–C, REQ-RUST-250.1 A–B, REQ-RUST-251.1 A–C | `test_replay_inspect_response_contract` | CLI | Cached cases violate the checks below, or generated SQL fails on fixtures 1–3 | Baseline only |
+| REQ-RUST-252.1 A–B, REQ-RUST-249.1 A–C, REQ-RUST-250.1 A–B, REQ-RUST-251.1 A–C | `test_replay_inspect_response_contract` | CLI | Cached cases violate the checks below, or generated SQL fails on fixtures 1–3 | Baseline only |
 
 **Regression review.** Update `test_inspect_scopes_cfg_and_features` and `test_inspect_file_returns_cfg_hint` to check evidence instead of sample feature names. Fixture 2 declares `serde_bridge` behind `serde_mode` in its parent `lib.rs`. Its child-file test currently expects that name. Require a proven link to that declaration before giving the advice, otherwise assert the null fallback. Preserve a separate positive case with a directly supported gate. Extend `test_cli_responses_include_example_queries` to execute the **inspect** examples as well as the index examples. Keep coverage for `index`, `reindex` and `sql`.
 
 ## Implementation Plan
 
-1. **STUB** — Pin hand-written expected cards and a CLI example parser. Define the evidence, projection and guidance seams. Run `cargo check --workspace`.
-2. **RED** — Start with the CLI checks, then isolate adapter failures. Capture the alphabetical suggestion, redundant region fields, empty call keys and repeated lookup independently.
-3. **GREEN** — Resolve feature evidence, project regions and calls, then generate follow-ups from that context. Execute SQL through `parseltongue sql --no-hints` and verify any indexing example in a disposable fixture copy.
-4. **REFACTOR** — Share the feature decision between both surfaces. Document missing-key defaults and the full diagnostic SQL route in the SOP and its installed skill.
+1. **STUB** — Build the paired fixtures from 252. Pin hand-written expected cards and a CLI example parser. Define the evidence, projection and guidance seams. Run `cargo check --workspace`.
+2. **RED** — Start with the CLI checks, then isolate adapter failures. Reproduce lost matches and guidance on a missing symbol first. Capture the alphabetical suggestion, redundant region fields, empty call keys and repeated lookup independently.
+3. **GREEN** — Apply path scope before each cap, resolve feature evidence once, project regions and calls, then generate follow-ups from that context. Execute SQL through `parseltongue sql --no-hints` and verify any indexing example in a disposable fixture copy.
+4. **REFACTOR** — Remove redundant inspect metadata reads and rerun the paired checks. Document missing-key defaults and the full diagnostic SQL route in the SOP and its installed skill.
 5. **VERIFY** — Run the matrix and gates. Record revision, fixture, command, result and stdout bytes for each replay. Keep expected fixtures independent of captured output.
 
 ## Quality Gate Results
 
-Baseline replay used the Linux debug CLI from `f777ae2c7` with each cached database copied to an empty root under `.parseltongue/graph.duckdb`. Both cards reported `stale`. These checks exercise offline responses. They cannot establish current source coverage.
+Baseline replay used the Linux debug CLI from `f777ae2c7` with each cached database copied to an empty root under `.parseltongue/graph.duckdb`. Both snapshots reported `stale`. These checks exercise offline responses. They cannot establish current source coverage.
 
 | Case | Baseline stdout | Acceptance on the same snapshot |
 | --- | ---: | --- |
+| `tracing-1045` / `new --file tracing-log/src/log_tracer.rs` | 0 definitions despite 2 SQL matches at global ranks 54 and 101 | Both functions at lines 98 and 201 |
+| `tracing-1045` / `zzzzz_unmatchedzzzzz` | 0 matches, null hint, first example activates three features | Null hint and no feature activation command |
 | `tracing-1045` / `set_global_default` | 9,066 bytes | 11 compact regions, 2 incoming and 6 outgoing calls, no activation advice, smaller valid JSON |
 | `tokio-7111` / `tokio/src/macros/select.rs` | 3,538 bytes | 1 scoped inactive file out of 98, 1 disabled `doc` region, 0 calls, no activation advice, smaller valid JSON |
 
