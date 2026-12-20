@@ -81,6 +81,8 @@ fn test_store_roundtrips_ra_diagnostics() {
         col_start: 5,
         severity: V2RaDiagnosticSeverity::Warning,
         code: r#"RaLint("unused_variables", Warning)"#.to_string(),
+        code_source: "ra_lint".to_string(),
+        severity_rank: 2,
         message: "unused variable: x".to_string(),
         evidence_source: "ra_diagnostics".to_string(),
     }]);
@@ -191,6 +193,7 @@ fn test_impls_filters_use_and_bounds() {
             def_line: Some(1),
             ref_count: 4,
             evidence_source: "ra_lsif".to_string(),
+            origin: "workspace".to_string(),
         }],
         vec![
             V2RaReferenceRecord {
@@ -303,6 +306,7 @@ fn test_impls_marks_external_trait_status() {
             def_line: None,
             ref_count: 2,
             evidence_source: "ra_lsif".to_string(),
+            origin: "dependency".to_string(),
         }],
         vec![
             V2RaReferenceRecord {

@@ -65,6 +65,9 @@ fn sample_meta(
         ra_diagnostics_status: "ok".to_string(),
         manifest_mtime_ns: manifest_ns,
         inactive_code_files_json: "[]".to_string(),
+        target_coverage_json: "[]".to_string(),
+        effective_features_json: "[]".to_string(),
+        include_tests: false,
     }
 }
 
@@ -118,6 +121,8 @@ fn test_persist_unified_diagnostics_sources() {
         col_start: 1,
         severity: V2RaDiagnosticSeverity::WeakWarning,
         code: "inactive_code".to_string(),
+        code_source: "ra_lint".to_string(),
+        severity_rank: 3,
         message: "code is inactive".to_string(),
         evidence_source: "rust_analyzer".to_string(),
     }]);
@@ -129,6 +134,8 @@ fn test_persist_unified_diagnostics_sources() {
         col_start: 5,
         severity: V2RaDiagnosticSeverity::Error,
         code: "E0382".to_string(),
+        code_source: "rustc_error".to_string(),
+        severity_rank: 1,
         message: "use of moved value".to_string(),
         evidence_source: "rustc".to_string(),
     }]);

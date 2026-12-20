@@ -283,6 +283,63 @@ impl V2IndexedAdjacencyStore {
                     git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
                     available_features_json, indexed_packages_csv, cbm_project_name,
                     ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns,
+                    inactive_code_files_json, target_coverage_json, effective_features_json,
+                    include_tests
+             FROM v2_index_metadata",
+        ) && let Ok(meta_rows) = meta_stmt.query_map([], |row| {
+            let features_csv: String = row.get(0)?;
+            let file_count: i64 = row.get(1)?;
+            let max_mtime_str: String = row.get(2)?;
+            let total_bytes: i64 = row.get(3)?;
+            let rustc_version: String = row.get(4)?;
+            let git_rev: Option<String> = row.get(5)?;
+            let index_attempt_id: String = row.get(6)?;
+            let indexed_at_epoch_ms: i64 = row.get(7)?;
+            let cbm_indexed: bool = row.get(8)?;
+            let freshness_str: String = row.get(9)?;
+            let available_features_json: String = row.get(10)?;
+            let indexed_packages_csv: String = row.get(11)?;
+            let cbm_project_name: Option<String> = row.get(12)?;
+            let ra_lsif_status: String = row.get(13)?;
+            let ra_diagnostics_status: String = row.get(14)?;
+            let manifest_mtime_str: String = row.get(15)?;
+            let inactive_code_files_json: String = row.get(16)?;
+            let target_coverage_json: String = row.get(17)?;
+            let effective_features_json: String = row.get(18)?;
+            let include_tests: bool = row.get(19)?;
+            Ok(V2IndexMetadataRecord {
+                features_csv,
+                file_stamp: WorkspaceFileStamp {
+                    file_count: file_count.max(0) as u64,
+                    max_mtime_ns: max_mtime_str.parse::<u128>().unwrap_or(0),
+                    total_bytes: total_bytes.max(0) as u64,
+                },
+                rustc_version,
+                git_rev,
+                index_attempt_id,
+                indexed_at_epoch_ms: indexed_at_epoch_ms.max(0) as u64,
+                cbm_indexed,
+                freshness: SnapshotFreshnessState::parse_freshness_label(&freshness_str),
+                available_features_json,
+                indexed_packages_csv,
+                cbm_project_name,
+                ra_lsif_status,
+                ra_diagnostics_status,
+                manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
+                inactive_code_files_json,
+                target_coverage_json,
+                effective_features_json,
+                include_tests,
+            })
+        }) {
+            for meta in meta_rows.flatten() {
+                store.upsert_index_metadata_record(meta);
+            }
+        } else if let Ok(mut meta_stmt) = conn.prepare(
+            "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
+                    git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
+                    available_features_json, indexed_packages_csv, cbm_project_name,
+                    ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns,
                     inactive_code_files_json
              FROM v2_index_metadata",
         ) && let Ok(meta_rows) = meta_stmt.query_map([], |row| {
@@ -323,6 +380,9 @@ impl V2IndexedAdjacencyStore {
                 ra_diagnostics_status,
                 manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
                 inactive_code_files_json,
+                target_coverage_json: "[]".to_string(),
+                effective_features_json: "[]".to_string(),
+                include_tests: false,
             })
         }) {
             for meta in meta_rows.flatten() {
@@ -331,7 +391,7 @@ impl V2IndexedAdjacencyStore {
         }
         if let Ok(mut sym_stmt) = conn.prepare(
             "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature,
-                    def_file, def_line, ref_count, evidence_source
+                    def_file, def_line, ref_count, evidence_source, origin
              FROM v2_ra_symbols",
         ) && let Ok(sym_rows) = sym_stmt.query_map([], |row| {
             let def_line: Option<i64> = row.get(6)?;
@@ -346,6 +406,34 @@ impl V2IndexedAdjacencyStore {
                 def_line: def_line.map(|v| v.max(0) as u32),
                 ref_count: ref_count.max(0) as u32,
                 evidence_source: row.get(8)?,
+                origin: row.get(9)?,
+            })
+        }) {
+            store.ra_symbols = sym_rows.flatten().collect();
+        } else if let Ok(mut sym_stmt) = conn.prepare(
+            "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature,
+                    def_file, def_line, ref_count, evidence_source
+             FROM v2_ra_symbols",
+        ) && let Ok(sym_rows) = sym_stmt.query_map([], |row| {
+            let def_file: Option<String> = row.get(5)?;
+            let def_line: Option<i64> = row.get(6)?;
+            let ref_count: i64 = row.get(7)?;
+            let origin = if def_file.is_some() {
+                "workspace".to_string()
+            } else {
+                "dependency".to_string()
+            };
+            Ok(V2RaSymbolRecord {
+                symbol_id: row.get(0)?,
+                symbol_short: row.get(1)?,
+                module_path: row.get(2)?,
+                symbol_kind: row.get(3)?,
+                signature: row.get(4)?,
+                def_file,
+                def_line: def_line.map(|v| v.max(0) as u32),
+                ref_count: ref_count.max(0) as u32,
+                evidence_source: row.get(8)?,
+                origin,
             })
         }) {
             store.ra_symbols = sym_rows.flatten().collect();
@@ -372,13 +460,14 @@ impl V2IndexedAdjacencyStore {
         }
         if let Ok(mut diag_stmt) = conn.prepare(
             "SELECT crate_name, file_path, line_start, line_end, col_start,
-                    severity, code, message, evidence_source
+                    severity, code, code_source, severity_rank, message, evidence_source
              FROM v2_diagnostics",
         ) && let Ok(diag_rows) = diag_stmt.query_map([], |row| {
             let line_start: i64 = row.get(2)?;
             let line_end: i64 = row.get(3)?;
             let col_start: i64 = row.get(4)?;
             let sev_str: String = row.get(5)?;
+            let severity_rank: i64 = row.get(8)?;
             Ok(V2RaDiagnosticRecord {
                 crate_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -387,6 +476,36 @@ impl V2IndexedAdjacencyStore {
                 col_start: col_start.max(0) as u32,
                 severity: V2RaDiagnosticSeverity::parse_label(&sev_str),
                 code: row.get(6)?,
+                code_source: row.get(7)?,
+                severity_rank: severity_rank.clamp(0, 255) as u8,
+                message: row.get(9)?,
+                evidence_source: row.get(10)?,
+            })
+        }) {
+            store.ra_diagnostics = diag_rows.flatten().collect();
+        } else if let Ok(mut diag_stmt) = conn.prepare(
+            "SELECT crate_name, file_path, line_start, line_end, col_start,
+                    severity, code, message, evidence_source
+             FROM v2_diagnostics",
+        ) && let Ok(diag_rows) = diag_stmt.query_map([], |row| {
+            let line_start: i64 = row.get(2)?;
+            let line_end: i64 = row.get(3)?;
+            let col_start: i64 = row.get(4)?;
+            let sev_str: String = row.get(5)?;
+            let severity = V2RaDiagnosticSeverity::parse_label(&sev_str);
+            let raw_code: String = row.get(6)?;
+            let (code, code_source) =
+                parseltongue_core_row_types::parse_ra_diagnostic_code(&raw_code);
+            Ok(V2RaDiagnosticRecord {
+                crate_name: row.get(0)?,
+                file_path: row.get(1)?,
+                line_start: line_start.max(0) as u32,
+                line_end: line_end.max(0) as u32,
+                col_start: col_start.max(0) as u32,
+                severity,
+                code,
+                code_source,
+                severity_rank: severity.severity_rank(),
                 message: row.get(7)?,
                 evidence_source: row.get(8)?,
             })
@@ -394,6 +513,38 @@ impl V2IndexedAdjacencyStore {
             store.ra_diagnostics = diag_rows.flatten().collect();
         }
         if let Ok(mut ti_stmt) = conn.prepare(
+            "SELECT trait_name, impl_type, impl_kind, impl_header, file_path,
+                    line_start, line_end, overridden_methods_json,
+                    inherited_default_methods_json, default_methods_status, evidence_source,
+                    impl_def_path, impl_generics, where_clause, is_blanket
+             FROM v2_trait_impls",
+        ) && let Ok(ti_rows) = ti_stmt.query_map([], |row| {
+            let impl_kind_str: String = row.get(2)?;
+            let line_start: i64 = row.get(5)?;
+            let line_end: i64 = row.get(6)?;
+            let ov_json: String = row.get(7)?;
+            let inh_json: String = row.get(8)?;
+            let status_str: String = row.get(9)?;
+            Ok(V2TraitImplRecord {
+                trait_name: row.get(0)?,
+                impl_type: row.get(1)?,
+                impl_kind: V2ImplKind::parse_label(&impl_kind_str),
+                impl_header: row.get(3)?,
+                file_path: row.get(4)?,
+                line_start: line_start.max(0) as u32,
+                line_end: line_end.max(0) as u32,
+                overridden_methods: serde_json::from_str(&ov_json).unwrap_or_default(),
+                inherited_default_methods: serde_json::from_str(&inh_json).unwrap_or_default(),
+                default_methods_status: V2DefaultMethodsStatus::parse_label(&status_str),
+                evidence_source: row.get(10)?,
+                impl_def_path: row.get(11)?,
+                impl_generics: row.get(12)?,
+                where_clause: row.get(13)?,
+                is_blanket: row.get(14)?,
+            })
+        }) {
+            store.trait_impls = ti_rows.flatten().collect();
+        } else if let Ok(mut ti_stmt) = conn.prepare(
             "SELECT trait_name, impl_type, impl_kind, impl_header, file_path,
                     line_start, line_end, overridden_methods_json,
                     inherited_default_methods_json, default_methods_status, evidence_source
@@ -417,6 +568,10 @@ impl V2IndexedAdjacencyStore {
                 inherited_default_methods: serde_json::from_str(&inh_json).unwrap_or_default(),
                 default_methods_status: V2DefaultMethodsStatus::parse_label(&status_str),
                 evidence_source: row.get(10)?,
+                impl_def_path: None,
+                impl_generics: String::new(),
+                where_clause: String::new(),
+                is_blanket: false,
             })
         }) {
             store.trait_impls = ti_rows.flatten().collect();
@@ -439,6 +594,7 @@ fn parse_relation_kind(raw: &str) -> Result<SemanticRelationKind, V2StoreQueryEr
             Ok(SemanticRelationKind::NegativeGuardReleasedBeforeCall)
         }
         "vtable_unsize" => Ok(SemanticRelationKind::VtableUnsize),
+        "slice_unsize" => Ok(SemanticRelationKind::SliceUnsize),
         other => Err(V2StoreQueryError::ParseFailure {
             detail: format!("unknown SemanticRelationKind: {other}"),
         }),
@@ -548,7 +704,10 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                 ra_lsif_status VARCHAR NOT NULL,
                 ra_diagnostics_status VARCHAR NOT NULL,
                 manifest_mtime_ns VARCHAR NOT NULL,
-                inactive_code_files_json VARCHAR NOT NULL
+                inactive_code_files_json VARCHAR NOT NULL,
+                target_coverage_json VARCHAR NOT NULL,
+                effective_features_json VARCHAR NOT NULL,
+                include_tests BOOLEAN NOT NULL
             );
             CREATE TABLE v2_ra_symbols (
                 symbol_id VARCHAR NOT NULL,
@@ -559,7 +718,8 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                 def_file VARCHAR,
                 def_line BIGINT,
                 ref_count BIGINT NOT NULL,
-                evidence_source VARCHAR NOT NULL
+                evidence_source VARCHAR NOT NULL,
+                origin VARCHAR NOT NULL
             );
             CREATE TABLE v2_ra_references (
                 symbol_id VARCHAR NOT NULL,
@@ -579,6 +739,8 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                 col_start BIGINT NOT NULL,
                 severity VARCHAR NOT NULL,
                 code VARCHAR NOT NULL,
+                code_source VARCHAR NOT NULL,
+                severity_rank BIGINT NOT NULL,
                 message VARCHAR NOT NULL,
                 evidence_source VARCHAR NOT NULL
             );
@@ -593,14 +755,24 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                 overridden_methods_json VARCHAR NOT NULL,
                 inherited_default_methods_json VARCHAR NOT NULL,
                 default_methods_status VARCHAR NOT NULL,
-                evidence_source VARCHAR NOT NULL
+                evidence_source VARCHAR NOT NULL,
+                impl_def_path VARCHAR,
+                impl_generics VARCHAR NOT NULL,
+                where_clause VARCHAR NOT NULL,
+                is_blanket BOOLEAN NOT NULL
             );
             CREATE VIEW v2_call_edges AS
                 SELECT * FROM v2_edges
                 WHERE relation IN ('direct_fn_def', 'indirect_fn_ptr', 'other_callable');
             CREATE VIEW v2_mir_control_flow AS
                 SELECT * FROM v2_edges
-                WHERE relation NOT IN ('direct_fn_def', 'indirect_fn_ptr', 'other_callable');",
+                WHERE relation NOT IN ('direct_fn_def', 'indirect_fn_ptr', 'other_callable');
+            CREATE VIEW v2_mir_hazard_groups AS
+                SELECT relation, file_path, line_start, target_short, detail_label,
+                       COUNT(*) AS occurrence_count,
+                       COUNT(DISTINCT owner) AS owner_count
+                FROM v2_mir_control_flow
+                GROUP BY relation, file_path, line_start, target_short, detail_label;",
         )
         .map_err(|e| V2StoreQueryError::IoFailure {
             detail: format!("failed initializing v2 DuckDB schema: {e}"),
@@ -675,7 +847,7 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
 
         for meta in self.metadata_by_features.values() {
             conn.execute(
-                "INSERT INTO v2_index_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO v2_index_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     meta.features_csv,
                     meta.file_stamp.file_count as i64,
@@ -694,6 +866,9 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                     meta.ra_diagnostics_status,
                     meta.manifest_mtime_ns.to_string(),
                     meta.inactive_code_files_json,
+                    meta.target_coverage_json,
+                    meta.effective_features_json,
+                    meta.include_tests,
                 ],
             )
             .map_err(|e| V2StoreQueryError::IoFailure {
@@ -719,6 +894,7 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                         sym.def_line.map(i64::from),
                         i64::from(sym.ref_count),
                         sym.evidence_source,
+                        sym.origin,
                     ])
                     .map_err(|e| V2StoreQueryError::IoFailure {
                         detail: format!("failed appending v2_ra_symbols row: {e}"),
@@ -766,6 +942,8 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                         i64::from(d.col_start),
                         d.severity.as_str(),
                         d.code,
+                        d.code_source,
+                        i64::from(d.severity_rank),
                         d.message,
                         d.evidence_source,
                     ])
@@ -799,6 +977,10 @@ impl V2AdjacencyWritePort for V2IndexedAdjacencyStore {
                         inh_json,
                         ti.default_methods_status.as_str(),
                         ti.evidence_source,
+                        ti.impl_def_path,
+                        ti.impl_generics,
+                        ti.where_clause,
+                        ti.is_blanket,
                     ])
                     .map_err(|e| V2StoreQueryError::IoFailure {
                         detail: format!("failed appending v2_trait_impls row: {e}"),

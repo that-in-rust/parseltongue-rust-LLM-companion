@@ -247,6 +247,9 @@ fn test_freshness_detects_stale_after_edit() {
         ra_diagnostics_status: "ok".to_string(),
         manifest_mtime_ns: 0,
         inactive_code_files_json: "[]".to_string(),
+        target_coverage_json: "[]".to_string(),
+        effective_features_json: "[]".to_string(),
+        include_tests: false,
     };
     assert_eq!(
         evaluate_snapshot_freshness_state(Some(&meta), &stamp1),

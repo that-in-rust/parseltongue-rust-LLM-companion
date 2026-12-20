@@ -803,6 +803,9 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 ra_diagnostics_status: ra_diagnostics_status.clone(),
                 manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
                 inactive_code_files_json: inactive_code_files_json.clone(),
+                target_coverage_json: "[]".to_string(),
+                effective_features_json: "[]".to_string(),
+                include_tests: false,
             });
         } else if targets_prior_preserved > 0 {
             store.mark_index_metadata_stale(&features_csv);

@@ -108,6 +108,10 @@ Thir {
         inherited_default_methods: vec!["is_compact".into()],
         default_methods_status: V2DefaultMethodsStatus::Enumerated,
         evidence_source: "rustc_thir_verified".into(),
+        impl_def_path: None,
+        impl_generics: String::new(),
+        where_clause: String::new(),
+        is_blanket: false,
     }];
 
     merge_zero_call_macro_impls(&mut records, &items);

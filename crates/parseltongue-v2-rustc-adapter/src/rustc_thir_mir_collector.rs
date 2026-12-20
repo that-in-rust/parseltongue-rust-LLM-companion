@@ -417,14 +417,22 @@ impl RustcThirMirCollector {
                 .get("column_start")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1) as u32;
+            let severity = V2RaDiagnosticSeverity::parse_label(level);
+            let code_source = if code.starts_with('E') && code.len() == 5 {
+                "rustc_error".to_string()
+            } else {
+                "rustc_lint".to_string()
+            };
             out.push(V2RaDiagnosticRecord {
                 crate_name,
                 file_path,
                 line_start,
                 line_end,
                 col_start,
-                severity: V2RaDiagnosticSeverity::parse_label(level),
+                severity,
                 code,
+                code_source,
+                severity_rank: severity.severity_rank(),
                 message,
                 evidence_source: "rustc".to_string(),
             });

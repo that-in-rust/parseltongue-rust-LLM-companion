@@ -41,6 +41,7 @@ pub enum SemanticRelationKind {
     LiveGuardAtCall,
     NegativeGuardReleasedBeforeCall,
     VtableUnsize,
+    SliceUnsize,
 }
 
 impl SemanticRelationKind {
@@ -55,7 +56,37 @@ impl SemanticRelationKind {
             Self::LiveGuardAtCall => "live_guard_at_call",
             Self::NegativeGuardReleasedBeforeCall => "negative_guard_released_before_call",
             Self::VtableUnsize => "vtable_unsize",
+            Self::SliceUnsize => "slice_unsize",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum RustcTargetKind {
+    Lib,
+    ProcMacro,
+    Bin,
+    LibTest,
+    Test,
+    Bench,
+    Example,
+}
+
+impl RustcTargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lib => "lib",
+            Self::ProcMacro => "proc-macro",
+            Self::Bin => "bin",
+            Self::LibTest => "lib-test",
+            Self::Test => "test",
+            Self::Bench => "bench",
+            Self::Example => "example",
+        }
+    }
+
+    pub fn is_test_or_bench(self) -> bool {
+        matches!(self, Self::LibTest | Self::Test | Self::Bench)
     }
 }
 
@@ -190,6 +221,9 @@ pub struct V2IndexMetadataRecord {
     pub ra_diagnostics_status: String,
     pub manifest_mtime_ns: u128,
     pub inactive_code_files_json: String,
+    pub target_coverage_json: String,
+    pub effective_features_json: String,
+    pub include_tests: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -230,6 +264,10 @@ pub struct V2TraitImplRecord {
     pub inherited_default_methods: Vec<String>,
     pub default_methods_status: V2DefaultMethodsStatus,
     pub evidence_source: String,
+    pub impl_def_path: Option<String>,
+    pub impl_generics: String,
+    pub where_clause: String,
+    pub is_blanket: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -281,6 +319,7 @@ pub struct V2RaSymbolRecord {
     pub def_line: Option<u32>,
     pub ref_count: u32,
     pub evidence_source: String,
+    pub origin: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -308,6 +347,7 @@ pub enum V2RaDiagnosticSeverity {
     Warning,
     WeakWarning,
     Hint,
+    Unknown,
 }
 
 impl V2RaDiagnosticSeverity {
@@ -317,6 +357,17 @@ impl V2RaDiagnosticSeverity {
             Self::Warning => "warning",
             Self::WeakWarning => "weak_warning",
             Self::Hint => "hint",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            Self::Error => 0,
+            Self::Warning => 1,
+            Self::WeakWarning => 2,
+            Self::Hint => 3,
+            Self::Unknown => 4,
         }
     }
 
@@ -325,7 +376,8 @@ impl V2RaDiagnosticSeverity {
             "error" => Self::Error,
             "warning" => Self::Warning,
             "weakwarning" | "weak_warning" => Self::WeakWarning,
-            _ => Self::Hint,
+            "hint" | "information" | "info" => Self::Hint,
+            _ => Self::Unknown,
         }
     }
 }
@@ -339,6 +391,8 @@ pub struct V2RaDiagnosticRecord {
     pub col_start: u32,
     pub severity: V2RaDiagnosticSeverity,
     pub code: String,
+    pub code_source: String,
+    pub severity_rank: u8,
     pub message: String,
     pub evidence_source: String,
 }
@@ -433,4 +487,246 @@ impl Default for V2WorkspaceIndexConfig {
             cooldown_secs: DEFAULT_INDEX_COOLDOWN_SECS,
         }
     }
+}
+
+/// Parse a raw rust-analyzer diagnostic code such as `RaLint("inactive_code", WeakWarning)`
+/// into `(normalized_code, code_source)` (`REQ-RUST-257.1 A`).
+pub fn parse_ra_diagnostic_code(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), "ra_native".to_string());
+    }
+    let source = if trimmed.starts_with("RaLint(") {
+        "ra_lint"
+    } else if trimmed.starts_with("RustcHardError(") {
+        "rustc_error"
+    } else if trimmed.starts_with("RustcLint(") {
+        "rustc_lint"
+    } else if trimmed.starts_with("Clippy(") {
+        "clippy"
+    } else if trimmed.starts_with("SyntaxError") {
+        "syntax_error"
+    } else if trimmed.starts_with('E')
+        && trimmed.len() == 5
+        && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return (trimmed.to_string(), "rustc_error".to_string());
+    } else {
+        "ra_native"
+    };
+    if let Some(first_quote) = trimmed.find('"')
+        && let Some(rest) = trimmed.get(first_quote + 1..)
+        && let Some(second_quote) = rest.find('"')
+    {
+        let inner = &rest[..second_quote];
+        let code = if source == "clippy" && !inner.starts_with("clippy::") {
+            format!("clippy::{inner}")
+        } else {
+            inner.to_string()
+        };
+        return (code, source.to_string());
+    }
+    let variant = trimmed
+        .split('(')
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    (variant, source.to_string())
+}
+
+/// Return true if a MIR type string represents a lock or borrow guard (`REQ-RUST-256.1 B`).
+pub fn is_guard_type_name(ty: &str) -> bool {
+    let t = ty.trim();
+    if t.is_empty() {
+        return false;
+    }
+    const GUARD_TOKENS: &[&str] = &[
+        "MutexGuard",
+        "RwLockReadGuard",
+        "RwLockWriteGuard",
+        "MappedMutexGuard",
+        "MappedRwLockReadGuard",
+        "MappedRwLockWriteGuard",
+        "OwnedMutexGuard",
+        "OwnedRwLockReadGuard",
+        "OwnedRwLockWriteGuard",
+        "ReentrantMutexGuard",
+        "Ref<",
+        "RefMut<",
+        "SemaphorePermit",
+        "OwnedSemaphorePermit",
+    ];
+    if GUARD_TOKENS.iter().any(|tok| t.contains(tok)) {
+        return true;
+    }
+    t.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|ident| ident.ends_with("Guard") && ident.len() > "Guard".len())
+}
+
+/// Classify a MIR drop target type into `"guard"`, `"resource"`, or `"plain"` (`REQ-RUST-256.1 B`).
+pub fn classify_drop_significance(ty: &str) -> &'static str {
+    let t = ty.trim();
+    if is_guard_type_name(t) {
+        return "guard";
+    }
+    if t.is_empty() || t == "unresolved_local" || t == "unknown" {
+        return "resource";
+    }
+    const RESOURCE_TOKENS: &[&str] = &[
+        "File",
+        "TcpStream",
+        "TcpListener",
+        "UdpSocket",
+        "UnixStream",
+        "JoinHandle",
+        "Child",
+        "Sender",
+        "Receiver",
+        "UnboundedSender",
+        "UnboundedReceiver",
+        "Oneshot",
+        "Connection",
+        "Transaction",
+        "EnteredSpan",
+        "Entered",
+    ];
+    if RESOURCE_TOKENS.iter().any(|tok| t.contains(tok)) {
+        return "resource";
+    }
+    const PLAIN_PREFIXES: &[&str] = &[
+        "alloc::vec::Vec<",
+        "std::vec::Vec<",
+        "Vec<",
+        "alloc::string::String",
+        "std::string::String",
+        "String",
+        "alloc::boxed::Box<",
+        "std::boxed::Box<",
+        "Box<",
+        "core::option::Option<",
+        "std::option::Option<",
+        "Option<",
+        "core::result::Result<",
+        "std::result::Result<",
+        "Result<",
+        "alloc::collections::",
+        "std::collections::",
+        "alloc::sync::Arc<",
+        "std::sync::Arc<",
+        "alloc::rc::Rc<",
+        "std::rc::Rc<",
+        "alloc::borrow::Cow<",
+        "std::borrow::Cow<",
+        "std::path::PathBuf",
+        "std::ffi::OsString",
+        "std::ffi::CString",
+    ];
+    if PLAIN_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return "plain";
+    }
+    if matches!(
+        t,
+        "()" | "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    ) {
+        return "plain";
+    }
+    "resource"
+}
+
+/// Normalize fixed array lengths (`[u8; 32]` -> `[u8; N]`) and impl ordinals (`{impl#107}` -> `{impl#*}`)
+/// for server-side MIR hazard aggregation (`REQ-RUST-256.1 C`).
+pub fn normalize_mir_target_for_grouping(target: &str) -> String {
+    let bytes = target.as_bytes();
+    let mut out = String::with_capacity(target.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if target[i..].starts_with("; ") {
+            out.push_str("; ");
+            i += 2;
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > start && i < bytes.len() && bytes[i] == b']' {
+                out.push('N');
+            } else {
+                out.push_str(&target[start..i]);
+            }
+            continue;
+        }
+        if target[i..].starts_with("{impl#") {
+            out.push_str("{impl#");
+            i += 6;
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > start && i < bytes.len() && bytes[i] == b'}' {
+                out.push('*');
+            } else {
+                out.push_str(&target[start..i]);
+            }
+            continue;
+        }
+        if let Some(ch) = target[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse an `inactive_code` diagnostic message into `(atom_kind, feature_name, polarity)` (`REQ-RUST-257.1 B`).
+/// Polarity is `"needs_enabled"` when the message states `is disabled` and `"needs_disabled"` when `is enabled`.
+pub fn parse_cfg_inactive_message(message: &str) -> Option<(String, Option<String>, String)> {
+    let lower = message.to_ascii_lowercase();
+    let polarity = if lower.contains("is disabled") {
+        "needs_enabled"
+    } else if lower.contains("is enabled") {
+        "needs_disabled"
+    } else {
+        return None;
+    };
+    if let Some(pos) = message.find("feature = \"") {
+        let rest = &message[pos + "feature = \"".len()..];
+        if let Some(end) = rest.find('"') {
+            let feat = rest[..end].trim();
+            if !feat.is_empty() {
+                return Some((
+                    "feature".to_string(),
+                    Some(feat.to_string()),
+                    polarity.to_string(),
+                ));
+            }
+        }
+    }
+    if lower.contains("test is ") || lower.contains("cfg(test)") {
+        return Some(("test".to_string(), None, polarity.to_string()));
+    }
+    if lower.contains("doc is ") || lower.contains("cfg(doc)") {
+        return Some(("doc".to_string(), None, polarity.to_string()));
+    }
+    if lower.contains("target_") {
+        return Some(("target".to_string(), None, polarity.to_string()));
+    }
+    Some(("other".to_string(), None, polarity.to_string()))
 }

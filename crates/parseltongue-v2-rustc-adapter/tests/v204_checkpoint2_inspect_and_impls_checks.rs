@@ -132,6 +132,7 @@ gen_impls!();
         def_line: Some(1),
         ref_count: 2,
         evidence_source: "rust_analyzer_lsif".into(),
+        origin: "workspace".into(),
     }];
 
     // Edges: line 10 inside inherent impl FastCodec (8..12), line 16 inside impl Codec for FastCodec (14..18),
@@ -318,6 +319,10 @@ fn test_inspect_span_join_and_exact_ranking() {
             inherited_default_methods: Vec::new(),
             default_methods_status: V2DefaultMethodsStatus::NotApplicable,
             evidence_source: "rustc_thir_verified".into(),
+            impl_def_path: None,
+            impl_generics: String::new(),
+            where_clause: String::new(),
+            is_blanket: false,
         },
         V2TraitImplRecord {
             trait_name: "Codec".into(),
@@ -331,6 +336,10 @@ fn test_inspect_span_join_and_exact_ranking() {
             inherited_default_methods: vec!["is_compact".into()],
             default_methods_status: V2DefaultMethodsStatus::Enumerated,
             evidence_source: "rustc_thir_verified".into(),
+            impl_def_path: None,
+            impl_generics: String::new(),
+            where_clause: String::new(),
+            is_blanket: false,
         },
     ]);
     store.set_ra_diagnostics(vec![V2RaDiagnosticRecord {
@@ -341,6 +350,8 @@ fn test_inspect_span_join_and_exact_ranking() {
         col_start: 9,
         severity: V2RaDiagnosticSeverity::Error,
         code: "E0382".into(),
+        code_source: "rustc_error".into(),
+        severity_rank: 1,
         message: "use of moved value".into(),
         evidence_source: "rustc".into(),
     }]);
@@ -415,6 +426,9 @@ fn test_inspect_file_returns_cfg_hint() {
         ra_diagnostics_status: "ok".into(),
         manifest_mtime_ns: 0,
         inactive_code_files_json: "[\"src/bin/server.rs\"]".into(),
+        target_coverage_json: "[]".into(),
+        effective_features_json: "[]".into(),
+        include_tests: false,
     });
     store.set_ra_diagnostics(vec![V2RaDiagnosticRecord {
         crate_name: "mini_redis".into(),
@@ -424,6 +438,8 @@ fn test_inspect_file_returns_cfg_hint() {
         col_start: 1,
         severity: V2RaDiagnosticSeverity::WeakWarning,
         code: "inactive_code".into(),
+        code_source: "ra_lint".into(),
+        severity_rank: 3,
         message: "code is inactive due to #[cfg] directives".into(),
         evidence_source: "rust_analyzer".into(),
     }]);
@@ -487,6 +503,9 @@ fn test_inspect_scopes_cfg_and_features() {
         manifest_mtime_ns: 0,
         inactive_code_files_json:
             "[\"src/target.rs\",\"src/unrelated_a.rs\",\"src/unrelated_b.rs\"]".into(),
+        target_coverage_json: "[]".into(),
+        effective_features_json: "[]".into(),
+        include_tests: false,
     });
     store.set_ra_diagnostics(vec![
         V2RaDiagnosticRecord {
@@ -497,6 +516,8 @@ fn test_inspect_scopes_cfg_and_features() {
             col_start: 1,
             severity: V2RaDiagnosticSeverity::WeakWarning,
             code: "inactive_code".into(),
+            code_source: "ra_lint".into(),
+            severity_rank: 3,
             message: "code is inactive due to #[cfg] directives".into(),
             evidence_source: "rust_analyzer".into(),
         },
@@ -508,6 +529,8 @@ fn test_inspect_scopes_cfg_and_features() {
             col_start: 1,
             severity: V2RaDiagnosticSeverity::Warning,
             code: "dead_code".into(),
+            code_source: "rustc_lint".into(),
+            severity_rank: 2,
             message: "unused function".into(),
             evidence_source: "rustc".into(),
         },

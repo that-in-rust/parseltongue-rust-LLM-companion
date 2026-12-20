@@ -982,6 +982,11 @@ pub fn parse_lsif_semantic_enrichment(
             });
         }
 
+        let origin = if def_file.is_some() {
+            "workspace".to_string()
+        } else {
+            "dependency".to_string()
+        };
         symbols.push(V2RaSymbolRecord {
             symbol_id,
             symbol_short,
@@ -992,6 +997,7 @@ pub fn parse_lsif_semantic_enrichment(
             def_line,
             ref_count,
             evidence_source: "ra_lsif".to_string(),
+            origin,
         });
     }
 
@@ -1160,14 +1166,18 @@ fn parse_diag_header_line(line: &str, workspace_root: &Path) -> Option<V2RaDiagn
     let (line_start, col_start) = parse_line_col_pair(start_lc_str)?;
     let (line_end, _) = parse_line_col_pair(&end_lc_str)?;
 
+    let severity = V2RaDiagnosticSeverity::parse_label(sev_str);
+    let (code, code_source) = parseltongue_core_row_types::parse_ra_diagnostic_code(code_str);
     Some(V2RaDiagnosticRecord {
         crate_name: crate_name.trim().to_string(),
         file_path: normalize_diag_file_path(raw_file, workspace_root),
         line_start,
         line_end,
         col_start,
-        severity: V2RaDiagnosticSeverity::parse_label(sev_str),
-        code: code_str.to_string(),
+        severity,
+        code,
+        code_source,
+        severity_rank: severity.severity_rank(),
         message: msg_head.trim().to_string(),
         evidence_source: parseltongue_core_row_types::EVIDENCE_SOURCE_RUST_ANALYZER.to_string(),
     })

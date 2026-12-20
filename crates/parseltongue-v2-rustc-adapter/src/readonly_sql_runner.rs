@@ -469,6 +469,9 @@ pub fn read_snapshot_index_metadata(
                 ra_diagnostics_status,
                 manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
                 inactive_code_files_json,
+                target_coverage_json: "[]".to_string(),
+                effective_features_json: "[]".to_string(),
+                include_tests: false,
             })
         })
         .map_err(|e| V2StoreQueryError::IoFailure {
@@ -1041,6 +1044,10 @@ pub fn extract_thir_trait_impls(edges: &[V2SemanticEdgeRecord]) -> Vec<V2TraitIm
                     inherited_default_methods: Vec::new(),
                     default_methods_status: V2DefaultMethodsStatus::NotApplicable,
                     evidence_source: "rustc_thir_verified".to_string(),
+                    impl_def_path: None,
+                    impl_generics: String::new(),
+                    where_clause: String::new(),
+                    is_blanket: false,
                 }
             },
         )
@@ -1157,6 +1164,10 @@ pub fn materialize_workspace_trait_impls(
                 inherited_default_methods,
                 default_methods_status,
                 evidence_source: "ra_lsif_source_scan".to_string(),
+                impl_def_path: None,
+                impl_generics: String::new(),
+                where_clause: String::new(),
+                is_blanket: false,
             });
         }
     }
@@ -1207,6 +1218,10 @@ pub fn materialize_workspace_trait_impls(
             inherited_default_methods: Vec::new(),
             default_methods_status: V2DefaultMethodsStatus::NotApplicable,
             evidence_source: "rustc_thir_macro_impl".to_string(),
+            impl_def_path: Some(impl_id),
+            impl_generics: String::new(),
+            where_clause: String::new(),
+            is_blanket: false,
         });
     }
 
@@ -1901,6 +1916,10 @@ pub fn merge_zero_call_macro_impls(
             inherited_default_methods: Vec::new(),
             default_methods_status: V2DefaultMethodsStatus::NotApplicable,
             evidence_source: "rustc_thir_macro_impl".to_string(),
+            impl_def_path: Some(impl_id),
+            impl_generics: String::new(),
+            where_clause: String::new(),
+            is_blanket: false,
         });
     }
 }
@@ -1956,4 +1975,147 @@ pub fn build_cli_guidance_payload(
         sop_reminder: "Run `parseltongue sop` (or invoke the `parseltongue-rust-navigation` skill; install via `parseltongue sop --install`) for the full 6-table workflow.".to_string(),
         example_queries,
     }
+}
+
+/// Shared options for v2.1.0 focused query verbs and bounded `inspect` (`REQ-RUST-253.1`).
+#[derive(Clone, Debug)]
+pub struct V2QueryOptions {
+    pub file_filter: Option<String>,
+    pub limit: usize,
+    pub include_deps: bool,
+    pub full: bool,
+    pub sections: Option<Vec<String>>,
+    pub max_bytes: usize,
+    pub kind_filter: Option<String>,
+    pub severity_filter: Option<String>,
+    pub include_inactive: bool,
+}
+
+impl Default for V2QueryOptions {
+    fn default() -> Self {
+        Self {
+            file_filter: None,
+            limit: 5,
+            include_deps: false,
+            full: false,
+            sections: None,
+            max_bytes: 8192,
+            kind_filter: None,
+            severity_filter: None,
+            include_inactive: false,
+        }
+    }
+}
+
+pub fn execute_symbol_defs(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "definitions": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_symbol_callers(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "incoming": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_symbol_callees(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "outgoing": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_symbol_impls(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "trait_impls": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_symbol_hazards(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "mir_hazards": {}, "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_cfg_status_query(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "cfg_status": {} }))
+}
+
+pub fn execute_diagnostics_query(
+    db_path: &Path,
+    workspace_root: &Path,
+    file_query: Option<&str>,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, file_query, opts);
+    Ok(json!({ "diagnostics": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_symbol_refs(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, query, opts);
+    Ok(json!({ "references": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_file_outline(
+    db_path: &Path,
+    workspace_root: &Path,
+    file_query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = (db_path, workspace_root, file_query, opts);
+    Ok(json!({ "file": file_query, "symbols": [], "total": 0, "returned": 0, "truncated": false }))
+}
+
+pub fn execute_unified_symbol_inspect_with_options(
+    db_path: &Path,
+    workspace_root: &Path,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Result<Value, V2StoreQueryError> {
+    execute_unified_symbol_inspect(db_path, workspace_root, query, opts.file_filter.as_deref())
+}
+
+pub fn execute_readonly_sql_json_bounded(
+    db_path: &Path,
+    sql: &str,
+    limit: Option<usize>,
+) -> Result<Value, V2StoreQueryError> {
+    let _ = limit;
+    execute_readonly_sql_json(db_path, sql)
+}
+
+pub fn inspect_database_schema_json(db_path: &Path) -> Result<Value, V2StoreQueryError> {
+    let text = inspect_database_schema_summary(db_path)?;
+    Ok(json!({ "summary": text, "tables": [], "views": [] }))
 }

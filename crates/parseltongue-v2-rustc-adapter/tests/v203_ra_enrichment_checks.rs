@@ -85,6 +85,7 @@ fn test_store_roundtrips_ra_semantic_tables() {
             def_line: None,
             ref_count: 2,
             evidence_source: "ra_lsif".to_string(),
+            origin: "dependency".to_string(),
         }],
         vec![
             V2RaReferenceRecord {
@@ -140,6 +141,7 @@ fn test_lookup_returns_ra_trait_references() {
             def_line: None,
             ref_count: 2,
             evidence_source: "ra_lsif".to_string(),
+            origin: "dependency".to_string(),
         }],
         vec![
             V2RaReferenceRecord {
