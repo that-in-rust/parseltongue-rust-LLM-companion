@@ -1306,8 +1306,8 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
         name: "callees",
         positional: "<SYMBOL>",
         positional_required: true,
-        flags: &["--file", "--limit"],
-        summary: "Outgoing compiler-resolved call edges",
+        flags: &["--file", "--limit", "--internal-only"],
+        summary: "Outgoing compiler-resolved call edges (--internal-only filters stdlib/external)",
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Impls,
@@ -1445,6 +1445,7 @@ fn parse_focused_verb_args(
             "--include-deps" => opts.include_deps = true,
             "--full" => opts.full = true,
             "--include-inactive" => opts.include_inactive = true,
+            "--internal-only" => opts.internal_only = true,
             valued => {
                 let value = take_flag_value(args, i, valued)?;
                 match valued {
@@ -1518,12 +1519,31 @@ fn focused_response_is_empty(verb: FocusedVerb, response: &Value) -> bool {
         {
             false
         }
+        FocusedVerb::Outline
+            if response.get("file_active").and_then(Value::as_bool) == Some(false) =>
+        {
+            false
+        }
+        FocusedVerb::Callees
+            if response
+                .get("filtered_external_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0 =>
+        {
+            false
+        }
         FocusedVerb::Cfg
             if response
                 .get("cfg_status")
                 .and_then(|s| s.get("file_active"))
                 .and_then(Value::as_bool)
-                == Some(false) =>
+                == Some(false)
+                || response
+                    .get("cfg_status")
+                    .and_then(|s| s.get("cfg_gates"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|g| !g.is_empty()) =>
         {
             false
         }

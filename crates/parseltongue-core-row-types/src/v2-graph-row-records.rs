@@ -1014,6 +1014,309 @@ pub fn scan_source_for_feature_cfgs(source: &str, feature: &str) -> Vec<CfgFeatu
     sites
 }
 
+/// Extract the trait or type name from a MIR callee target such as `<T as hex::FromHex>::from_hex`
+/// or `hex[fc23]::FromHex::from_hex` (`REQ-RUST-261.1 A`).
+/// Returns `None` for plain free functions or stdlib targets (`core`, `alloc`, `std`).
+pub fn extract_trait_from_callee_target(target: &str) -> Option<String> {
+    let clean = strip_crate_disambiguator(target);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_stdlib_root = |path: &str| {
+        let root = path.split("::").next().unwrap_or_default().trim();
+        matches!(root, "core" | "alloc" | "std" | "proc_macro" | "test")
+    };
+    // Case 1: `<SelfTy as path::Trait<Args>>::method`
+    if let Some(after_as) = trimmed.strip_prefix('<').and_then(|s| s.split_once(" as ")) {
+        let trait_part = after_as
+            .1
+            .split_once(">::")
+            .map(|(t, _)| t)
+            .unwrap_or(after_as.1)
+            .trim();
+        if is_stdlib_root(trait_part) {
+            return None;
+        }
+        let no_generics = trait_part.split('<').next().unwrap_or(trait_part).trim();
+        let short = no_generics
+            .rsplit("::")
+            .next()
+            .unwrap_or(no_generics)
+            .trim();
+        return short
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_uppercase())
+            .map(|_| short.to_string());
+    }
+    // Case 2: `crate::mod::Trait::method` (strip generic args before splitting)
+    if is_stdlib_root(trimmed) {
+        return None;
+    }
+    let no_generics = trimmed.split('<').next().unwrap_or(trimmed).trim();
+    let segments: Vec<&str> = no_generics.split("::").collect();
+    if segments.len() >= 2 {
+        let penultimate = segments[segments.len() - 2].trim();
+        if penultimate
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return Some(penultimate.to_string());
+        }
+    }
+    None
+}
+
+/// Complete `#[cfg(...)]` gate record for per-file cfg maps (`REQ-RUST-262.1 A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgGateSite {
+    pub line_start: usize,
+    pub attr: String,
+    pub item_preview: String,
+    pub gate_kind: String,
+    pub positive_features: Vec<String>,
+    pub negated_features: Vec<String>,
+    pub is_any_combinator: bool,
+}
+
+/// Scan a Rust source file for every `#[cfg(...)]` / `#![cfg(...)]` attribute (`REQ-RUST-262.1 A`).
+pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
+    let lines: Vec<&str> = source.lines().collect();
+    collect_attr_blocks(&lines)
+        .into_iter()
+        .filter_map(|(start_line, end_line, attr)| {
+            let inner = extract_cfg_attr_inner(&attr)?;
+            let atoms = parse_cfg_feature_atoms(inner);
+            let positive_features: Vec<String> = atoms
+                .iter()
+                .filter(|(_, pos)| *pos)
+                .map(|(f, _)| f.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let negated_features: Vec<String> = atoms
+                .iter()
+                .filter(|(_, pos)| !*pos)
+                .map(|(f, _)| f.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let inner_trimmed = inner.trim();
+            let gate_kind = if !positive_features.is_empty() || !negated_features.is_empty() {
+                "feature"
+            } else if inner_trimmed == "test"
+                || inner_trimmed.contains("test,")
+                || inner_trimmed.contains("(test)")
+                || inner_trimmed.contains(", test")
+            {
+                "test"
+            } else if inner_trimmed.contains("target_")
+                || inner_trimmed.contains("unix")
+                || inner_trimmed.contains("windows")
+            {
+                "target"
+            } else {
+                "other"
+            };
+            let is_any_combinator = inner_trimmed.starts_with("any(");
+            let item_preview = lines
+                .iter()
+                .skip(end_line)
+                .map(|l| l.trim())
+                .find(|t| {
+                    !t.is_empty()
+                        && !t.starts_with("//")
+                        && !t.starts_with("#[")
+                        && !t.starts_with("#![")
+                })
+                .map(|t| t.chars().take(120).collect())
+                .unwrap_or_default();
+            Some(CfgGateSite {
+                line_start: start_line,
+                attr,
+                item_preview,
+                gate_kind: gate_kind.to_string(),
+                positive_features,
+                negated_features,
+                is_any_combinator,
+            })
+        })
+        .collect()
+}
+
+/// Evaluate whether a `CfgGateSite` is active given the set of enabled Cargo features (`REQ-RUST-262.1 B`).
+/// Returns `None` for non-feature predicates (`test`, `target_*`, `other`) rather than guessing.
+pub fn evaluate_cfg_gate_active(
+    site: &CfgGateSite,
+    enabled_features: &std::collections::BTreeSet<String>,
+) -> Option<bool> {
+    if site.gate_kind != "feature" {
+        return None;
+    }
+    let pos_ok = site
+        .positive_features
+        .iter()
+        .map(|f| enabled_features.contains(f));
+    let neg_ok = site
+        .negated_features
+        .iter()
+        .map(|f| !enabled_features.contains(f));
+    let mut results = pos_ok.chain(neg_ok);
+    if site.is_any_combinator {
+        Some(results.any(|b| b))
+    } else {
+        Some(results.all(|b| b))
+    }
+}
+
+/// Return `true` when a MIR callee target belongs to Rust stdlib (`core`/`alloc`/`std`/`proc_macro`/`test`)
+/// or an external crate outside `workspace_crates` (`REQ-RUST-263.1 A`).
+pub fn is_external_or_stdlib_target(
+    target: &str,
+    workspace_crates: &std::collections::BTreeSet<String>,
+) -> bool {
+    let clean = strip_crate_disambiguator(target);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let effective_path = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.split_once(" as "))
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(trimmed);
+    let Some((first_seg, _)) = effective_path.split_once("::") else {
+        return false;
+    };
+    let crate_root = first_seg
+        .trim_start_matches('&')
+        .trim_start_matches('*')
+        .trim_start_matches('<')
+        .split('<')
+        .next()
+        .unwrap_or(first_seg)
+        .trim();
+    if matches!(crate_root, "core" | "alloc" | "std" | "proc_macro" | "test") {
+        return true;
+    }
+    if matches!(crate_root, "crate" | "self" | "super")
+        || crate_root.is_empty()
+        || crate_root
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return false;
+    }
+    !workspace_crates.is_empty() && !workspace_crates.contains(&crate_root.replace('-', "_"))
+}
+
+/// Renaming `pub use ... as Alias` or `pub type Alias = ...` declaration (`REQ-RUST-263.1 B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceAliasRecord {
+    pub alias: String,
+    pub target_path: String,
+    pub target_short: String,
+    pub alias_kind: String,
+    pub line_start: usize,
+}
+
+/// Extract renaming `pub use ... as Alias;` and `pub type Alias = Target;` declarations from a Rust
+/// source file using a pure functional iterator pipeline (`REQ-RUST-263.1 B`).
+pub fn extract_source_reexport_aliases(source: &str) -> Vec<SourceAliasRecord> {
+    let is_ident =
+        |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    source
+        .lines()
+        .enumerate()
+        .flat_map(|(idx, raw_line)| {
+            let line_start = idx + 1;
+            let trimmed = raw_line.split("//").next().unwrap_or_default().trim();
+            let mut found = Vec::new();
+            // `pub use foo::Bar as Baz;` or `pub use foo::{A as B, C as D};`
+            if let Some(rest) = trimmed
+                .strip_prefix("pub use ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) use "))
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                if let Some((prefix, group)) = rest.split_once('{') {
+                    let prefix = prefix.trim().trim_end_matches("::");
+                    let inner = group.trim_end_matches('}');
+                    for item in inner.split(',') {
+                        if let Some((lhs, rhs)) = item.trim().split_once(" as ") {
+                            let target_seg = lhs.trim();
+                            let alias = rhs.trim();
+                            if is_ident(alias) && !target_seg.is_empty() {
+                                let target_path = if prefix.is_empty() {
+                                    target_seg.to_string()
+                                } else {
+                                    format!("{prefix}::{target_seg}")
+                                };
+                                let target_short = target_path
+                                    .rsplit("::")
+                                    .next()
+                                    .unwrap_or(&target_path)
+                                    .to_string();
+                                found.push(SourceAliasRecord {
+                                    alias: alias.to_string(),
+                                    target_path,
+                                    target_short,
+                                    alias_kind: "pub_use_rename".to_string(),
+                                    line_start,
+                                });
+                            }
+                        }
+                    }
+                } else if let Some((lhs, rhs)) = rest.split_once(" as ") {
+                    let target_path = lhs.trim().to_string();
+                    let alias = rhs.trim();
+                    if is_ident(alias) && !target_path.is_empty() {
+                        let target_short = target_path
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&target_path)
+                            .to_string();
+                        found.push(SourceAliasRecord {
+                            alias: alias.to_string(),
+                            target_path,
+                            target_short,
+                            alias_kind: "pub_use_rename".to_string(),
+                            line_start,
+                        });
+                    }
+                }
+            }
+            // `pub type Alias<T> = path::Target<T>;`
+            if let Some(rest) = trimmed
+                .strip_prefix("pub type ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) type "))
+                .and_then(|s| s.strip_suffix(';'))
+                && let Some((lhs, rhs)) = rest.split_once('=')
+            {
+                let alias = lhs.split('<').next().unwrap_or(lhs).trim();
+                let target_clean = rhs.split('<').next().unwrap_or(rhs).trim();
+                let target_short = target_clean
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(target_clean)
+                    .trim();
+                if is_ident(alias) && is_ident(target_short) && alias != target_short {
+                    found.push(SourceAliasRecord {
+                        alias: alias.to_string(),
+                        target_path: target_clean.to_string(),
+                        target_short: target_short.to_string(),
+                        alias_kind: "type_alias".to_string(),
+                        line_start,
+                    });
+                }
+            }
+            found
+        })
+        .collect()
+}
+
 /// Parse an `inactive_code` diagnostic message into `(atom_kind, feature_name, polarity)` (`REQ-RUST-257.1 B`).
 /// Polarity is `"needs_enabled"` when the message states `is disabled` and `"needs_disabled"` when `is enabled`.
 pub fn parse_cfg_inactive_message(message: &str) -> Option<(String, Option<String>, String)> {
