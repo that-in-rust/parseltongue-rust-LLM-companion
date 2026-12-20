@@ -561,6 +561,10 @@ pub fn parse_lsif_callable_overlay_edges(
         let Some(sym) = symbol_name else {
             continue;
         };
+        let sym = strip_ra_trailing_path_separator(&sym).to_string();
+        if sym.is_empty() {
+            continue;
+        }
         callable_targets.insert(rs_id, sym.clone());
 
         if let Some(&refres_id) = rs_to_refres.get(&rs_id)
@@ -676,11 +680,423 @@ fn compute_utf8_byte_range(lines: &[String], lc: [u32; 4]) -> Option<[u64; 2]> {
     (byte_end >= byte_start).then_some([byte_start, byte_end])
 }
 
-fn parse_hover_signature_metadata(hover_markdown: &str) -> (String, String, String, String) {
+/// Strip trailing `::` separators (and surrounding whitespace) from a symbol id, module path,
+/// or closure owner such as `krate::f::{{closure#0}}::` (`REQ-RUST-255.1 C`).
+pub fn strip_ra_trailing_path_separator(raw: &str) -> &str {
+    let mut out = raw.trim();
+    while let Some(stripped) = out.strip_suffix("::") {
+        out = stripped.trim_end();
+    }
+    if out.chars().all(|c| c == ':') {
+        ""
+    } else {
+        out
+    }
+}
+
+/// Classify a `v2_ra_symbols` row as `workspace` | `sysroot` | `dependency` (`REQ-RUST-255.1 D`).
+///
+/// A workspace-relative `def_file` always wins. Otherwise the crate root of `symbol_id` or
+/// `module_path` decides between the Rust sysroot crates and third-party dependencies.
+pub fn classify_ra_symbol_origin(
+    def_file: Option<&str>,
+    symbol_id: &str,
+    module_path: &str,
+) -> &'static str {
+    if def_file.is_some_and(is_workspace_relative_def_file) {
+        return "workspace";
+    }
+    if has_sysroot_crate_root(symbol_id) || has_sysroot_crate_root(module_path) {
+        "sysroot"
+    } else {
+        "dependency"
+    }
+}
+
+fn is_workspace_relative_def_file(path: &str) -> bool {
+    let p = path.trim().replace('\\', "/");
+    let is_windows_absolute = p.as_bytes().get(1) == Some(&b':');
+    !(p.is_empty()
+        || p.starts_with('/')
+        || is_windows_absolute
+        || p.starts_with(".cargo/")
+        || p.starts_with(".rustup/")
+        || p.contains("/.cargo/")
+        || p.contains("/.rustup/")
+        || p.contains("/registry/src/")
+        || p.starts_with("registry/src/"))
+}
+
+fn has_sysroot_crate_root(path: &str) -> bool {
+    let root = path.trim().split("::").next().unwrap_or("").trim();
+    matches!(root, "core" | "alloc" | "std" | "proc_macro" | "test")
+}
+
+/// What the caller knows about the LSIF moniker attached to a hover's result set.
+#[derive(Clone, Copy)]
+enum RaMonikerContext<'a> {
+    /// Hover-only inference: moniker presence was not checked.
+    Unchecked,
+    /// The result set has no moniker: a local binding, generic parameter, or builtin.
+    Absent,
+    /// The result set has this moniker: a nameable (exported or imported) item.
+    Present(&'a str),
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn leading_ident(s: &str) -> &str {
+    let s = s.strip_prefix("r#").unwrap_or(s);
+    let end = s.find(|c: char| !is_ident_char(c)).unwrap_or(s.len());
+    &s[..end]
+}
+
+fn starts_uppercase(ident: &str) -> bool {
+    ident.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// Strip `kw` plus at least one following whitespace character.
+fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(kw)?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
+/// Split a path on `::` at bracket depth 0, so `impl::Vec<a::B>::len` yields 3 segments.
+fn split_path_segments_depth_aware(path: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes = path.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' | b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => {
+                out.push(path[start..i].trim());
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(path[start..].trim());
+    out
+}
+
+/// Skip a balanced leading `<...>` generic list (treating `->` as a non-bracket).
+fn skip_leading_generics(s: &str) -> &str {
+    if !s.starts_with('<') {
+        return s;
+    }
+    let mut depth = 0i32;
+    let mut prev = '\0';
+    for (idx, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if prev != '-' => {
+                depth -= 1;
+                if depth == 0 {
+                    return s[idx + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    ""
+}
+
+/// Short name for a type expression: `&'a mut a::b::Vec<u8>` -> `Vec`, `[T]` -> `T`.
+fn type_short_name(ty: &str) -> String {
+    let mut t = ty.trim();
+    loop {
+        let before = t;
+        t = t.trim_start_matches(['&', '*', '(', '[']).trim_start();
+        for kw in ["mut", "const", "dyn"] {
+            if let Some(rest) = strip_keyword(t, kw) {
+                t = rest;
+            }
+        }
+        if t.starts_with('\'') {
+            let lifetime_len = 1 + leading_ident(&t[1..]).len();
+            t = t[lifetime_len..].trim_start();
+        }
+        if t == before {
+            break;
+        }
+    }
+    let head_end = t
+        .find(['<', ' ', ',', ';', ')', ']', '{'])
+        .unwrap_or(t.len());
+    let head = &t[..head_end];
+    leading_ident(head.rsplit("::").next().unwrap_or(head)).to_string()
+}
+
+/// Find ` for ` at bracket depth 0 and return `(trait_part, self_type_part)`.
+fn split_impl_for(header: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut prev = '\0';
+    for (idx, c) in header.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' if prev == '-' => {}
+            '>' | ')' | ']' => depth -= 1,
+            ' ' if depth == 0 && header[idx..].starts_with(" for ") => {
+                return Some((header[..idx].trim(), header[idx + 5..].trim()));
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    None
+}
+
+fn impl_self_type_ident(after_impl: &str) -> String {
+    let header = skip_leading_generics(after_impl.trim_start());
+    let header = header.split(" where ").next().unwrap_or(header);
+    let header = header.trim_end_matches('{').trim();
+    let self_ty = split_impl_for(header).map_or(header, |(_, ty)| ty);
+    type_short_name(self_ty)
+}
+
+/// True when a `fn` signature (text after the `fn` keyword) takes a `self` receiver.
+fn fn_has_self_receiver(after_fn: &str) -> bool {
+    let mut depth = 0i32;
+    let mut prev = '\0';
+    let mut params: Option<&str> = None;
+    for (idx, c) in after_fn.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if prev != '-' => depth -= 1,
+            '(' if depth <= 0 => {
+                params = Some(&after_fn[idx + 1..]);
+                break;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    let Some(params) = params else {
+        return false;
+    };
+    let mut first = params.trim_start();
+    loop {
+        let before = first;
+        first = first.trim_start_matches('&').trim_start();
+        if first.starts_with('\'') {
+            let lifetime_len = 1 + leading_ident(&first[1..]).len();
+            first = first[lifetime_len..].trim_start();
+        }
+        if let Some(rest) = strip_keyword(first, "mut") {
+            first = rest;
+        }
+        if first == before {
+            break;
+        }
+    }
+    first
+        .strip_prefix("self")
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_ident_char(c)))
+}
+
+/// Context-free classification of one hover signature line.
+struct RaSigLineShape {
+    kind: &'static str,
+    ident: String,
+    has_visibility: bool,
+    has_initializer: bool,
+}
+
+fn strip_visibility(line: &str) -> (&str, bool) {
+    let Some(rest) = line.strip_prefix("pub") else {
+        return (line, false);
+    };
+    if let Some(after_paren) = rest.strip_prefix('(') {
+        return match after_paren.find(')') {
+            Some(close) => (after_paren[close + 1..].trim_start(), true),
+            None => (line, false),
+        };
+    }
+    if rest.starts_with(char::is_whitespace) {
+        (rest.trim_start(), true)
+    } else {
+        (line, false)
+    }
+}
+
+fn strip_item_qualifiers(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        for kw in ["default", "async", "unsafe", "safe", "auto", "gen"] {
+            if let Some(rest) = strip_keyword(s, kw) {
+                s = rest;
+            }
+        }
+        if let Some(rest) = strip_keyword(s, "extern")
+            && !rest.starts_with("crate")
+        {
+            // `extern "C" fn` / `extern fn`
+            s = match rest.strip_prefix('"') {
+                Some(abi) => abi.find('"').map_or(rest, |q| abi[q + 1..].trim_start()),
+                None => rest,
+            };
+        }
+        if let Some(rest) = strip_keyword(s, "const")
+            && ["fn", "unsafe", "async", "extern"]
+                .iter()
+                .any(|kw| strip_keyword(rest, kw).is_some())
+        {
+            s = rest;
+        }
+        if s == before {
+            return s;
+        }
+    }
+}
+
+fn classify_sig_line_shape(line: &str) -> RaSigLineShape {
+    let shape = |kind: &'static str, ident: &str, has_visibility: bool| RaSigLineShape {
+        kind,
+        ident: ident.to_string(),
+        has_visibility,
+        has_initializer: false,
+    };
+    let trimmed = line.trim();
+    if let Some(after_tick) = trimmed.strip_prefix('\'') {
+        let name = leading_ident(after_tick);
+        if !name.is_empty() {
+            return shape("lifetime", &format!("'{name}"), false);
+        }
+    }
+    if let Some(after_let) = strip_keyword(trimmed, "let") {
+        let binding = strip_keyword(after_let, "mut").unwrap_or(after_let);
+        return shape("value", leading_ident(binding), false);
+    }
+
+    let (after_vis, has_visibility) = strip_visibility(trimmed);
+    let s = strip_item_qualifiers(after_vis);
+
+    if let Some(after_impl) = s.strip_prefix("impl")
+        && after_impl
+            .chars()
+            .next()
+            .is_none_or(|c| c == '<' || c.is_whitespace())
+    {
+        return shape("impl", &impl_self_type_ident(after_impl), has_visibility);
+    }
+    if let Some(rest) = strip_keyword(s, "fn") {
+        let ident = leading_ident(rest);
+        if !ident.is_empty() {
+            let kind = if fn_has_self_receiver(rest) {
+                "method"
+            } else {
+                "function"
+            };
+            return shape(kind, ident, has_visibility);
+        }
+    }
+    if let Some(rest) = strip_keyword(s, "extern").and_then(|r| strip_keyword(r, "crate")) {
+        return shape("extern_crate", leading_ident(rest), has_visibility);
+    }
+    if let Some(rest) = strip_keyword(s, "use") {
+        let path = rest.trim_end_matches(';').trim();
+        let name = match path.rsplit_once(" as ") {
+            Some((_, alias)) => alias.trim(),
+            None => path.rsplit("::").next().unwrap_or(path).trim(),
+        };
+        return shape("use", leading_ident(name), has_visibility);
+    }
+    if let Some(rest) = strip_keyword(s, "static") {
+        let rest = strip_keyword(rest, "mut").unwrap_or(rest);
+        return shape("static", leading_ident(rest), has_visibility);
+    }
+    if let Some(rest) = strip_keyword(s, "const") {
+        let ident = leading_ident(rest);
+        if !ident.is_empty() {
+            return RaSigLineShape {
+                kind: "const",
+                ident: ident.to_string(),
+                has_visibility,
+                has_initializer: rest.contains('='),
+            };
+        }
+    }
+    for (kw, kind) in [
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("union", "union"),
+        ("trait", "trait"),
+        ("type", "type_alias"),
+        ("mod", "module"),
+        ("macro_rules!", "macro"),
+        ("macro", "macro"),
+    ] {
+        if let Some(rest) = strip_keyword(s, kw) {
+            let ident = leading_ident(rest);
+            if !ident.is_empty() {
+                return shape(kind, ident, has_visibility);
+            }
+        }
+    }
+
+    // Keyword-less shapes: `name: Type`, `T: Bound`, `Variant`, `Variant(u8)`, `Enum::Variant`.
+    let binding = strip_keyword(s, "mut").unwrap_or(s);
+    let ident = leading_ident(binding);
+    if ident.is_empty() {
+        return shape("unknown", "", has_visibility);
+    }
+    let after_ident = binding[binding.find(ident).unwrap_or(0) + ident.len()..].trim_start();
+    if after_ident.starts_with("::") {
+        let segments = split_path_segments_depth_aware(binding);
+        let last = leading_ident(segments.last().copied().unwrap_or(""));
+        return if starts_uppercase(last) {
+            shape("enum_variant", last, has_visibility)
+        } else {
+            shape("unknown", "", has_visibility)
+        };
+    }
+    if after_ident.starts_with(':') {
+        let kind = if !has_visibility && starts_uppercase(ident) {
+            "type_param"
+        } else {
+            "field"
+        };
+        return shape(kind, ident, has_visibility);
+    }
+    let is_variant_tail = after_ident.is_empty() || after_ident.starts_with(['(', '{', '=', ',']);
+    if is_variant_tail && starts_uppercase(ident) {
+        return shape("enum_variant", ident, has_visibility);
+    }
+    shape("unknown", "", has_visibility)
+}
+
+/// Infer `(symbol_kind, identifier)` from a single hover signature line (`REQ-RUST-255.1 C`).
+///
+/// Kinds: `impl`, `function`, `method`, `struct`, `enum`, `union`, `trait`, `type_alias`,
+/// `const`, `static`, `macro`, `module`, `extern_crate`, `use`, `lifetime`, `type_param`,
+/// `enum_variant`, `field`, `value`, and `unknown` for unparseable text (never empty).
+pub fn extract_kind_and_ident_from_sig(line: &str) -> (String, String) {
+    let shape = classify_sig_line_shape(line);
+    (shape.kind.to_string(), shape.ident)
+}
+
+/// Extract the rust code fences from the hover header (text before the first `---` docs rule).
+fn hover_header_rust_blocks(hover_markdown: &str) -> Vec<String> {
+    let header = hover_markdown
+        .split("\n---")
+        .next()
+        .unwrap_or(hover_markdown);
     let mut blocks: Vec<String> = Vec::new();
     let mut in_rust = false;
-    let mut current = Vec::new();
-    for line in hover_markdown.lines() {
+    let mut current: Vec<&str> = Vec::new();
+    for line in header.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("```rust") {
             in_rust = true;
@@ -695,58 +1111,154 @@ fn parse_hover_signature_metadata(hover_markdown: &str) -> (String, String, Stri
             current.push(line.trim_end());
         }
     }
+    blocks
+}
 
-    let (module_path, signature) = match blocks.len() {
+/// Unindented signature lines that can start an item (skips attributes, comments, `where`).
+fn top_level_signature_lines(signature: &str) -> Vec<&str> {
+    signature
+        .lines()
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with(char::is_whitespace)
+                && !l.starts_with("//")
+                && !l.starts_with("#[")
+                && !l.starts_with("#![")
+                && !l.starts_with(['{', '}'])
+                && *l != "where"
+        })
+        .collect()
+}
+
+fn is_member_kind(kind: &str) -> bool {
+    matches!(kind, "function" | "method" | "const" | "type_alias")
+}
+
+/// Parse hover markdown into `(module_path, symbol_kind, symbol_short, signature)` without
+/// moniker knowledge. Prefer [`parse_hover_signature_metadata_with_moniker`] when the LSIF
+/// moniker (or its absence) is known.
+pub fn parse_hover_signature_metadata(hover_markdown: &str) -> (String, String, String, String) {
+    infer_hover_symbol_metadata(hover_markdown, RaMonikerContext::Unchecked)
+}
+
+/// Parse hover markdown into `(module_path, symbol_kind, symbol_short, signature)` using the
+/// result set's LSIF moniker (`REQ-RUST-255.1 C`).
+///
+/// `Some(moniker)` selects the signature line matching the moniker's target segment and emits
+/// `impl` for impl monikers (`krate::impl::Vec<u8>::FromHex`) with a synthesized `impl ...`
+/// signature instead of the self type's struct hover. `None` means the result set has no
+/// moniker, i.e. a local binding (`value`), generic parameter (`type_param`), or lifetime.
+pub fn parse_hover_signature_metadata_with_moniker(
+    hover_markdown: &str,
+    moniker: Option<&str>,
+) -> (String, String, String, String) {
+    let context = match moniker.map(strip_ra_trailing_path_separator) {
+        Some(m) if !m.is_empty() => RaMonikerContext::Present(m),
+        _ => RaMonikerContext::Absent,
+    };
+    infer_hover_symbol_metadata(hover_markdown, context)
+}
+
+fn infer_hover_symbol_metadata(
+    hover_markdown: &str,
+    context: RaMonikerContext<'_>,
+) -> (String, String, String, String) {
+    let blocks = hover_header_rust_blocks(hover_markdown);
+    let (raw_module_path, signature) = match blocks.len() {
         0 => (String::new(), hover_markdown.trim().to_string()),
         1 => (String::new(), blocks[0].clone()),
         _ => (blocks[0].clone(), blocks[1].clone()),
     };
+    let module_path = strip_ra_trailing_path_separator(&raw_module_path).to_string();
+    let module_segments = split_path_segments_depth_aware(&module_path);
+    let owner_is_type = starts_uppercase(module_segments.last().copied().unwrap_or(""));
 
-    let first_line = signature.lines().next().unwrap_or("").trim();
-    let (symbol_kind, symbol_short) = extract_kind_and_ident_from_sig(first_line);
-    (module_path, symbol_kind, symbol_short, signature)
-}
+    let lines = top_level_signature_lines(&signature);
+    let shapes: Vec<RaSigLineShape> = lines.iter().map(|l| classify_sig_line_shape(l)).collect();
+    let container_idx = shapes
+        .first()
+        .filter(|s| matches!(s.kind, "impl" | "trait"))
+        .map(|_| 0usize);
 
-fn extract_kind_and_ident_from_sig(line: &str) -> (String, String) {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let keywords = [
-        ("trait", "trait"),
-        ("struct", "struct"),
-        ("enum", "enum"),
-        ("type", "type"),
-        ("fn", "fn"),
-        ("const", "const"),
-        ("static", "static"),
-        ("mod", "mod"),
-        ("macro_rules!", "macro"),
-        ("union", "union"),
-    ];
-    for (idx, tok) in tokens.iter().enumerate() {
-        for (kw, kind) in keywords {
-            if *tok == kw
-                && let Some(next_tok) = tokens.get(idx + 1)
-            {
-                let ident: String = next_tok
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !ident.is_empty() {
-                    return (kind.to_string(), ident);
-                }
+    let moniker_segments = match context {
+        RaMonikerContext::Present(m) => split_path_segments_depth_aware(m),
+        _ => Vec::new(),
+    };
+    let impl_idx = moniker_segments.iter().position(|s| *s == "impl");
+    let target = moniker_segments.last().map(|s| leading_ident(s));
+
+    // Select the signature line describing the symbol itself.
+    let matched_idx = target
+        .filter(|t| !t.is_empty())
+        .and_then(|t| shapes.iter().rposition(|s| s.ident == t));
+    let member_after_container_idx = container_idx.and_then(|_| {
+        shapes
+            .iter()
+            .skip(1)
+            .position(|s| is_member_kind(s.kind))
+            .map(|p| p + 1)
+    });
+    let selected_idx = matched_idx
+        .or(member_after_container_idx)
+        .or(if shapes.is_empty() { None } else { Some(0) });
+    let Some(selected_idx) = selected_idx else {
+        return (module_path, "unknown".to_string(), String::new(), signature);
+    };
+    let shape = &shapes[selected_idx];
+    let has_container = container_idx.is_some_and(|c| c < selected_idx);
+
+    // An impl block's own result set hovers as the self type; its moniker ends at the self
+    // type (inherent) or trait (trait impl) segment and never matches a member line.
+    let is_impl_member = |impl_pos: usize| {
+        matched_idx.is_some()
+            && is_member_kind(shape.kind)
+            && moniker_segments.len() >= impl_pos + 3
+    };
+    if let Some(impl_pos) = impl_idx
+        && !is_impl_member(impl_pos)
+        && shape.kind != "impl"
+    {
+        let after_impl = &moniker_segments[impl_pos + 1..];
+        let self_ty = after_impl.first().copied().unwrap_or("");
+        let impl_signature = match after_impl.get(1) {
+            Some(trait_name) if !self_ty.is_empty() => format!("impl {trait_name} for {self_ty}"),
+            _ if !self_ty.is_empty() => format!("impl {self_ty}"),
+            _ => "impl".to_string(),
+        };
+        let mut short = type_short_name(self_ty);
+        if short.is_empty() {
+            short.clone_from(&shape.ident);
+        }
+        if short.is_empty() {
+            short = "impl".to_string();
+        }
+        return (module_path, "impl".to_string(), short, impl_signature);
+    }
+
+    let is_local = matches!(context, RaMonikerContext::Absent);
+    let is_named = matches!(context, RaMonikerContext::Present(_));
+    let kind: &str = match shape.kind {
+        "function" if has_container || impl_idx.is_some() || owner_is_type => "method",
+        "const" if !shape.has_initializer && !shape.has_visibility => {
+            // `const N: usize` generic parameter vs an item-level `const`.
+            if is_local || (!is_named && module_path.is_empty()) {
+                "type_param"
+            } else {
+                "const"
             }
         }
-    }
-    if let Some((lhs, _)) = line.split_once(':') {
-        let ident = lhs
-            .split_whitespace()
-            .last()
-            .unwrap_or("")
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        if !ident.is_empty() {
-            return ("field".to_string(), ident.to_string());
-        }
-    }
-    ("unknown".to_string(), String::new())
+        "field" if shape.has_visibility || is_named => "field",
+        "field" if is_local || module_path.is_empty() => "value",
+        "type_param" if is_named => "field",
+        "enum_variant" if is_local || (!is_named && module_path.is_empty()) => "type_param",
+        other => other,
+    };
+    (
+        module_path,
+        kind.to_string(),
+        shape.ident.clone(),
+        signature,
+    )
 }
 
 fn strip_workspace_relative_uri(uri: &str, workspace_root: &Path) -> Option<String> {
@@ -902,12 +1414,13 @@ pub fn parse_lsif_semantic_enrichment(
         let Some(hover_md) = rs_hover.get(&rs).and_then(|hid| hover_by_id.get(hid)) else {
             continue;
         };
-        let (module_path, symbol_kind, mut symbol_short, signature) =
-            parse_hover_signature_metadata(hover_md);
         let moniker = rs_moniker
             .get(&rs)
             .and_then(|mid| moniker_by_id.get(mid))
-            .cloned();
+            .map(|m| strip_ra_trailing_path_separator(m).to_string())
+            .filter(|m| !m.is_empty());
+        let (module_path, symbol_kind, mut symbol_short, signature) =
+            parse_hover_signature_metadata_with_moniker(hover_md, moniker.as_deref());
         if symbol_short.is_empty()
             && let Some(ref mon) = moniker
         {
@@ -982,11 +1495,8 @@ pub fn parse_lsif_semantic_enrichment(
             });
         }
 
-        let origin = if def_file.is_some() {
-            "workspace".to_string()
-        } else {
-            "dependency".to_string()
-        };
+        let origin =
+            classify_ra_symbol_origin(def_file.as_deref(), &symbol_id, &module_path).to_string();
         symbols.push(V2RaSymbolRecord {
             symbol_id,
             symbol_short,
@@ -1151,8 +1661,32 @@ fn normalize_diag_file_path(raw_path: &str, workspace_root: &Path) -> String {
     raw_path.trim().replace('\\', "/")
 }
 
-fn parse_diag_header_line(line: &str, workspace_root: &Path) -> Option<V2RaDiagnosticRecord> {
-    let rest = line.strip_prefix("at crate ")?;
+/// Normalize the raw `{severity:?} {code:?}` code text of a rust-analyzer diagnostic header
+/// into clean `(code, code_source)` (`REQ-RUST-257.1 A`).
+fn normalize_ra_diag_code(sev_label: &str, raw_code: &str) -> (String, String) {
+    let raw = raw_code.trim();
+    // Codeless diagnostics must not repeat the severity word as their code.
+    let raw = if raw.eq_ignore_ascii_case(sev_label.trim()) {
+        ""
+    } else {
+        raw
+    };
+    let (code, code_source) = parseltongue_core_row_types::parse_ra_diagnostic_code(raw);
+    if code_source == "syntax_error" {
+        return ("syntax_error".to_string(), code_source);
+    }
+    (code, code_source)
+}
+
+/// Parse one `rust-analyzer diagnostics` header line
+/// (`at crate C, file F: Severity Code from LineCol {..} to LineCol {..}: message`) into a
+/// normalized 1-based record (`REQ-RUST-257.1 A`). Returns `None` for non-header lines.
+///
+/// `RaLint("inactive_code", WeakWarning)` becomes `code = "inactive_code"`,
+/// `code_source = "ra_lint"`; unrecognized severity labels are preserved as
+/// [`V2RaDiagnosticSeverity::Unknown`] rather than silently mapped to `Hint`.
+pub fn parse_ra_diagnostic_line(line: &str, workspace_root: &Path) -> Option<V2RaDiagnosticRecord> {
+    let rest = line.trim_start().strip_prefix("at crate ")?;
     let (crate_name, after_crate) = rest.split_once(", file ")?;
     let (raw_file, after_file) = after_crate.split_once(": ")?;
     let (sev_and_code, after_from) = after_file.split_once(" from ")?;
@@ -1167,7 +1701,7 @@ fn parse_diag_header_line(line: &str, workspace_root: &Path) -> Option<V2RaDiagn
     let (line_end, _) = parse_line_col_pair(&end_lc_str)?;
 
     let severity = V2RaDiagnosticSeverity::parse_label(sev_str);
-    let (code, code_source) = parseltongue_core_row_types::parse_ra_diagnostic_code(code_str);
+    let (code, code_source) = normalize_ra_diag_code(sev_str, code_str);
     Some(V2RaDiagnosticRecord {
         crate_name: crate_name.trim().to_string(),
         file_path: normalize_diag_file_path(raw_file, workspace_root),
@@ -1190,7 +1724,7 @@ pub fn parse_ra_diagnostics_output(
 ) -> Vec<V2RaDiagnosticRecord> {
     let mut records: Vec<V2RaDiagnosticRecord> = Vec::new();
     for line in stdout.lines() {
-        if let Some(rec) = parse_diag_header_line(line, workspace_root) {
+        if let Some(rec) = parse_ra_diagnostic_line(line, workspace_root) {
             records.push(rec);
         } else if !line.trim().is_empty()
             && let Some(last) = records.last_mut()
@@ -1203,13 +1737,19 @@ pub fn parse_ra_diagnostics_output(
             last.message.push_str(line.trim());
         }
     }
+    // Deterministic order: (severity_rank, file_path, line_start, col_start, code), with the
+    // remaining fields as tie-breakers so input order never leaks into the output.
     records.sort_by(|a, b| {
-        a.file_path
-            .cmp(&b.file_path)
+        a.severity_rank
+            .cmp(&b.severity_rank)
+            .then_with(|| a.file_path.cmp(&b.file_path))
             .then_with(|| a.line_start.cmp(&b.line_start))
             .then_with(|| a.col_start.cmp(&b.col_start))
-            .then_with(|| a.severity.cmp(&b.severity))
             .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.code_source.cmp(&b.code_source))
+            .then_with(|| a.line_end.cmp(&b.line_end))
+            .then_with(|| a.crate_name.cmp(&b.crate_name))
+            .then_with(|| a.message.cmp(&b.message))
     });
     records.dedup();
     records
