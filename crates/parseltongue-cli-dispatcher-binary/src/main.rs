@@ -13,12 +13,15 @@ use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
 };
 use parseltongue_v2_rustc_adapter::{
-    RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, VendorTool,
-    build_cli_guidance_payload, collect_workspace_rs_files, compute_manifest_max_mtime_ns,
-    compute_workspace_file_stamp, evaluate_reindex_cooldown_gate,
-    evaluate_workspace_metadata_freshness, execute_ranked_symbol_lookup, execute_readonly_sql_json,
-    execute_trait_impl_audit, execute_unified_symbol_inspect, extract_workspace_ra_diagnostics,
-    filter_workspace_only_edges, inspect_database_schema_summary, is_pure_reexport_barrel_file,
+    RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, V2QueryOptions,
+    VendorTool, build_cli_guidance_payload, collect_workspace_rs_files,
+    compute_manifest_max_mtime_ns, compute_workspace_file_stamp, evaluate_reindex_cooldown_gate,
+    evaluate_workspace_metadata_freshness, execute_cfg_status_query, execute_diagnostics_query,
+    execute_file_outline, execute_ranked_symbol_lookup, execute_readonly_sql_json_bounded,
+    execute_symbol_callees, execute_symbol_callers, execute_symbol_defs, execute_symbol_hazards,
+    execute_symbol_impls, execute_symbol_refs, execute_unified_symbol_inspect_with_options,
+    extract_workspace_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
+    inspect_database_schema_summary, is_pure_reexport_barrel_file,
     materialize_workspace_trait_impls, merge_zero_call_macro_impls, read_current_rustc_version,
     read_optional_git_revision, read_snapshot_index_metadata, read_workspace_index_config,
     resolve_effective_cooldown_secs, resolve_vendor_binary, resolve_vendor_binary_detailed,
@@ -35,35 +38,145 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
 const SOP_COMMAND: &str = "parseltongue sop";
 
-fn write_json_response(mut response: Value) {
-    response["agent_sop"] = Value::from(SOP_COMMAND);
+/// Placeholder the adapter falls back to when no symbol hint is available; never shown to agents.
+const GUIDANCE_PLACEHOLDER_SYMBOL: &str = "MyType";
+/// Default row cap for focused query verbs (`0` = unbounded).
+const DEFAULT_FOCUSED_VERB_LIMIT: usize = 20;
+/// Default row cap for `parseltongue sql` (`0` = unbounded).
+const DEFAULT_SQL_ROW_LIMIT: usize = 50;
+
+/// Serialize a response verbatim. Guidance (`agent_sop`, `sop_reminder`, `example_queries`)
+/// is attached only by `attach_cli_guidance` under the quiet hints policy (`REQ-RUST-253.1` D).
+fn write_json_response(response: Value) {
     let _ = writeln!(io::stdout(), "{response}");
 }
+
+/// Quiet hints policy for read-only query commands (`REQ-RUST-253.1` D).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HintsMode {
+    /// Emit guidance only when the result is empty.
+    OnEmpty,
+    /// `--hints`: always emit guidance.
+    Always,
+    /// `--no-hints` or `PARSELTONGUE_HINTS=0`: never emit guidance.
+    Never,
+}
+
+fn hints_disabled_by_env() -> bool {
+    std::env::var("PARSELTONGUE_HINTS").is_ok_and(|v| v.trim() == "0")
+}
+
+fn resolve_hints_mode(
+    hints_flag: bool,
+    no_hints_flag: bool,
+    env_disabled: bool,
+) -> Result<HintsMode, String> {
+    if hints_flag && no_hints_flag {
+        return Err("--hints and --no-hints are mutually exclusive".to_string());
+    }
+    Ok(if no_hints_flag || env_disabled {
+        HintsMode::Never
+    } else if hints_flag {
+        HintsMode::Always
+    } else {
+        HintsMode::OnEmpty
+    })
+}
+
+fn should_emit_query_guidance(mode: HintsMode, result_is_empty: bool) -> bool {
+    match mode {
+        HintsMode::Always => true,
+        HintsMode::Never => false,
+        HintsMode::OnEmpty => result_is_empty,
+    }
+}
+
+/// True when a JSON value holds at least one list row anywhere inside it.
+fn json_contains_any_rows(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => map.values().any(json_contains_any_rows),
+        _ => false,
+    }
+}
+
+/// Empty-result detection for capped-list responses: `{total}` / `{total_rows, row_count}`
+/// envelopes win; otherwise the response is empty when none of `section_keys` holds a row.
+fn query_response_is_empty(response: &Value, section_keys: &[&str]) -> bool {
+    for count_key in ["total", "total_rows", "row_count"] {
+        if let Some(count) = response.get(count_key).and_then(Value::as_u64) {
+            return count == 0;
+        }
+    }
+    !section_keys
+        .iter()
+        .any(|key| response.get(*key).is_some_and(json_contains_any_rows))
+}
+
+const INSPECT_SECTION_KEYS: [&str; 7] = [
+    "definitions",
+    "trait_impls",
+    "calls",
+    "mir_hazards",
+    "diagnostics",
+    "outline",
+    "symbols",
+];
 
 fn usage_text() -> String {
     format!(
         "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
 Usage:
-  parseltongue index [DIR] [--features F1,F2] [--all-features] [--package PKG] [--cooldown-secs 300] [--force] [--no-hints]
-                                                Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <DIR>/.parseltongue/graph.duckdb
-  parseltongue reindex [DIR] [FLAGS...]         Manual immediate rebuild (bypasses cooldown)
-  parseltongue config [--cooldown-secs N] [DIR] Show or persist per-repo index settings in <DIR>/.parseltongue/config.json (default cooldown: 300s)
-  parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR]
-                                                One-shot offline context card (defs, verified/structural impls, calls, MIR hazards, cfg, diagnostics)
-  parseltongue cbm <TOOL> <ARGS...>             Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
-  parseltongue schema [DIR]                     Print DuckDB tables, columns, and enum values
-  parseltongue sql \"<QUERY>\" [DIR]              Execute read-only SQL against <DIR>/.parseltongue/graph.duckdb
-  parseltongue sop                              Read the embedded agent guide and worked CLI examples
+  parseltongue index [WORKSPACE] [--features F1,F2] [--all-features] [--package PKG] [--tests | --no-tests | --all-targets]
+                     [--cooldown-secs 300] [--force] [--no-hints]
+      Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <WORKSPACE>/.parseltongue/graph.duckdb
+      --tests        also index lib-test and integration-test targets (default for a single-package
+                     workspace or when --package is given; multi-crate workspaces default to --no-tests)
+      --no-tests     index lib/bin targets only
+      --all-targets  --tests plus bench targets
+  parseltongue reindex [WORKSPACE] [FLAGS...]
+      Manual immediate clean rebuild (bypasses cooldown; same flags as index)
+  parseltongue config [--cooldown-secs N] [WORKSPACE]
+      Show or persist per-repo index settings in <WORKSPACE>/.parseltongue/config.json (default cooldown: 300s)
+
+Focused read-only queries (one section each, JSON with {{total, returned, truncated}}; --limit default {focused_limit}, 0 = unbounded):
+{focused_verbs}  parseltongue lookup <SYMBOL> ...
+      Compatibility alias for `def` (also accepts the legacy --line N hint)
+
+Summary card, SQL, and schema:
+  parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag,outline] [--limit N]
+                       [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]
+      Compact context card: --limit per section (default 5, 0 = unbounded), --max-bytes (default 8192),
+      --workspace-only (default) hides dependency rows, --full lifts the per-section caps
+  parseltongue sql \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]
+      Read-only SQL against <WORKSPACE>/.parseltongue/graph.duckdb; --limit default {sql_limit} (0 = unbounded),
+      JSON reports {{row_count, total_rows, truncated}}; tsv prints a header line plus tab-separated rows
+  parseltongue schema [--json] [--hints | --no-hints] [WORKSPACE]
+      Print DuckDB tables, views, columns, and enum values (text card, or JSON with --json)
+
+Companion tools:
+  parseltongue cbm <TOOL> <ARGS...>
+      Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
+  parseltongue sop [--install [--repo [DIR] | --global]]
+      Read the embedded agent guide and worked CLI examples, or install it as an agent skill
 
 Flags:
   --help, -h       Show this help
   --version, -V    Show Parseltongue and companion tool versions
   --licenses       Show third-party license attributions
+  --hints          Always attach sop_reminder / example_queries / agent_sop to a query response
+  --no-hints       Never attach guidance (same as PARSELTONGUE_HINTS=0)
+
+Hints policy: guidance is attached to index/reindex output and to empty query results only;
+non-empty query responses stay quiet unless --hints is passed. WORKSPACE defaults to `.`.
 
 Exit codes: 0 ok | 1 unrecovered build/tool failure | 2 malformed CLI/SQL | 3 not found | 4 DB/IO error
 ",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        focused_limit = DEFAULT_FOCUSED_VERB_LIMIT,
+        sql_limit = DEFAULT_SQL_ROW_LIMIT,
+        focused_verbs = focused_verbs_usage_block(),
     )
 }
 
@@ -148,9 +261,23 @@ fn run_cbm_index_step(workspace_root: &Path) -> (bool, Option<String>) {
     }
 }
 
+/// Pick a real indexed symbol for example queries so guidance never shows a placeholder.
+fn load_snapshot_symbol_hint(db_path: &Path) -> Option<String> {
+    let doc = execute_readonly_sql_json_bounded(
+        db_path,
+        "SELECT owner_short FROM v2_call_edges WHERE owner_short <> '' ORDER BY file_path, line_start, owner_short LIMIT 1",
+        Some(1),
+    )
+    .ok()?;
+    doc["rows"][0]["owner_short"].as_str().map(str::to_string)
+}
+
+/// Attach `agent_sop`, `sop_reminder`, and `example_queries`. Callers decide *whether* guidance
+/// is due (index/reindex, empty results, `--hints`); `no_hints` is the hard off switch.
 fn attach_cli_guidance(
     payload: &mut Value,
     no_hints: bool,
+    db_path: &Path,
     available_features: &[String],
     inactive_code_files: &[String],
     symbol_hint: Option<&str>,
@@ -159,12 +286,24 @@ fn attach_cli_guidance(
     if no_hints {
         return;
     }
-    let guidance = build_cli_guidance_payload(
+    let snapshot_symbol = match symbol_hint {
+        Some(_) => None,
+        None => load_snapshot_symbol_hint(db_path),
+    };
+    let effective_symbol = symbol_hint.or(snapshot_symbol.as_deref());
+    let mut guidance = build_cli_guidance_payload(
         available_features,
         inactive_code_files,
-        symbol_hint,
+        effective_symbol,
         file_hint,
     );
+    if effective_symbol.is_none() {
+        // No real symbol to anchor on: drop placeholder-based examples instead of printing them.
+        guidance
+            .example_queries
+            .retain(|q| !q.contains(GUIDANCE_PLACEHOLDER_SYMBOL));
+    }
+    payload["agent_sop"] = Value::from(SOP_COMMAND);
     payload["sop_reminder"] = Value::from(guidance.sop_reminder);
     payload["example_queries"] = json!(guidance.example_queries);
 }
@@ -225,6 +364,31 @@ struct ParsedIndexArgs {
     ra_timeout_secs: u64,
     cooldown_secs: Option<u64>,
     no_hints: bool,
+    target_selection: IndexTargetSelection,
+}
+
+/// Explicit `--tests` / `--no-tests` / `--all-targets` request (`REQ-RUST-254.1` B).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IndexTargetSelection {
+    tests: bool,
+    no_tests: bool,
+    all_targets: bool,
+}
+
+/// Conservative `include_tests` default: explicit flags win; otherwise test targets are indexed
+/// only for single-package workspaces or when `--package` narrows the build.
+fn resolve_include_tests_default(
+    selection: IndexTargetSelection,
+    has_explicit_package: bool,
+    workspace_package_count: usize,
+) -> bool {
+    if selection.tests || selection.all_targets {
+        true
+    } else if selection.no_tests {
+        false
+    } else {
+        has_explicit_package || workspace_package_count <= 1
+    }
 }
 
 fn derive_cbm_project_name(workspace_root: &Path) -> String {
@@ -246,9 +410,22 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
     let mut ra_timeout_secs: u64 = 60;
     let mut cooldown_secs: Option<u64> = None;
     let mut no_hints = false;
+    let mut target_selection = IndexTargetSelection::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--tests" => {
+                target_selection.tests = true;
+                i += 1;
+            }
+            "--no-tests" => {
+                target_selection.no_tests = true;
+                i += 1;
+            }
+            "--all-targets" => {
+                target_selection.all_targets = true;
+                i += 1;
+            }
             "--features" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err("missing value for --features".to_string());
@@ -311,6 +488,9 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
             }
         }
     }
+    if target_selection.no_tests && (target_selection.tests || target_selection.all_targets) {
+        return Err("--no-tests cannot be combined with --tests or --all-targets".to_string());
+    }
     Ok(ParsedIndexArgs {
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         features,
@@ -320,6 +500,7 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
         ra_timeout_secs,
         cooldown_secs,
         no_hints,
+        target_selection,
     })
 }
 
@@ -353,7 +534,8 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let persisted_config = read_workspace_index_config(&workspace_root).ok().flatten();
     let cooldown_secs =
         resolve_effective_cooldown_secs(parsed.cooldown_secs, persisted_config.as_ref());
-    let no_hints = parsed.no_hints;
+    let no_hints = parsed.no_hints || hints_disabled_by_env();
+    let target_selection = parsed.target_selection;
     if !workspace_root.exists() {
         let _ = writeln!(
             io::stderr(),
@@ -421,6 +603,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             attach_cli_guidance(
                 &mut payload,
                 no_hints,
+                &output_path,
                 &available_features,
                 &inactive,
                 None,
@@ -464,6 +647,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             attach_cli_guidance(
                 &mut payload,
                 no_hints,
+                &output_path,
                 &available_features,
                 &inactive,
                 None,
@@ -487,6 +671,19 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     };
     let targets = discovery.targets;
     let targets_skipped = discovery.skipped;
+    // Track 1 target discovery consumes `include_tests` / `all_targets`; this command resolves and
+    // persists the selection so the snapshot records what was requested.
+    let workspace_package_count = targets
+        .iter()
+        .filter_map(|spec| spec.package_name.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let include_tests = resolve_include_tests_default(
+        target_selection,
+        !packages.is_empty(),
+        workspace_package_count,
+    );
+    let all_targets = target_selection.all_targets;
 
     let had_existing_snapshot = output_path.exists();
     let mut store = if !clean_reindex && had_existing_snapshot {
@@ -805,7 +1002,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 inactive_code_files_json: inactive_code_files_json.clone(),
                 target_coverage_json: "[]".to_string(),
                 effective_features_json: "[]".to_string(),
-                include_tests: false,
+                include_tests,
             });
         } else if targets_prior_preserved > 0 {
             store.mark_index_metadata_stale(&features_csv);
@@ -843,6 +1040,8 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         "features": features_csv,
         "available_features": available_features,
         "indexed_packages": packages,
+        "include_tests": include_tests,
+        "all_targets": all_targets,
         "inactive_code_files": inactive_code_files,
         "dropped_stale_feature_shards": dropped_stale_feature_shards,
         "rustc_diagnostics_indexed": rustc_diagnostics_indexed,
@@ -880,6 +1079,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     attach_cli_guidance(
         &mut payload,
         no_hints,
+        &output_path,
         &available_features,
         &inactive_code_files,
         None,
@@ -949,299 +1149,821 @@ fn map_store_error_exit_code(err: &V2StoreQueryError) -> ExitCode {
     }
 }
 
-fn run_schema_command(args: &[String]) -> ExitCode {
-    if args.len() > 1 {
-        let _ = writeln!(io::stderr(), "usage: parseltongue schema [DIR]");
-        return ExitCode::from(2);
+/// Split `[--hints] [--no-hints]` handling shared by every read-only query command.
+#[derive(Default)]
+struct HintFlags {
+    hints: bool,
+    no_hints: bool,
+}
+
+impl HintFlags {
+    /// Consume `--hints` / `--no-hints`; returns `true` when `arg` was one of them.
+    fn consume(&mut self, arg: &str) -> bool {
+        match arg {
+            "--hints" => self.hints = true,
+            "--no-hints" => self.no_hints = true,
+            _ => return false,
+        }
+        true
     }
-    let dir = args
-        .first()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+
+    fn resolve(&self) -> Result<HintsMode, String> {
+        resolve_hints_mode(self.hints, self.no_hints, hints_disabled_by_env())
+    }
+}
+
+fn take_flag_value<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(idx + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_count_flag(value: &str, flag: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {flag} value (must be a non-negative integer): {value}"))
+}
+
+fn parse_choice_flag(value: &str, flag: &str, allowed: &[&str]) -> Result<String, String> {
+    if allowed.contains(&value) {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "invalid {flag} value `{value}` (expected {})",
+            allowed.join("|")
+        ))
+    }
+}
+
+fn is_file_like_query(query: &str) -> bool {
+    query.ends_with(".rs") || query.contains('/')
+}
+
+/// Attach guidance when the hints policy asks for it, add live freshness, and print the response.
+fn emit_query_response(
+    mut payload: Value,
+    dir: &Path,
+    db_path: &Path,
+    hints: HintsMode,
+    result_is_empty: bool,
+    symbol_hint: Option<&str>,
+    file_hint: Option<&str>,
+) -> ExitCode {
+    if payload.is_object() && payload.get("freshness").is_none() {
+        payload["freshness"] = Value::from(compute_live_freshness_label(dir, db_path));
+    }
+    if payload.is_object() && should_emit_query_guidance(hints, result_is_empty) {
+        let (avail, inactive) = load_snapshot_guidance_context(db_path);
+        attach_cli_guidance(
+            &mut payload,
+            false,
+            db_path,
+            &avail,
+            &inactive,
+            symbol_hint,
+            file_hint,
+        );
+    }
+    write_json_response(payload);
+    ExitCode::SUCCESS
+}
+
+fn report_query_error(err: &V2StoreQueryError) -> ExitCode {
+    let _ = writeln!(io::stderr(), "{err}");
+    map_store_error_exit_code(err)
+}
+
+const HAZARD_KIND_CHOICES: [&str; 5] = ["try", "drop", "guard", "vtable", "slice"];
+const DIAG_SEVERITY_CHOICES: [&str; 4] = ["error", "warning", "weak_warning", "hint"];
+const INSPECT_SECTION_CHOICES: [&str; 7] = [
+    "defs", "impls", "calls", "hazards", "cfg", "diag", "outline",
+];
+
+/// The focused single-section query verbs (`REQ-RUST-253.1` A).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FocusedVerb {
+    Def,
+    Lookup,
+    Callers,
+    Callees,
+    Impls,
+    Hazards,
+    Cfg,
+    Diag,
+    Refs,
+    Outline,
+}
+
+struct FocusedVerbSpec {
+    verb: FocusedVerb,
+    name: &'static str,
+    positional: &'static str,
+    positional_required: bool,
+    /// Verb-specific flags accepted in addition to `--hints` / `--no-hints`.
+    flags: &'static [&'static str],
+    summary: &'static str,
+}
+
+const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
+    FocusedVerbSpec {
+        verb: FocusedVerb::Def,
+        name: "def",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--include-deps", "--limit"],
+        summary: "Definitions of a symbol (workspace-only unless --include-deps)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Callers,
+        name: "callers",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--limit"],
+        summary: "Incoming compiler-resolved call edges (trait/type queries resolve member methods)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Callees,
+        name: "callees",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--limit"],
+        summary: "Outgoing compiler-resolved call edges",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Impls,
+        name: "impls",
+        positional: "<TRAIT_OR_TYPE>",
+        positional_required: true,
+        flags: &["--file", "--limit", "--full"],
+        summary: "Trait, inherent, and macro-expanded impls (--full adds method lists)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Hazards,
+        name: "hazards",
+        positional: "<SYMBOL_OR_FILE>",
+        positional_required: true,
+        flags: &["--file", "--kind", "--limit", "--full"],
+        summary: "Level-2 MIR hazards: implicit `?`, drops, live guards, vtable unsizing, slice ops",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Cfg,
+        name: "cfg",
+        positional: "<SYMBOL_OR_FILE>",
+        positional_required: true,
+        flags: &["--file"],
+        summary: "#[cfg] / feature-gate status for a symbol or file",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Diag,
+        name: "diag",
+        positional: "[FILE]",
+        positional_required: false,
+        flags: &["--severity", "--include-inactive", "--limit"],
+        summary: "rustc + rust-analyzer diagnostics (a lone directory argument is the WORKSPACE)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Refs,
+        name: "refs",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--include-deps", "--limit"],
+        summary: "Reference sites of a symbol",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Outline,
+        name: "outline",
+        positional: "<FILE>",
+        positional_required: true,
+        flags: &["--limit"],
+        summary: "Symbols and line spans of one file (zero call edges)",
+    },
+];
+
+/// `lookup` stays a compatibility alias for `def` and keeps its legacy `--line` hint.
+const LOOKUP_ALIAS_SPEC: FocusedVerbSpec = FocusedVerbSpec {
+    verb: FocusedVerb::Lookup,
+    name: "lookup",
+    positional: "<SYMBOL>",
+    positional_required: true,
+    flags: &["--file", "--include-deps", "--limit", "--line"],
+    summary: "Compatibility alias for `def`",
+};
+
+fn focused_flag_synopsis(flag: &str) -> String {
+    match flag {
+        "--file" => "[--file PATH]".to_string(),
+        "--limit" => "[--limit N]".to_string(),
+        "--line" => "[--line N]".to_string(),
+        "--kind" => format!("[--kind {}]", HAZARD_KIND_CHOICES.join("|")),
+        "--severity" => format!("[--severity {}]", DIAG_SEVERITY_CHOICES.join("|")),
+        boolean => format!("[{boolean}]"),
+    }
+}
+
+fn focused_verb_synopsis(spec: &FocusedVerbSpec) -> String {
+    let flags: Vec<String> = spec
+        .flags
+        .iter()
+        .map(|f| focused_flag_synopsis(f))
+        .collect();
+    format!(
+        "parseltongue {} {} {} [--hints | --no-hints] [WORKSPACE]",
+        spec.name,
+        spec.positional,
+        flags.join(" ")
+    )
+}
+
+fn focused_verbs_usage_block() -> String {
+    let mut out = String::new();
+    for spec in &FOCUSED_VERB_SPECS {
+        out.push_str(&format!(
+            "  {}\n      {}\n",
+            focused_verb_synopsis(spec),
+            spec.summary
+        ));
+    }
+    out
+}
+
+struct ParsedFocusedQuery {
+    query: Option<String>,
+    dir: PathBuf,
+    opts: V2QueryOptions,
+    hints: HintsMode,
+    line_hint: Option<u32>,
+}
+
+fn parse_focused_verb_args(
+    spec: &FocusedVerbSpec,
+    args: &[String],
+) -> Result<ParsedFocusedQuery, String> {
+    let mut opts = V2QueryOptions {
+        limit: DEFAULT_FOCUSED_VERB_LIMIT,
+        ..V2QueryOptions::default()
+    };
+    let mut hint_flags = HintFlags::default();
+    let mut line_hint: Option<u32> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if hint_flags.consume(arg) {
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            positionals.push(arg);
+            i += 1;
+            continue;
+        }
+        if !spec.flags.contains(&arg) {
+            return Err(format!("unknown option for {}: {arg}", spec.name));
+        }
+        match arg {
+            "--include-deps" => opts.include_deps = true,
+            "--full" => opts.full = true,
+            "--include-inactive" => opts.include_inactive = true,
+            valued => {
+                let value = take_flag_value(args, i, valued)?;
+                match valued {
+                    "--file" => opts.file_filter = Some(value.to_string()),
+                    "--limit" => opts.limit = parse_count_flag(value, valued)?,
+                    "--kind" => {
+                        opts.kind_filter =
+                            Some(parse_choice_flag(value, valued, &HAZARD_KIND_CHOICES)?);
+                    }
+                    "--severity" => {
+                        opts.severity_filter =
+                            Some(parse_choice_flag(value, valued, &DIAG_SEVERITY_CHOICES)?);
+                    }
+                    "--line" => {
+                        line_hint = Some(
+                            value
+                                .parse::<u32>()
+                                .map_err(|_| format!("invalid --line number: {value}"))?,
+                        );
+                    }
+                    other => return Err(format!("unknown option for {}: {other}", spec.name)),
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    let hints = hint_flags.resolve()?;
+
+    let (query, dir) = match (spec.positional_required, positionals.as_slice()) {
+        (true, []) => {
+            return Err(format!(
+                "missing {} for {}",
+                spec.positional.trim_matches(['<', '>']),
+                spec.name
+            ));
+        }
+        (false, []) => (None, None),
+        // `diag .` / `diag /path/to/ws`: a lone existing directory is the workspace.
+        (false, [only]) if Path::new(only).is_dir() => (None, Some(*only)),
+        (_, [query]) => (Some(*query), None),
+        (_, [query, dir]) => (Some(*query), Some(*dir)),
+        (_, [_, _, extra, ..]) => {
+            return Err(format!(
+                "unexpected extra argument for {}: {extra}",
+                spec.name
+            ));
+        }
+    };
+    Ok(ParsedFocusedQuery {
+        query: query.map(str::to_string),
+        dir: PathBuf::from(dir.unwrap_or(".")),
+        opts,
+        hints,
+        line_hint,
+    })
+}
+
+fn focused_response_is_empty(verb: FocusedVerb, response: &Value) -> bool {
+    match verb {
+        FocusedVerb::Cfg if response.get("total").is_none() => {
+            response.get("cfg_status").is_none_or(|status| {
+                status.is_null() || status.as_object().is_some_and(serde_json::Map::is_empty)
+            })
+        }
+        _ => query_response_is_empty(
+            response,
+            &[
+                "definitions",
+                "incoming",
+                "outgoing",
+                "trait_impls",
+                "mir_hazards",
+                "diagnostics",
+                "references",
+                "symbols",
+            ],
+        ),
+    }
+}
+
+/// Merge the legacy v2.0.2 ranked-lookup keys (`match_quality`, `rows`, ...) into a `def`
+/// response so existing `lookup` consumers keep working. Returns whether the legacy payload
+/// carried any rows.
+fn merge_legacy_lookup_keys(
+    payload: &mut Value,
+    db_path: &Path,
+    symbol: &str,
+    parsed: &ParsedFocusedQuery,
+) -> bool {
+    let request = V2SymbolLookupRequest {
+        symbol: symbol.to_string(),
+        file_filter: parsed.opts.file_filter.clone(),
+        line_hint: parsed.line_hint,
+        limit: if parsed.opts.limit == 0 {
+            usize::from(u16::MAX)
+        } else {
+            parsed.opts.limit
+        },
+    };
+    let Ok(Value::Object(legacy)) = execute_ranked_symbol_lookup(db_path, &request) else {
+        return false;
+    };
+    let has_rows = legacy
+        .get("rows")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    if let Some(target) = payload.as_object_mut() {
+        for (key, value) in legacy {
+            target.entry(key).or_insert(value);
+        }
+    }
+    has_rows
+}
+
+fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode {
+    let parsed = match parse_focused_verb_args(spec, args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(
+                io::stderr(),
+                "{msg}\nusage: {}",
+                focused_verb_synopsis(spec)
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let dir = parsed.dir.as_path();
+    let db_path = default_db_path(dir);
+    let opts = &parsed.opts;
+    let query = parsed.query.as_deref();
+    let symbol = query.unwrap_or_default();
+    let result = match spec.verb {
+        FocusedVerb::Def | FocusedVerb::Lookup => execute_symbol_defs(&db_path, dir, symbol, opts),
+        FocusedVerb::Callers => execute_symbol_callers(&db_path, dir, symbol, opts),
+        FocusedVerb::Callees => execute_symbol_callees(&db_path, dir, symbol, opts),
+        FocusedVerb::Impls => execute_symbol_impls(&db_path, dir, symbol, opts),
+        FocusedVerb::Hazards => execute_symbol_hazards(&db_path, dir, symbol, opts),
+        FocusedVerb::Cfg => execute_cfg_status_query(&db_path, dir, symbol, opts),
+        FocusedVerb::Diag => execute_diagnostics_query(&db_path, dir, query, opts),
+        FocusedVerb::Refs => execute_symbol_refs(&db_path, dir, symbol, opts),
+        FocusedVerb::Outline => execute_file_outline(&db_path, dir, symbol, opts),
+    };
+    let mut payload = match result {
+        Ok(payload) => payload,
+        Err(err) => return report_query_error(&err),
+    };
+    // The adapter stubs never open the snapshot; a missing dataset must still be exit 3.
+    if !db_path.exists() {
+        return report_query_error(&V2StoreQueryError::DatasetNotFound {
+            detail: format!(
+                "snapshot not found: {} (run `parseltongue index` first)",
+                db_path.display()
+            ),
+        });
+    }
+    let mut result_is_empty = focused_response_is_empty(spec.verb, &payload);
+    if spec.verb == FocusedVerb::Lookup
+        && merge_legacy_lookup_keys(&mut payload, &db_path, symbol, &parsed)
+    {
+        result_is_empty = false;
+    }
+    let (symbol_hint, file_hint) = match query {
+        Some(q) if is_file_like_query(q) => (None, Some(q)),
+        Some(q) => (Some(q), opts.file_filter.as_deref()),
+        None => (None, None),
+    };
+    emit_query_response(
+        payload,
+        dir,
+        &db_path,
+        parsed.hints,
+        result_is_empty,
+        symbol_hint,
+        file_hint,
+    )
+}
+
+fn parse_inspect_sections(csv: &str) -> Result<Vec<String>, String> {
+    let sections: Vec<String> = csv
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sections.is_empty() {
+        return Err(format!(
+            "--sections needs at least one of {}",
+            INSPECT_SECTION_CHOICES.join(",")
+        ));
+    }
+    if let Some(bad) = sections
+        .iter()
+        .find(|s| !INSPECT_SECTION_CHOICES.contains(&s.as_str()))
+    {
+        return Err(format!(
+            "unknown inspect section `{bad}` (expected a CSV of {})",
+            INSPECT_SECTION_CHOICES.join(",")
+        ));
+    }
+    Ok(sections)
+}
+
+const INSPECT_USAGE: &str = "parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections CSV] [--limit N] [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]";
+
+fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
+    let mut opts = V2QueryOptions::default();
+    let mut hint_flags = HintFlags::default();
+    let mut workspace_only_flag = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if hint_flags.consume(arg) {
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--workspace-only" => workspace_only_flag = true,
+            "--include-deps" => opts.include_deps = true,
+            "--full" => opts.full = true,
+            "--file" | "--sections" | "--limit" | "--max-bytes" => {
+                let value = take_flag_value(args, i, arg)?;
+                match arg {
+                    "--file" => opts.file_filter = Some(value.to_string()),
+                    "--sections" => opts.sections = Some(parse_inspect_sections(value)?),
+                    "--limit" => opts.limit = parse_count_flag(value, arg)?,
+                    _ => opts.max_bytes = parse_count_flag(value, arg)?,
+                }
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option for inspect: {flag}"));
+            }
+            positional => positionals.push(positional),
+        }
+        i += 1;
+    }
+    if workspace_only_flag && opts.include_deps {
+        return Err("--workspace-only and --include-deps are mutually exclusive".to_string());
+    }
+    let hints = hint_flags.resolve()?;
+    let (query, dir) = match positionals.as_slice() {
+        [] => return Err("missing symbol or file for inspect".to_string()),
+        [query] => (*query, "."),
+        [query, dir] => (*query, *dir),
+        [_, _, extra, ..] => {
+            return Err(format!("unexpected extra argument for inspect: {extra}"));
+        }
+    };
+    Ok(ParsedFocusedQuery {
+        query: Some(query.to_string()),
+        dir: PathBuf::from(dir),
+        opts,
+        hints,
+        line_hint: None,
+    })
+}
+
+fn run_inspect_command(args: &[String]) -> ExitCode {
+    let parsed = match parse_inspect_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\nusage: {INSPECT_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let dir = parsed.dir.as_path();
+    let db_path = default_db_path(dir);
+    let query = parsed.query.as_deref().unwrap_or_default();
+    match execute_unified_symbol_inspect_with_options(&db_path, dir, query, &parsed.opts) {
+        Ok(card) => {
+            let result_is_empty = !INSPECT_SECTION_KEYS
+                .iter()
+                .any(|key| card.get(*key).is_some_and(json_contains_any_rows));
+            let (symbol_hint, file_hint) = if is_file_like_query(query) {
+                (None, Some(query))
+            } else {
+                (Some(query), parsed.opts.file_filter.as_deref())
+            };
+            emit_query_response(
+                card,
+                dir,
+                &db_path,
+                parsed.hints,
+                result_is_empty,
+                symbol_hint,
+                file_hint,
+            )
+        }
+        Err(err) => report_query_error(&err),
+    }
+}
+
+const SCHEMA_USAGE: &str = "parseltongue schema [--json] [--hints | --no-hints] [WORKSPACE]";
+
+fn run_schema_command(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut hint_flags = HintFlags::default();
+    let mut dir: Option<&str> = None;
+    for arg in args {
+        let arg = arg.as_str();
+        if hint_flags.consume(arg) {
+            continue;
+        }
+        match arg {
+            "--json" => json_mode = true,
+            flag if flag.starts_with('-') => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "unknown option for schema: {flag}\nusage: {SCHEMA_USAGE}"
+                );
+                return ExitCode::from(2);
+            }
+            positional if dir.is_none() => dir = Some(positional),
+            extra => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "unexpected extra argument for schema: {extra}\nusage: {SCHEMA_USAGE}"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let hints = match hint_flags.resolve() {
+        Ok(mode) => mode,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\nusage: {SCHEMA_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let dir = PathBuf::from(dir.unwrap_or("."));
     let db_path = default_db_path(&dir);
+    if json_mode {
+        return match inspect_database_schema_json(&db_path) {
+            // A schema card is never an "empty result": guidance only with --hints.
+            Ok(doc) => emit_query_response(doc, &dir, &db_path, hints, false, None, None),
+            Err(err) => report_query_error(&err),
+        };
+    }
     match inspect_database_schema_summary(&db_path) {
         Ok(text) => {
             let _ = write!(io::stdout(), "{text}");
             ExitCode::SUCCESS
         }
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            map_store_error_exit_code(&err)
-        }
+        Err(err) => report_query_error(&err),
     }
 }
 
-fn parse_lookup_args(args: &[String]) -> Result<(V2SymbolLookupRequest, PathBuf), String> {
-    let mut symbol: Option<String> = None;
-    let mut file_filter: Option<String> = None;
-    let mut line_hint: Option<u32> = None;
-    let mut limit: usize = 20;
-    let mut dir: Option<PathBuf> = None;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SqlOutputFormat {
+    Json,
+    Tsv,
+}
+
+struct ParsedSqlArgs {
+    query: String,
+    dir: PathBuf,
+    /// `None` = unbounded (`--limit 0`).
+    limit: Option<usize>,
+    format: SqlOutputFormat,
+    hints: HintsMode,
+}
+
+const SQL_USAGE: &str = "parseltongue sql \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]";
+
+fn parse_sql_args(args: &[String]) -> Result<ParsedSqlArgs, String> {
+    let mut limit = DEFAULT_SQL_ROW_LIMIT;
+    let mut format = SqlOutputFormat::Json;
+    let mut hint_flags = HintFlags::default();
+    let mut positionals: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--file" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing value for --file".to_string());
-                };
-                file_filter = Some(val.clone());
-                i += 2;
-            }
-            "--line" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing value for --line".to_string());
-                };
-                let parsed = val
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --line number: {val}"))?;
-                line_hint = Some(parsed);
-                i += 2;
-            }
+        let arg = args[i].as_str();
+        if hint_flags.consume(arg) {
+            i += 1;
+            continue;
+        }
+        match arg {
             "--limit" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing value for --limit".to_string());
+                limit = parse_count_flag(take_flag_value(args, i, arg)?, arg)?;
+                i += 1;
+            }
+            "--format" => {
+                format = match take_flag_value(args, i, arg)? {
+                    "json" => SqlOutputFormat::Json,
+                    "tsv" => SqlOutputFormat::Tsv,
+                    other => {
+                        return Err(format!(
+                            "invalid --format value `{other}` (expected json|tsv)"
+                        ));
+                    }
                 };
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --limit number: {val}"))?;
-                limit = parsed.max(1);
-                i += 2;
-            }
-            arg if arg.starts_with('-') => {
-                return Err(format!("unknown option for lookup: {arg}"));
-            }
-            positional => {
-                if symbol.is_none() {
-                    symbol = Some(positional.to_string());
-                } else if dir.is_none() {
-                    dir = Some(PathBuf::from(positional));
-                } else {
-                    return Err(format!(
-                        "unexpected extra argument for lookup: {positional}"
-                    ));
-                }
                 i += 1;
             }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option for sql: {flag}"));
+            }
+            positional => positionals.push(positional),
         }
+        i += 1;
     }
-    let Some(symbol) = symbol else {
-        return Err(
-            "missing symbol: parseltongue lookup <SYMBOL> [--file PATH] [--line N] [--limit K] [DIR]"
-                .to_string(),
-        );
+    let hints = hint_flags.resolve()?;
+    let (query, dir) = match positionals.as_slice() {
+        [] => return Err("missing SQL query".to_string()),
+        [query] => (*query, "."),
+        [query, dir] => (*query, *dir),
+        [_, _, extra, ..] => return Err(format!("unexpected extra argument for sql: {extra}")),
     };
-    Ok((
-        V2SymbolLookupRequest {
-            symbol,
-            file_filter,
-            line_hint,
-            limit,
-        },
-        dir.unwrap_or_else(|| PathBuf::from(".")),
-    ))
+    Ok(ParsedSqlArgs {
+        query: query.to_string(),
+        dir: PathBuf::from(dir),
+        limit: (limit > 0).then_some(limit),
+        format,
+        hints,
+    })
 }
 
-fn run_inspect_command(args: &[String]) -> ExitCode {
-    let mut query: Option<String> = None;
-    let mut dir: Option<PathBuf> = None;
-    let mut file_filter: Option<String> = None;
-    let mut no_hints = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--file" => {
-                let Some(val) = args.get(i + 1) else {
-                    let _ = writeln!(io::stderr(), "missing value for --file");
-                    return ExitCode::from(2);
-                };
-                file_filter = Some(val.clone());
-                i += 2;
-            }
-            "--no-hints" => {
-                no_hints = true;
-                i += 1;
-            }
-            arg if arg.starts_with('-') => {
-                let _ = writeln!(io::stderr(), "unknown option for inspect: {arg}");
-                return ExitCode::from(2);
-            }
-            positional => {
-                if query.is_none() {
-                    query = Some(positional.to_string());
-                } else if dir.is_none() {
-                    dir = Some(PathBuf::from(positional));
-                } else {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "unexpected extra argument for inspect: {positional}"
-                    );
-                    return ExitCode::from(2);
-                }
-                i += 1;
-            }
-        }
+/// Guarantee the `{row_count, total_rows, truncated}` envelope and the row bound regardless of
+/// how much bounding the adapter already applied (idempotent on an already-bounded payload).
+fn enforce_sql_row_bound(payload: &mut Value, limit: Option<usize>) {
+    let as_count =
+        |v: &Value| -> Option<usize> { v.as_u64().and_then(|n| usize::try_from(n).ok()) };
+    let fetched = payload
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let total_rows = payload
+        .get("total_rows")
+        .and_then(as_count)
+        .unwrap_or(fetched)
+        .max(fetched);
+    let returned = limit.map_or(fetched, |cap| fetched.min(cap));
+    if returned < fetched
+        && let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut)
+    {
+        rows.truncate(returned);
     }
-    let Some(query) = query else {
-        let _ = writeln!(
-            io::stderr(),
-            "missing symbol or file: parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR] [--no-hints]"
-        );
-        return ExitCode::from(2);
-    };
-    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
-    let db_path = default_db_path(&dir);
-    match execute_unified_symbol_inspect(&db_path, &dir, &query, file_filter.as_deref()) {
-        Ok(mut card) => {
-            let (avail, inactive) = load_snapshot_guidance_context(&db_path);
-            attach_cli_guidance(
-                &mut card,
-                no_hints,
-                &avail,
-                &inactive,
-                Some(&query),
-                file_filter.as_deref(),
-            );
-            write_json_response(card);
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            map_store_error_exit_code(&err)
-        }
-    }
+    let adapter_truncated = payload
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    payload["row_count"] = Value::from(returned);
+    payload["total_rows"] = Value::from(total_rows);
+    payload["truncated"] = Value::from(adapter_truncated || returned < total_rows);
 }
 
-fn run_lookup_command(args: &[String]) -> ExitCode {
-    let (request, dir) = match parse_lookup_args(args) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            let _ = writeln!(io::stderr(), "{msg}");
-            return ExitCode::from(2);
-        }
+fn render_tsv_cell(cell: &Value) -> String {
+    let raw = match cell {
+        Value::Null => return String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
     };
-    let db_path = default_db_path(&dir);
-    match execute_ranked_symbol_lookup(&db_path, &request) {
-        Ok(mut json_val) => {
-            json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
-            write_json_response(json_val);
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            map_store_error_exit_code(&err)
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
         }
     }
+    out
 }
 
-fn parse_impls_args(args: &[String]) -> Result<(String, Option<String>, PathBuf), String> {
-    let mut symbol: Option<String> = None;
-    let mut file_filter: Option<String> = None;
-    let mut dir: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--file" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing value for --file".to_string());
-                };
-                file_filter = Some(val.clone());
-                i += 2;
-            }
-            arg if arg.starts_with('-') => {
-                return Err(format!("unknown option for impls: {arg}"));
-            }
-            positional => {
-                if symbol.is_none() {
-                    symbol = Some(positional.to_string());
-                } else if dir.is_none() {
-                    dir = Some(PathBuf::from(positional));
-                } else {
-                    return Err(format!("unexpected extra argument for impls: {positional}"));
-                }
-                i += 1;
-            }
-        }
+/// Render a SQL JSON payload as a header line plus one tab-separated line per row.
+fn render_sql_tsv(payload: &Value) -> String {
+    let columns: Vec<&str> = payload
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|cols| cols.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut out = columns
+        .iter()
+        .map(|c| render_tsv_cell(&Value::from(*c)))
+        .collect::<Vec<_>>()
+        .join("\t");
+    out.push('\n');
+    for row in payload
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let line = columns
+            .iter()
+            .map(|c| render_tsv_cell(row.get(*c).unwrap_or(&Value::Null)))
+            .collect::<Vec<_>>()
+            .join("\t");
+        out.push_str(&line);
+        out.push('\n');
     }
-    let Some(symbol) = symbol else {
-        return Err(
-            "missing trait or type: parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [DIR]"
-                .to_string(),
-        );
-    };
-    Ok((
-        symbol,
-        file_filter,
-        dir.unwrap_or_else(|| PathBuf::from(".")),
-    ))
-}
-
-fn run_impls_command(args: &[String]) -> ExitCode {
-    let (symbol, file_filter, dir) = match parse_impls_args(args) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            let _ = writeln!(io::stderr(), "{msg}");
-            return ExitCode::from(2);
-        }
-    };
-    let db_path = default_db_path(&dir);
-    match execute_trait_impl_audit(&db_path, &dir, &symbol, file_filter.as_deref()) {
-        Ok(mut json_val) => {
-            json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
-            write_json_response(json_val);
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            map_store_error_exit_code(&err)
-        }
-    }
+    out
 }
 
 fn run_sql_command(args: &[String]) -> ExitCode {
-    let mut query: Option<String> = None;
-    let mut dir: Option<PathBuf> = None;
-    let mut no_hints = false;
-    for arg in args {
-        match arg.as_str() {
-            "--no-hints" => no_hints = true,
-            other if other.starts_with('-') => {
-                let _ = writeln!(io::stderr(), "unknown option for sql: {other}");
-                return ExitCode::from(2);
-            }
-            positional => {
-                if query.is_none() {
-                    query = Some(positional.to_string());
-                } else if dir.is_none() {
-                    dir = Some(PathBuf::from(positional));
-                } else {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "usage: parseltongue sql \"<QUERY>\" [DIR] [--no-hints]"
-                    );
-                    return ExitCode::from(2);
-                }
-            }
+    let parsed = match parse_sql_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\nusage: {SQL_USAGE}");
+            return ExitCode::from(2);
         }
-    }
-    let Some(query) = query else {
-        let _ = writeln!(
-            io::stderr(),
-            "missing SQL query: parseltongue sql \"<QUERY>\" [DIR] [--no-hints]"
-        );
-        return ExitCode::from(2);
     };
-    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
-    let db_path = default_db_path(&dir);
-    match execute_readonly_sql_json(&db_path, &query) {
-        Ok(mut json_val) => {
-            json_val["freshness"] = Value::from(compute_live_freshness_label(&dir, &db_path));
-            let (avail, inactive) = load_snapshot_guidance_context(&db_path);
-            attach_cli_guidance(&mut json_val, no_hints, &avail, &inactive, None, None);
-            write_json_response(json_val);
+    let dir = parsed.dir.as_path();
+    let db_path = default_db_path(dir);
+    let mut payload = match execute_readonly_sql_json_bounded(&db_path, &parsed.query, parsed.limit)
+    {
+        Ok(payload) => payload,
+        Err(err) => return report_query_error(&err),
+    };
+    enforce_sql_row_bound(&mut payload, parsed.limit);
+    let result_is_empty = payload["total_rows"].as_u64() == Some(0);
+    match parsed.format {
+        SqlOutputFormat::Json => emit_query_response(
+            payload,
+            dir,
+            &db_path,
+            parsed.hints,
+            result_is_empty,
+            None,
+            None,
+        ),
+        SqlOutputFormat::Tsv => {
+            let _ = write!(io::stdout(), "{}", render_sql_tsv(&payload));
+            // TSV stdout stays pure data; envelope facts and guidance go to stderr.
+            if payload["truncated"].as_bool() == Some(true) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "truncated: showing {} of {} rows (use --limit 0 for all)",
+                    payload["row_count"],
+                    payload["total_rows"]
+                );
+            }
+            if should_emit_query_guidance(parsed.hints, result_is_empty) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "hint: run `{SOP_COMMAND}` or `parseltongue schema` for tables, views, and worked queries"
+                );
+            }
             ExitCode::SUCCESS
-        }
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            map_store_error_exit_code(&err)
         }
     }
 }
@@ -1459,12 +2181,14 @@ fn dispatch(args: &[String]) -> ExitCode {
         "reindex" => run_index_command(&args[1..], true),
         "config" => run_config_command(&args[1..]),
         "inspect" => run_inspect_command(&args[1..]),
-        "lookup" => run_lookup_command(&args[1..]),
-        "impls" => run_impls_command(&args[1..]),
+        "lookup" => run_focused_verb_command(&LOOKUP_ALIAS_SPEC, &args[1..]),
         "cbm" => run_cbm_command(&args[1..]),
         "schema" => run_schema_command(&args[1..]),
         "sql" => run_sql_command(&args[1..]),
         other => {
+            if let Some(spec) = FOCUSED_VERB_SPECS.iter().find(|spec| spec.name == other) {
+                return run_focused_verb_command(spec, &args[1..]);
+            }
             let _ = writeln!(
                 io::stderr(),
                 "unknown subcommand `{other}`\n\n{}",
@@ -1487,4 +2211,231 @@ fn main() -> ExitCode {
         let _ = write!(stderr, "{SOP}");
     }
     status
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    #[test]
+    fn test_resolve_include_tests_default_is_conservative() {
+        let none = IndexTargetSelection::default();
+        let tests = IndexTargetSelection {
+            tests: true,
+            ..none
+        };
+        let no_tests = IndexTargetSelection {
+            no_tests: true,
+            ..none
+        };
+        let all_targets = IndexTargetSelection {
+            all_targets: true,
+            ..none
+        };
+        // Explicit flags always win.
+        assert!(resolve_include_tests_default(tests, false, 12));
+        assert!(resolve_include_tests_default(all_targets, false, 12));
+        assert!(!resolve_include_tests_default(no_tests, true, 1));
+        // Defaults: single package or explicit --package => tests; multi-crate => no tests.
+        assert!(resolve_include_tests_default(none, false, 1));
+        assert!(resolve_include_tests_default(none, false, 0));
+        assert!(resolve_include_tests_default(none, true, 12));
+        assert!(!resolve_include_tests_default(none, false, 2));
+    }
+
+    #[test]
+    fn test_parse_index_args_target_selection_flags() {
+        let parsed = parse_index_args(&strings(&["--tests", "ws"]), false).unwrap();
+        assert!(parsed.target_selection.tests);
+        assert_eq!(parsed.dir, PathBuf::from("ws"));
+        let parsed = parse_index_args(&strings(&["--all-targets", "--tests"]), true).unwrap();
+        assert!(parsed.target_selection.all_targets && parsed.force);
+        let parsed = parse_index_args(&strings(&["--no-tests"]), false).unwrap();
+        assert!(parsed.target_selection.no_tests && !parsed.target_selection.tests);
+        assert_eq!(
+            parse_index_args(&[], false).unwrap().target_selection,
+            IndexTargetSelection::default()
+        );
+        assert!(parse_index_args(&strings(&["--tests", "--no-tests"]), false).is_err());
+        assert!(parse_index_args(&strings(&["--no-tests", "--all-targets"]), false).is_err());
+    }
+
+    #[test]
+    fn test_hints_policy_matrix() {
+        assert_eq!(
+            resolve_hints_mode(false, false, false),
+            Ok(HintsMode::OnEmpty)
+        );
+        assert_eq!(
+            resolve_hints_mode(true, false, false),
+            Ok(HintsMode::Always)
+        );
+        assert_eq!(resolve_hints_mode(false, true, false), Ok(HintsMode::Never));
+        assert_eq!(resolve_hints_mode(true, false, true), Ok(HintsMode::Never));
+        assert!(resolve_hints_mode(true, true, false).is_err());
+
+        assert!(!should_emit_query_guidance(HintsMode::OnEmpty, false));
+        assert!(should_emit_query_guidance(HintsMode::OnEmpty, true));
+        assert!(should_emit_query_guidance(HintsMode::Always, false));
+        assert!(!should_emit_query_guidance(HintsMode::Never, true));
+    }
+
+    #[test]
+    fn test_query_response_emptiness_detection() {
+        assert!(query_response_is_empty(
+            &json!({"total": 0, "incoming": []}),
+            &["incoming"]
+        ));
+        assert!(!query_response_is_empty(
+            &json!({"total": 3, "incoming": []}),
+            &["incoming"]
+        ));
+        assert!(!query_response_is_empty(
+            &json!({"calls": {"incoming": [], "outgoing": [1]}}),
+            &["calls"]
+        ));
+        assert!(query_response_is_empty(
+            &json!({"calls": {"incoming": [], "outgoing": []}, "query": "x"}),
+            &["calls"]
+        ));
+        assert!(focused_response_is_empty(
+            FocusedVerb::Cfg,
+            &json!({"cfg_status": {}})
+        ));
+        assert!(!focused_response_is_empty(
+            FocusedVerb::Cfg,
+            &json!({"cfg_status": {"active": true}})
+        ));
+    }
+
+    #[test]
+    fn test_parse_focused_verb_args_flags_and_positionals() {
+        let hazards = FOCUSED_VERB_SPECS
+            .iter()
+            .find(|s| s.name == "hazards")
+            .unwrap();
+        let parsed = parse_focused_verb_args(
+            hazards,
+            &strings(&[
+                "--kind", "guard", "run", "--file", "src/a.rs", "--limit", "0", "--full", "ws",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(parsed.query.as_deref(), Some("run"));
+        assert_eq!(parsed.dir, PathBuf::from("ws"));
+        assert_eq!(parsed.opts.kind_filter.as_deref(), Some("guard"));
+        assert_eq!(parsed.opts.file_filter.as_deref(), Some("src/a.rs"));
+        assert_eq!(parsed.opts.limit, 0);
+        assert!(parsed.opts.full);
+        assert_eq!(parsed.hints, HintsMode::OnEmpty);
+
+        let def = &FOCUSED_VERB_SPECS[0];
+        let parsed = parse_focused_verb_args(def, &strings(&["alert"])).unwrap();
+        assert_eq!(parsed.opts.limit, DEFAULT_FOCUSED_VERB_LIMIT);
+        assert_eq!(parsed.dir, PathBuf::from("."));
+        assert!(!parsed.opts.include_deps);
+        assert!(parse_focused_verb_args(def, &strings(&["alert", "--line", "3"])).is_err());
+        let lookup =
+            parse_focused_verb_args(&LOOKUP_ALIAS_SPEC, &strings(&["alert", "--line", "3"]))
+                .unwrap();
+        assert_eq!(lookup.line_hint, Some(3));
+
+        let diag = FOCUSED_VERB_SPECS
+            .iter()
+            .find(|s| s.name == "diag")
+            .unwrap();
+        let parsed = parse_focused_verb_args(diag, &strings(&["--include-inactive"])).unwrap();
+        assert!(parsed.query.is_none() && parsed.opts.include_inactive);
+        let parsed = parse_focused_verb_args(diag, &strings(&["src/lib.rs"])).unwrap();
+        assert_eq!(parsed.query.as_deref(), Some("src/lib.rs"));
+        let parsed = parse_focused_verb_args(diag, &strings(&["."])).unwrap();
+        assert!(parsed.query.is_none());
+        assert_eq!(parsed.dir, PathBuf::from("."));
+    }
+
+    #[test]
+    fn test_parse_inspect_args_defaults_and_overrides() {
+        let parsed = parse_inspect_args(&strings(&["alert"])).unwrap();
+        assert_eq!(parsed.opts.limit, 5);
+        assert_eq!(parsed.opts.max_bytes, 8192);
+        assert!(!parsed.opts.include_deps && !parsed.opts.full);
+        assert!(parsed.opts.sections.is_none());
+
+        let parsed = parse_inspect_args(&strings(&[
+            "alert",
+            "--sections",
+            "Defs, calls",
+            "--limit",
+            "0",
+            "--max-bytes",
+            "1024",
+            "--include-deps",
+            "--full",
+            "--hints",
+            "ws",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.opts.sections,
+            Some(vec!["defs".to_string(), "calls".to_string()])
+        );
+        assert_eq!((parsed.opts.limit, parsed.opts.max_bytes), (0, 1024));
+        assert!(parsed.opts.include_deps && parsed.opts.full);
+        assert_eq!(parsed.hints, HintsMode::Always);
+        assert!(parse_inspect_args(&strings(&["alert", "--sections", "nope"])).is_err());
+    }
+
+    #[test]
+    fn test_sql_args_row_bound_and_tsv_rendering() {
+        let parsed = parse_sql_args(&strings(&["SELECT 1"])).unwrap();
+        assert_eq!(parsed.limit, Some(DEFAULT_SQL_ROW_LIMIT));
+        assert_eq!(parsed.format, SqlOutputFormat::Json);
+        let parsed =
+            parse_sql_args(&strings(&["SELECT 1", "--limit", "0", "--format", "tsv"])).unwrap();
+        assert_eq!(parsed.limit, None);
+        assert_eq!(parsed.format, SqlOutputFormat::Tsv);
+
+        let mut raw =
+            json!({"columns": ["a"], "rows": [{"a": 1}, {"a": 2}, {"a": 3}], "row_count": 3});
+        enforce_sql_row_bound(&mut raw, Some(2));
+        assert_eq!(
+            raw,
+            json!({"columns": ["a"], "rows": [{"a": 1}, {"a": 2}], "row_count": 2, "total_rows": 3, "truncated": true})
+        );
+        // Idempotent on an adapter-bounded payload.
+        let before = raw.clone();
+        enforce_sql_row_bound(&mut raw, Some(2));
+        assert_eq!(raw, before);
+        let mut unbounded = json!({"columns": ["a"], "rows": [{"a": 1}], "row_count": 1});
+        enforce_sql_row_bound(&mut unbounded, None);
+        assert_eq!(unbounded["truncated"], false);
+        assert_eq!(unbounded["total_rows"], 1);
+
+        let tsv = render_sql_tsv(&json!({
+            "columns": ["a", "b"],
+            "rows": [{"a": "x\ty", "b": null}, {"a": 1, "b": [1, 2]}],
+        }));
+        assert_eq!(tsv, "a\tb\nx\\ty\t\n1\t[1,2]\n");
+    }
+
+    #[test]
+    fn test_usage_text_documents_every_focused_verb() {
+        let usage = usage_text();
+        for spec in &FOCUSED_VERB_SPECS {
+            assert!(
+                usage.contains(&focused_verb_synopsis(spec)),
+                "{}",
+                spec.name
+            );
+            for flag in spec.flags {
+                assert!(focused_verb_synopsis(spec).contains(flag));
+            }
+        }
+        assert!(!usage.contains(GUIDANCE_PLACEHOLDER_SYMBOL));
+    }
 }

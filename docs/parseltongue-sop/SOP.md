@@ -1,4 +1,4 @@
-# Parseltongue v2.0.5 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
+# Parseltongue v2.1.0 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
 
 Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact workflow to locate the root cause fast, edit accurately, and verify with targeted tests. Install this SOP as an agent skill anytime with `parseltongue sop --install [--repo | --global]`.
 
@@ -17,7 +17,8 @@ Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact wor
 | `v2_diagnostics` | `rustc` (per `--features`) + RA (default features) | `crate_name`, `file_path`, `line_start`, `line_end`, `severity`, `code`, `message`, `evidence_source` (`rustc`\|`rust_analyzer`) |
 | `v2_index_metadata` | Per `features_csv` (`""` for default) | `features_csv`, `available_features_json`, `inactive_code_files_json`, `cbm_project_name`, `freshness` |
 
-**Boundary rule:** CBM data lives in CBM's own store (`cbm_project_name`), not DuckDB. Query DuckDB with `inspect`/`sql`, and CBM with `cbm`.
+**Boundary rule:** CBM data lives in CBM's own store (`cbm_project_name`), not DuckDB. Query DuckDB with the focused verbs, `inspect`, or `sql`, and CBM with `cbm`.
+**Schema rule:** never guess columns — `parseltongue schema --json .` returns tables, views, columns, and enum values as JSON (`parseltongue schema .` prints the same as a text card).
 **Hybrid rule:** Parseltongue **augments** literal `grep` / `ripgrep` rather than replacing it — use `grep` for exact literal strings/error messages, and use Parseltongue for compiler-resolved calls, trait dispatch, inherited default methods, macro-expanded impls, `#[cfg]` feature shards, and Level-2 MIR hazards (`Drop`, `MutexGuard`, `?`, `dyn` vtables).
 
 ---
@@ -25,20 +26,45 @@ Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact wor
 ## 2. Mandatory 4-Step Workflow
 
 ### Step 1 — Feature-Aware Index (Turn 1)
-1. Call `parseltongue index .` once.
+1. Call `parseltongue index .` once. Test targets follow a conservative default: a single-package workspace (or any run with `--package P`) also indexes lib-test and integration-test targets; a multi-crate workspace indexes lib/bin targets only.
+   - Need callers that live in `tests/` or `#[cfg(test)]` modules of a multi-crate workspace? Run `parseltongue index . --tests` (or `--package P`).
+   - Need bench targets too? Run `parseltongue index . --all-targets`. Want the fastest lib-only index? Pass `--no-tests`.
+   - The index JSON reports the resolved choice as `include_tests` / `all_targets`.
 2. Immediately inspect `available_features`, `inactive_code_files`, and `example_queries` in the JSON output:
    - If the issue involves an optional feature (e.g., `serde`, `alloc`, `full`) or a target file appears in `inactive_code_files`, run `parseltongue index . --features <F>` (or `parseltongue reindex . --features <F>` for a clean slate) **immediately before querying**.
    - Remember `v2_ra_symbols`/`v2_ra_references` reflect **default features**; `v2_edges` and `parseltongue inspect` cover active `--features` shards directly.
 
-### Step 2 — One-Shot `inspect` First (Turn 2)
-Run `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] .` for the primary symbol, trait, or `.rs` file in the issue. One call returns:
-- Exact definitions & references
-- Span-resolved `trait`, `inherent`, and `macro_expanded` impls (including zero-call derives) + `inherited_default_methods`
-- Incoming/outgoing calls resolved by narrowest impl span
-- Inline Level-2 MIR hazards (`implicit_try`, `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`)
-- `#[cfg]` `inactive_code_files` hints, unified `rustc` + `rust_analyzer` diagnostics, and 5–6 ready-to-run `example_queries`
+### Step 2 — Ask One Focused Question per Call (Turn 2)
+Pick the verb that matches the question. Each returns **one section** as JSON with `{total, returned, truncated}`, ordered by `file_path, line_start`, and stays quiet (no hints) when it has data:
+
+| Question | Command |
+|---|---|
+| Where is it defined? | `parseltongue def <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
+| Who calls it? | `parseltongue callers <SYMBOL> [--file PATH] [--limit N] .` |
+| What does it call? | `parseltongue callees <SYMBOL> [--file PATH] [--limit N] .` |
+| Which impls exist for this trait or type? | `parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [--limit N] [--full] .` |
+| Hidden control flow (`?`, `Drop`, lock guards, `dyn` vtables, slices)? | `parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try\|drop\|guard\|vtable\|slice] [--limit N] [--full] .` |
+| Is this code compiled under the indexed features? | `parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] .` |
+| What do `rustc` / rust-analyzer report? | `parseltongue diag [FILE] [--severity error\|warning\|weak_warning\|hint] [--include-inactive] [--limit N] .` |
+| Where is it referenced (non-call uses included)? | `parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
+| What is in this file? | `parseltongue outline <FILE> [--limit N] .` (symbols and line spans only, zero call edges) |
+
+- `--limit` defaults to 20 for focused verbs; `--limit 0` is unbounded. When `truncated` is `true`, narrow with `--file PATH` before raising the limit.
+- `--file PATH` disambiguates same-named symbols (`new`, `fmt`, `from`) by scoping to one file.
+- An empty result (`total: 0`) comes back with `sop_reminder` + `example_queries` so you can recover; check `cfg` / `inactive_code_files` and the `--features` / `--tests` you indexed before concluding the symbol is unused.
+
+Use the bounded summary card when you need several sections at once:
+
+`parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag] [--limit N] [--max-bytes N] [--include-deps] [--full] .`
+- `--limit` is per section (default `5`, `0` = unbounded); `--max-bytes` caps the whole card (default `8192`) by trimming whole low-priority sections, so stdout is always valid JSON.
+- `--workspace-only` is the default; `--include-deps` adds dependency rows; `--full` lifts the per-section caps.
+- A file query (`*.rs` or a path containing `/`) returns the outline plus counts and diagnostics; add `--sections calls` to see its call edges.
+- The card covers definitions, span-resolved `trait` / `inherent` / `macro_expanded` impls (including zero-call derives) + `inherited_default_methods`, incoming/outgoing calls resolved by narrowest impl span, Level-2 MIR hazards (`implicit_try`, `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`), `#[cfg]` status, and unified `rustc` + `rust_analyzer` diagnostics.
+
+**Hints policy:** `sop_reminder`, `example_queries`, and `agent_sop` appear only on `index` / `reindex` output and on empty query results (errors print the `parseltongue sop` pointer on stderr). Pass `--hints` to force them onto any query response; `--no-hints` or `PARSELTONGUE_HINTS=0` suppresses them everywhere.
 
 ### Step 3 — Escalate to Targeted SQL or CBM Only When Needed (Max 2 SQL Calls Before Reading Source)
+`parseltongue sql "<READ_ONLY_SELECT>" [--limit N] [--format json|tsv] .` returns at most **50 rows by default** and reports `{row_count, total_rows, truncated}`; pass `--limit 0` for every row. Use `--format tsv` (header line + tab-separated rows) for wide scans — it costs far fewer tokens than JSON.
 - **Trait/default-method audit:**
   ```sql
   SELECT trait_name, impl_type, impl_kind, file_path, line_start, line_end, overridden_methods_json, inherited_default_methods_json
@@ -65,9 +91,9 @@ Run `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] .` for the primary symb
 - **CBM cross-file search (verified verbs only):** `index_repository`, `list_projects`, `get_architecture`, `search_graph`, `search_code`, `trace_path`, `get_code_snippet`, `query_graph`, `get_graph_schema`, `index_status`, `detect_changes`, `manage_adr`.
 
 ### Step 4 — Edit Early, Test Immediately, Never Surrender With Zero Edits
-1. **Stop exploring once grounded:** After `inspect` and at most 2 targeted `sql` queries, read the exact target lines and apply your edit. Do not run consecutive unfocused SQL loops before editing.
+1. **Stop exploring once grounded:** After the focused verbs (or one `inspect`) and at most 2 targeted `sql` queries, read the exact target lines and apply your edit. Do not run consecutive unfocused SQL loops before editing.
 2. **Verify immediately after every edit:** Right after editing, run the targeted offline Cargo test (`cargo test --offline [--features F] --test <name>` or `-p <crate>`). Never end a session without running tests against your edit.
-3. **Iterate on failures:** If tests fail or do not compile, read the exact error, inspect the relevant span (`parseltongue inspect` / `read_file`), fix, and re-run until green. Never give up with zero edits.
+3. **Iterate on failures:** If tests fail or do not compile, read the exact error, inspect the relevant span (`parseltongue diag <FILE>` / `parseltongue inspect` / `read_file`), fix, and re-run until green. Never give up with zero edits.
 4. **Stop as soon as verified:** Once the targeted test suite passes, reply with a concise summary and no tool calls.
 
 ---
@@ -75,12 +101,25 @@ Run `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] .` for the primary symb
 ## 3. CLI Reference
 
 ```bash
-parseltongue index [DIR] [--features F1,F2] [--package P] [--cooldown-secs N] [--force] [--no-hints]
-parseltongue reindex [DIR] [--features F1,F2] [--package P] [--no-hints]
-parseltongue config [--cooldown-secs N] [DIR]
-parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [DIR] [--no-hints]
-parseltongue sql "<READ_ONLY_SELECT>" [DIR] [--no-hints]
-parseltongue schema [DIR]
+parseltongue index [WORKSPACE] [--features F1,F2] [--all-features] [--package P] [--tests | --no-tests | --all-targets] [--cooldown-secs N] [--force] [--no-hints]
+parseltongue reindex [WORKSPACE] [--features F1,F2] [--package P] [--tests | --no-tests | --all-targets] [--no-hints]
+parseltongue config [--cooldown-secs N] [WORKSPACE]
+
+parseltongue def <SYMBOL> [--file PATH] [--include-deps] [--limit N] [--hints] [WORKSPACE]
+parseltongue callers <SYMBOL> [--file PATH] [--limit N] [--hints] [WORKSPACE]
+parseltongue callees <SYMBOL> [--file PATH] [--limit N] [--hints] [WORKSPACE]
+parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [--limit N] [--full] [--hints] [WORKSPACE]
+parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try|drop|guard|vtable|slice] [--limit N] [--full] [--hints] [WORKSPACE]
+parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] [--hints] [WORKSPACE]
+parseltongue diag [FILE] [--severity error|warning|weak_warning|hint] [--include-inactive] [--limit N] [--hints] [WORKSPACE]
+parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] [--hints] [WORKSPACE]
+parseltongue outline <FILE> [--limit N] [--hints] [WORKSPACE]
+
+parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections CSV] [--limit N] [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]
+parseltongue sql "<READ_ONLY_SELECT>" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]
+parseltongue schema [--json] [WORKSPACE]
 parseltongue cbm <TOOL> [--flag value ...]
 parseltongue sop [--install [--repo [DIR] | --global]]
 ```
+
+`WORKSPACE` defaults to `.`. Exit codes: `0` ok · `1` unrecovered build/tool failure · `2` malformed CLI/SQL · `3` snapshot or workspace not found · `4` DB/IO error.
