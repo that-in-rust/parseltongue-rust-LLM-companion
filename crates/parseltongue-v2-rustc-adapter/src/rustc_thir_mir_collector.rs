@@ -1,6 +1,7 @@
 use parseltongue_core_row_types::{
-    BuildConfigIdentityKey, EvidenceProvenanceKind, SemanticRelationKind, V2RaDiagnosticRecord,
-    V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange,
+    BuildConfigIdentityKey, EvidenceProvenanceKind, RustcTargetKind, SemanticRelationKind,
+    V2RaDiagnosticRecord, V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange,
+    classify_drop_significance, is_guard_type_name,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use std::collections::{BTreeSet, HashMap};
@@ -16,6 +17,213 @@ pub struct RustcBuildTargetSpec {
     pub target_kind: String,
     pub target_name: Option<String>,
     pub build_config_label: String,
+}
+
+impl RustcBuildTargetSpec {
+    /// Typed view of `target_kind` (`REQ-RUST-254.1 A`). `target_kind` stays the
+    /// source of truth so existing struct-literal callers keep compiling.
+    pub fn kind(&self) -> Option<RustcTargetKind> {
+        parse_rustc_target_kind(&self.target_kind)
+    }
+
+    /// True when this spec compiles the library with `--lib --profile test`.
+    pub fn is_lib_test(&self) -> bool {
+        self.kind() == Some(RustcTargetKind::LibTest)
+    }
+
+    /// True for `LibTest`, `Test`, and `Bench` shards.
+    pub fn is_test_or_bench(&self) -> bool {
+        self.kind().is_some_and(RustcTargetKind::is_test_or_bench)
+    }
+}
+
+/// Parse a `target_kind` label (`RustcTargetKind::as_str`) back into the enum.
+pub fn parse_rustc_target_kind(label: &str) -> Option<RustcTargetKind> {
+    match label {
+        "lib" => Some(RustcTargetKind::Lib),
+        "proc-macro" => Some(RustcTargetKind::ProcMacro),
+        "bin" => Some(RustcTargetKind::Bin),
+        "lib-test" => Some(RustcTargetKind::LibTest),
+        "test" => Some(RustcTargetKind::Test),
+        "bench" => Some(RustcTargetKind::Bench),
+        "example" => Some(RustcTargetKind::Example),
+        _ => None,
+    }
+}
+
+/// One Cargo target discovered from `cargo metadata`, before index selection
+/// (`REQ-RUST-254.1 A`). `spec.target_kind` is always `kind.as_str()`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct RustcDiscoveredTarget {
+    pub spec: RustcBuildTargetSpec,
+    pub kind: RustcTargetKind,
+    /// Cargo `required-features` declared on the target.
+    pub required_features: Vec<String>,
+    /// Features enabled for the owning package (requested + `default` closure).
+    pub enabled_features: Vec<String>,
+    /// True for the `LibTest` target synthesized from a `Lib` target.
+    pub is_lib_test: bool,
+}
+
+pub const TARGET_STATUS_INDEXED: &str = "indexed";
+pub const TARGET_STATUS_SKIPPED_NOT_REQUESTED: &str = "skipped_not_requested";
+pub const TARGET_STATUS_SKIPPED_REQUIRED_FEATURES: &str = "skipped_required_features";
+pub const TARGET_STATUS_FAILED: &str = "failed";
+
+/// One row of `v2_index_metadata.target_coverage_json` (`REQ-RUST-254.1 A`).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct V2TargetCoverageEntry {
+    pub package: String,
+    pub kind: String,
+    pub name: String,
+    /// `indexed`, `skipped_not_requested`, `skipped_required_features`, or `failed`.
+    pub status: String,
+    pub build_config_key: String,
+    pub required_features: Vec<String>,
+    pub error_summary: Option<String>,
+}
+
+impl V2TargetCoverageEntry {
+    /// Serialize to JSON. Emits both `build_config` (spec name) and
+    /// `build_config_key` (field name) so either reader convention works.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "package": self.package,
+            "kind": self.kind,
+            "name": self.name,
+            "status": self.status,
+            "build_config": self.build_config_key,
+            "build_config_key": self.build_config_key,
+            "required_features": self.required_features,
+            "error_summary": self.error_summary,
+        })
+    }
+
+    pub fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+        Some(Self {
+            package: text("package")?.to_string(),
+            kind: text("kind")?.to_string(),
+            name: text("name")?.to_string(),
+            status: text("status")?.to_string(),
+            build_config_key: text("build_config_key")
+                .or_else(|| text("build_config"))?
+                .to_string(),
+            required_features: value
+                .get("required_features")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(String::from)
+                .collect(),
+            error_summary: text("error_summary").map(String::from),
+        })
+    }
+
+    /// Mark this target `failed` without touching any other shard (`REQ-RUST-254.1 B`).
+    pub fn mark_failed(&mut self, error_summary: impl Into<String>) {
+        self.status = TARGET_STATUS_FAILED.to_string();
+        self.error_summary = Some(error_summary.into());
+    }
+}
+
+/// Serialize coverage entries for `v2_index_metadata.target_coverage_json`.
+pub fn target_coverage_entries_to_json(entries: &[V2TargetCoverageEntry]) -> String {
+    serde_json::Value::Array(
+        entries
+            .iter()
+            .map(V2TargetCoverageEntry::to_json_value)
+            .collect(),
+    )
+    .to_string()
+}
+
+/// Parse `target_coverage_json`; malformed rows are dropped, malformed JSON yields `[]`.
+pub fn target_coverage_entries_from_json(raw: &str) -> Vec<V2TargetCoverageEntry> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(V2TargetCoverageEntry::from_json_value)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Mark the coverage entry for `build_config_key` as `failed`; returns whether one matched.
+pub fn mark_target_coverage_failed(
+    entries: &mut [V2TargetCoverageEntry],
+    build_config_key: &str,
+    error_summary: &str,
+) -> bool {
+    let mut matched = false;
+    for entry in entries
+        .iter_mut()
+        .filter(|e| e.build_config_key == build_config_key)
+    {
+        entry.mark_failed(error_summary);
+        matched = true;
+    }
+    matched
+}
+
+/// Choose which discovered targets to index and report every target's coverage
+/// status (`REQ-RUST-254.1 A-B`).
+///
+/// - `Lib`, `ProcMacro`, `Bin` are always requested.
+/// - `LibTest` and `Test` are requested by `include_tests`, `all_targets_flag`,
+///   or `single_package_default_tests`.
+/// - `Bench` and `Example` are requested only by `all_targets_flag`.
+/// - A requested target whose `required-features` are not enabled (by the
+///   package's enabled feature closure or `active_features`) is reported as
+///   `skipped_required_features`.
+pub fn select_targets_for_index(
+    all_targets: &[RustcDiscoveredTarget],
+    include_tests: bool,
+    all_targets_flag: bool,
+    active_features: &[String],
+    single_package_default_tests: bool,
+) -> (Vec<RustcBuildTargetSpec>, Vec<V2TargetCoverageEntry>) {
+    let tests_requested = include_tests || all_targets_flag || single_package_default_tests;
+    let mut selected = Vec::new();
+    let mut coverage = Vec::with_capacity(all_targets.len());
+    for target in all_targets {
+        let requested = match target.kind {
+            RustcTargetKind::Lib | RustcTargetKind::ProcMacro | RustcTargetKind::Bin => true,
+            RustcTargetKind::LibTest | RustcTargetKind::Test => tests_requested,
+            RustcTargetKind::Bench | RustcTargetKind::Example => all_targets_flag,
+        };
+        let missing: Vec<&String> = target
+            .required_features
+            .iter()
+            .filter(|req| !target.enabled_features.contains(req) && !active_features.contains(req))
+            .collect();
+        let (status, error_summary) = if !requested {
+            (TARGET_STATUS_SKIPPED_NOT_REQUESTED, None)
+        } else if !missing.is_empty() {
+            let names: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+            (
+                TARGET_STATUS_SKIPPED_REQUIRED_FEATURES,
+                Some(format!("requires features: {}", names.join(", "))),
+            )
+        } else {
+            selected.push(target.spec.clone());
+            (TARGET_STATUS_INDEXED, None)
+        };
+        coverage.push(V2TargetCoverageEntry {
+            package: target.spec.package_name.clone().unwrap_or_default(),
+            kind: target.kind.as_str().to_string(),
+            name: target.spec.target_name.clone().unwrap_or_default(),
+            status: status.to_string(),
+            build_config_key: target.spec.build_config_label.clone(),
+            required_features: target.required_features.clone(),
+            error_summary,
+        });
+    }
+    (selected, coverage)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,13 +354,21 @@ impl RustcThirMirCollector {
             "lib" | "proc-macro" => {
                 cmd.arg("--lib");
             }
-            "bin" => {
+            // `--profile test` compiles the library as `rustc --test`, so
+            // `#[cfg(test)]` unit tests are present in the THIR/MIR dumps.
+            "lib-test" => {
+                cmd.arg("--lib").arg("--profile").arg("test");
+            }
+            kind @ ("bin" | "test" | "bench" | "example") => {
                 let name = spec.target_name.as_deref().ok_or_else(|| {
                     V2StoreQueryError::InvalidRequest {
-                        detail: "target_name required for bin target".to_string(),
+                        detail: format!("target_name required for {kind} target"),
                     }
                 })?;
-                cmd.arg("--bin").arg(name);
+                cmd.arg(format!("--{kind}")).arg(name);
+                if matches!(kind, "test" | "bench") {
+                    cmd.arg("--profile").arg("test");
+                }
             }
             other => {
                 return Err(V2StoreQueryError::InvalidRequest {
@@ -568,6 +784,138 @@ impl RustcThirMirCollector {
         Ok(WorkspaceTargetDiscovery { targets, skipped })
     }
 
+    /// Discover EVERY Cargo target (`Lib`, `ProcMacro`, `Bin`, `LibTest`, `Test`,
+    /// `Bench`, `Example`) for the workspace root this collector was built with
+    /// (`REQ-RUST-254.1 A`). Nothing is filtered by `required-features` here;
+    /// `select_targets_for_index` turns that into an explicit coverage status.
+    ///
+    /// `package_filter` restricts discovery to the named packages (empty = all).
+    /// Each `Lib` target additionally yields a synthesized `LibTest` target so
+    /// inline `#[cfg(test)]` unit tests get their own `{feat}:{pkg}:lib-test` shard.
+    pub fn discover_all_workspace_targets(
+        &self,
+        features: &[String],
+        package_filter: &[String],
+    ) -> Result<Vec<RustcDiscoveredTarget>, V2StoreQueryError> {
+        let meta = self.load_workspace_metadata()?;
+        let mut out = Vec::new();
+        let packages = meta
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten();
+        for pkg in packages {
+            let Some(pkg_name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if !package_filter.is_empty() && !package_filter.iter().any(|p| p == pkg_name) {
+                continue;
+            }
+            let declared_features = extract_package_feature_map(pkg);
+            let pkg_features: Vec<String> = features
+                .iter()
+                .filter(|f| declared_features.contains_key(f.as_str()))
+                .cloned()
+                .collect();
+            let enabled_features: Vec<String> =
+                expand_effective_features(&declared_features, &pkg_features)
+                    .into_iter()
+                    .collect();
+            let feat_prefix = if pkg_features.is_empty() {
+                "default".to_string()
+            } else {
+                pkg_features.join("+")
+            };
+            let pkg_targets = pkg
+                .get("targets")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten();
+            for target in pkg_targets {
+                let kinds: Vec<&str> = target
+                    .get("kind")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect();
+                let kind = if kinds.contains(&"proc-macro") {
+                    RustcTargetKind::ProcMacro
+                } else if kinds
+                    .iter()
+                    .any(|k| matches!(*k, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"))
+                {
+                    RustcTargetKind::Lib
+                } else if kinds.contains(&"bin") {
+                    RustcTargetKind::Bin
+                } else if kinds.contains(&"test") {
+                    RustcTargetKind::Test
+                } else if kinds.contains(&"bench") {
+                    RustcTargetKind::Bench
+                } else if kinds.contains(&"example") {
+                    RustcTargetKind::Example
+                } else {
+                    // `custom-build` (build.rs) is not an indexable Cargo target.
+                    continue;
+                };
+                let tname = target
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let required_features: Vec<String> = target
+                    .get("required-features")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(String::from)
+                    .collect();
+                let mut push = |kind: RustcTargetKind| {
+                    let named = !matches!(
+                        kind,
+                        RustcTargetKind::Lib
+                            | RustcTargetKind::ProcMacro
+                            | RustcTargetKind::LibTest
+                    );
+                    let label = if named {
+                        format!("{feat_prefix}:{pkg_name}:{}:{tname}", kind.as_str())
+                    } else {
+                        format!("{feat_prefix}:{pkg_name}:{}", kind.as_str())
+                    };
+                    out.push(RustcDiscoveredTarget {
+                        spec: RustcBuildTargetSpec {
+                            package_name: Some(pkg_name.to_string()),
+                            features: pkg_features.clone(),
+                            target_kind: kind.as_str().to_string(),
+                            target_name: named.then(|| tname.clone()),
+                            build_config_label: label,
+                        },
+                        kind,
+                        required_features: required_features.clone(),
+                        enabled_features: enabled_features.clone(),
+                        is_lib_test: kind == RustcTargetKind::LibTest,
+                    });
+                };
+                push(kind);
+                if kind == RustcTargetKind::Lib {
+                    push(RustcTargetKind::LibTest);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Number of workspace member packages (`cargo metadata --no-deps`); a
+    /// single-package workspace indexes test targets by default (`REQ-RUST-254.1 B`).
+    pub fn workspace_package_count(&self) -> Result<usize, V2StoreQueryError> {
+        let meta = self.load_workspace_metadata()?;
+        Ok(meta
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len))
+    }
+
     pub fn discover_workspace_targets(
         &self,
         features: &[String],
@@ -938,6 +1286,98 @@ fn extract_mir_span_comment(line: &str) -> Option<(String, [u32; 4])> {
     Some((file_raw, lc))
 }
 
+/// Split the top-level-comma-separated argument list that follows `(` in a MIR
+/// signature, returning `(local, type)` pairs such as `("_1", "&[u8]")`.
+fn parse_mir_signature_arg_locals(header: &str) -> Vec<(String, String)> {
+    let Some(open) = header.find("(_1: ") else {
+        return Vec::new();
+    };
+    let args = &header[open + 1..];
+    let mut pieces = Vec::new();
+    let mut depth = 0i32;
+    let mut piece_start = 0usize;
+    let mut prev = '\0';
+    for (idx, ch) in args.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            // `->` inside `fn(A) -> B` types is not a closing angle bracket.
+            '>' if prev == '-' => {}
+            ')' | ']' | '}' | '>' => {
+                if depth == 0 {
+                    pieces.push(&args[piece_start..idx]);
+                    piece_start = args.len();
+                    break;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                pieces.push(&args[piece_start..idx]);
+                piece_start = idx + 1;
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    if piece_start < args.len() {
+        pieces.push(&args[piece_start..]);
+    }
+    pieces
+        .into_iter()
+        .filter_map(|piece| {
+            let (loc, ty) = piece.trim().split_once(": ")?;
+            let loc = loc.trim();
+            let is_local = loc
+                .strip_prefix('_')
+                .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
+            is_local.then(|| (loc.to_string(), ty.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Parse a `let _N: T;` / `let mut _N: T;` declaration at ANY indentation
+/// (top-level or nested `scope N { ... }`), tolerating `;` inside `T`.
+fn parse_mir_let_local(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix("let mut ")
+        .or_else(|| trimmed.strip_prefix("let "))?;
+    let decl = rest.split_once("//").map_or(rest, |(d, _)| d).trim_end();
+    let decl = decl.strip_suffix(';')?;
+    let (loc, ty) = decl.split_once(": ")?;
+    let is_local = loc
+        .strip_prefix('_')
+        .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
+    is_local.then(|| (loc.to_string(), ty.trim().to_string()))
+}
+
+/// Resolve every typed local of one MIR body: signature arguments plus all
+/// `let` declarations in any scope (`REQ-RUST-256.1 B`).
+fn collect_mir_local_types(body_lines: &[&str]) -> HashMap<String, String> {
+    let mut locals_map: HashMap<String, String> = HashMap::new();
+    if let Some(header) = body_lines.first() {
+        locals_map.extend(parse_mir_signature_arg_locals(header));
+    }
+    for line in body_lines.iter().skip(1) {
+        if let Some((loc, ty)) = parse_mir_let_local(line) {
+            locals_map.insert(loc, ty);
+        }
+    }
+    locals_map
+}
+
+/// True only for a real trait-object coercion target (`&dyn Trait`,
+/// `Box<dyn Trait + Send>`, `dyn(...)`), which is what installs a vtable.
+fn is_trait_object_unsize_target(target_type: &str) -> bool {
+    ["dyn ", "dyn+", "dyn("].iter().any(|marker| {
+        target_type.match_indices(marker).any(|(pos, _)| {
+            target_type[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+        })
+    })
+}
+
 fn split_mir_bodies(mir: &str) -> Vec<(String, Vec<&str>)> {
     let lines: Vec<&str> = mir.lines().collect();
     let mut bodies = Vec::new();
@@ -957,8 +1397,10 @@ fn split_mir_bodies(mir: &str) -> Vec<(String, Vec<&str>)> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            let start = i + 1;
-            let mut end = start;
+            // The `fn ...(...) -> ... {` header stays as the first body line so
+            // argument locals can be typed from the signature (`REQ-RUST-256.1 B`).
+            let start = i;
+            let mut end = start + 1;
             while end < lines.len() && lines[end] != "}" {
                 end += 1;
             }
@@ -1034,30 +1476,18 @@ fn parse_mir_implicit_try(
     rows
 }
 
-fn parse_mir_lifecycle_facts(
+pub fn parse_mir_lifecycle_facts(
     mir: &str,
     build_config: &str,
     src_lines: &HashMap<String, Vec<String>>,
 ) -> Vec<V2SemanticEdgeRecord> {
     let mut rows = Vec::new();
     for (owner, body_lines) in split_mir_bodies(mir) {
-        let mut locals_map: HashMap<String, String> = HashMap::new();
-        for &line in &body_lines {
-            let trimmed = line
-                .strip_prefix("    let mut ")
-                .or_else(|| line.strip_prefix("    let "));
-            if let Some(rest) = trimmed
-                && rest.starts_with('_')
-                && let Some((loc, after_colon)) = rest.split_once(": ")
-                && let Some((ty, _)) = after_colon.split_once(';')
-            {
-                locals_map.insert(loc.to_string(), ty.trim().to_string());
-            }
-        }
+        let locals_map = collect_mir_local_types(&body_lines);
 
         let guard_locals: BTreeSet<String> = locals_map
             .iter()
-            .filter(|(_, ty)| ty.contains("MutexGuard"))
+            .filter(|(_, ty)| is_guard_type_name(ty))
             .map(|(loc, _)| loc.clone())
             .collect();
         let sorted_guard_types: Vec<String> = guard_locals
@@ -1103,7 +1533,8 @@ fn parse_mir_lifecycle_facts(
                             let target_type = locals_map
                                 .get(&loc)
                                 .cloned()
-                                .unwrap_or_else(|| "unknown".to_string());
+                                .unwrap_or_else(|| "unresolved_local".to_string());
+                            let significance = classify_drop_significance(&target_type);
                             rows.push(V2SemanticEdgeRecord {
                                 build_config: BuildConfigIdentityKey(build_config.to_string()),
                                 relation: if is_cleanup {
@@ -1117,7 +1548,7 @@ fn parse_mir_lifecycle_facts(
                                 evidence_source: EvidenceProvenanceKind::RustcMir,
                                 from_hir_call: None,
                                 syntax_context: None,
-                                detail_label: None,
+                                detail_label: Some(significance.to_string()),
                                 secondary_type: None,
                                 basic_block: Some(bb_name.clone()),
                                 local_slot: Some(loc),
@@ -1138,7 +1569,11 @@ fn parse_mir_lifecycle_facts(
                                 .to_string();
                             rows.push(V2SemanticEdgeRecord {
                                 build_config: BuildConfigIdentityKey(build_config.to_string()),
-                                relation: SemanticRelationKind::VtableUnsize,
+                                relation: if is_trait_object_unsize_target(&target_type) {
+                                    SemanticRelationKind::VtableUnsize
+                                } else {
+                                    SemanticRelationKind::SliceUnsize
+                                },
                                 owner: owner.clone(),
                                 target: target_type,
                                 span,
@@ -1165,7 +1600,7 @@ fn parse_mir_lifecycle_facts(
                             guard_live = true;
                             continue;
                         }
-                        if callee.contains("std::mem::drop") && callee.contains("MutexGuard") {
+                        if callee.contains("std::mem::drop") && is_guard_type_name(callee) {
                             guard_live = false;
                             guard_released = true;
                             continue;
