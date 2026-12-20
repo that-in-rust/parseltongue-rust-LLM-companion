@@ -419,16 +419,27 @@ pub fn execute_ranked_symbol_lookup(
 pub fn read_snapshot_index_metadata(
     db_path: &Path,
 ) -> Result<Vec<V2IndexMetadataRecord>, V2StoreQueryError> {
-    let conn = open_readonly_connection(db_path)?;
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
+    const LEGACY_COLUMNS: &str =
+        "features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
                 git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
                 available_features_json, indexed_packages_csv, cbm_project_name,
                 ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns,
-                inactive_code_files_json
-         FROM v2_index_metadata",
-    ) else {
-        return Ok(Vec::new());
+                inactive_code_files_json";
+    let conn = open_readonly_connection(db_path)?;
+    // v2.1.0 snapshots carry target coverage + effective features; older ones fall back to
+    // neutral defaults so they stay readable.
+    let (mut stmt, has_v210_columns) = match conn.prepare(&format!(
+        "SELECT {LEGACY_COLUMNS}, target_coverage_json, effective_features_json, include_tests
+         FROM v2_index_metadata"
+    )) {
+        Ok(stmt) => (stmt, true),
+        Err(_) => {
+            let Ok(stmt) = conn.prepare(&format!("SELECT {LEGACY_COLUMNS} FROM v2_index_metadata"))
+            else {
+                return Ok(Vec::new());
+            };
+            (stmt, false)
+        }
     };
     let rows = stmt
         .query_map([], |row| {
@@ -449,6 +460,16 @@ pub fn read_snapshot_index_metadata(
             let ra_diagnostics_status: String = row.get(14)?;
             let manifest_mtime_str: String = row.get(15)?;
             let inactive_code_files_json: String = row.get(16)?;
+            let (target_coverage_json, effective_features_json, include_tests) = if has_v210_columns
+            {
+                (
+                    row.get::<_, String>(17)?,
+                    row.get::<_, String>(18)?,
+                    row.get::<_, bool>(19)?,
+                )
+            } else {
+                ("[]".to_string(), "[]".to_string(), false)
+            };
             Ok(V2IndexMetadataRecord {
                 features_csv,
                 file_stamp: WorkspaceFileStamp {
@@ -469,9 +490,9 @@ pub fn read_snapshot_index_metadata(
                 ra_diagnostics_status,
                 manifest_mtime_ns: manifest_mtime_str.parse::<u128>().unwrap_or(0),
                 inactive_code_files_json,
-                target_coverage_json: "[]".to_string(),
-                effective_features_json: "[]".to_string(),
-                include_tests: false,
+                target_coverage_json,
+                effective_features_json,
+                include_tests,
             })
         })
         .map_err(|e| V2StoreQueryError::IoFailure {
@@ -1054,6 +1075,207 @@ pub fn extract_thir_trait_impls(edges: &[V2SemanticEdgeRecord]) -> Vec<V2TraitIm
         .collect()
 }
 
+const MACRO_TEMPLATE_EVIDENCE: &str = "source_macro_template";
+
+/// Split an impl header into its generic parameter list (`<T: AsRef<[u8]>>`) and where clause.
+fn parse_impl_header_generics(impl_header: &str) -> (String, String) {
+    let head = impl_header.trim();
+    let head = head.strip_prefix("unsafe ").unwrap_or(head).trim();
+    let after_impl = head.strip_prefix("impl").unwrap_or(head).trim_start();
+    let after_generics = strip_leading_generic_params(after_impl);
+    let generics = if after_impl.starts_with('<') && after_generics.len() < after_impl.len() {
+        after_impl[..after_impl.len() - after_generics.len()]
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let where_clause = after_generics
+        .split_once(" where ")
+        .map(|(_, rest)| {
+            rest.split('{')
+                .next()
+                .unwrap_or(rest)
+                .trim()
+                .trim_end_matches(',')
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    (generics, where_clause)
+}
+
+/// `impl<T: Bound> Trait for T` (optionally `&T` / `&mut T`) is a blanket impl.
+fn is_blanket_impl_self_type(impl_type: &str, impl_generics: &str) -> bool {
+    let self_ty = impl_type.trim().trim_start_matches('&').trim();
+    let self_ty = self_ty.strip_prefix("mut ").unwrap_or(self_ty).trim();
+    let Some(inner) = impl_generics
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let mut depth = 0i32;
+    let mut current = String::new();
+    let mut params: Vec<String> = Vec::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth <= 0 => {
+                params.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    params.push(current);
+    params.iter().any(|param| {
+        let p = param.trim();
+        if p.starts_with('\'') || p.starts_with("const ") {
+            return false;
+        }
+        let name = p.split([':', '=']).next().unwrap_or("").trim();
+        !name.is_empty() && name == self_ty
+    })
+}
+
+/// MIR owner of the form `<impl at FILE:L1:C1: L2:C2>::method`.
+struct MirImplAtSpan {
+    edge_file: String,
+    edge_line: u32,
+    header_line: u32,
+    header_col: u32,
+    header_end_line: u32,
+    header_end_col: u32,
+    method: String,
+}
+
+fn parse_mir_impl_at_owner(edge: &V2SemanticEdgeRecord) -> Option<MirImplAtSpan> {
+    let rest = edge.owner.strip_prefix("<impl at ")?;
+    let (span, after) = rest.split_once(">::")?;
+    let (start, end) = span.rsplit_once(": ")?;
+    let mut start_rev = start.rsplitn(3, ':');
+    let header_col: u32 = start_rev.next()?.trim().parse().ok()?;
+    let header_line: u32 = start_rev.next()?.trim().parse().ok()?;
+    let span_file = start_rev.next()?.trim().replace('\\', "/");
+    let (end_line, end_col) = end.split_once(':')?;
+    let header_end_line: u32 = end_line.trim().parse().ok()?;
+    let header_end_col: u32 = end_col.trim().parse().ok()?;
+    let edge_file = edge.span.relative_file_path.clone();
+    if !(file_path_matches_suffix(&span_file, &edge_file)
+        || file_path_matches_suffix(&edge_file, &span_file))
+    {
+        return None;
+    }
+    let method = after.split("::").next().unwrap_or("").trim().to_string();
+    Some(MirImplAtSpan {
+        edge_file,
+        edge_line: edge.span.line_columns[0],
+        header_line,
+        header_col,
+        header_end_line: header_end_line.max(header_line),
+        header_end_col,
+        method,
+    })
+}
+
+struct RecoveredImplIdentity {
+    trait_name: String,
+    impl_type: String,
+    impl_header: String,
+    line_start: u32,
+    line_end: u32,
+    impl_generics: String,
+    where_clause: String,
+}
+
+/// `#[derive(Trait)]` expansions: the MIR impl span points at the trait name inside the derive
+/// attribute, and the self type is the next `struct`/`enum`/`union` item.
+fn recover_derive_impl_identity(
+    lines: &[&str],
+    span: &MirImplAtSpan,
+) -> Option<RecoveredImplIdentity> {
+    if span.header_line == 0 || span.header_line != span.header_end_line {
+        return None;
+    }
+    let line_idx = (span.header_line - 1) as usize;
+    let line = lines.get(line_idx)?;
+    if !line.contains("derive") {
+        return None;
+    }
+    let start = (span.header_col as usize).checked_sub(1)?;
+    let end = (span.header_end_col as usize).checked_sub(1)?;
+    let trait_name = line.get(start..end)?.trim();
+    if trait_name.is_empty()
+        || !trait_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    {
+        return None;
+    }
+    let impl_type = lines.iter().skip(line_idx).take(40).find_map(|l| {
+        let t = strip_visibility_prefix(l.trim());
+        ["struct ", "enum ", "union "].iter().find_map(|kw| {
+            let rest = t.strip_prefix(kw)?;
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+    })?;
+    Some(RecoveredImplIdentity {
+        impl_header: format!("impl {trait_name} for {impl_type}"),
+        trait_name: trait_name.to_string(),
+        impl_type,
+        line_start: span.header_line,
+        line_end: span.header_line,
+        impl_generics: String::new(),
+        where_clause: String::new(),
+    })
+}
+
+/// Narrowest macro-expanded record with a recovered source identity whose span encloses `line`.
+fn find_enclosing_macro_identity_index(
+    records: &[V2TraitImplRecord],
+    file_path: &str,
+    line: u32,
+) -> Option<usize> {
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.impl_kind == V2ImplKind::MacroExpanded
+                && r.file_path == file_path
+                && (r.evidence_source == MACRO_TEMPLATE_EVIDENCE || !r.trait_name.is_empty())
+                && !r.impl_type.starts_with("{impl#")
+                && r.line_start > 0
+                && r.line_start <= line
+                && line <= r.line_end
+        })
+        .min_by_key(|(_, r)| {
+            (
+                r.line_end.saturating_sub(r.line_start),
+                r.evidence_source != MACRO_TEMPLATE_EVIDENCE,
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Numeric ordering for `{impl#N}` so `{impl#10}` sorts after `{impl#9}`.
+fn impl_ordinal_sort_key(impl_def_path: Option<&str>) -> (u64, String) {
+    let raw = impl_def_path.unwrap_or("");
+    let ordinal = raw
+        .strip_prefix("{impl#")
+        .and_then(|s| s.strip_suffix('}'))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (ordinal, raw.to_string())
+}
+
 /// Materialize span-resolved trait, inherent, and macro-expanded impls (`REQ-RUST-234.1`).
 pub fn materialize_workspace_trait_impls(
     workspace_root: &Path,
@@ -1114,11 +1336,10 @@ pub fn materialize_workspace_trait_impls(
         let lines: Vec<&str> = content.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
-            let is_impl_header = (trimmed.starts_with("impl ")
+            let is_impl_header = trimmed.starts_with("impl ")
                 || trimmed.starts_with("impl<")
                 || trimmed.starts_with("unsafe impl ")
-                || trimmed.starts_with("unsafe impl<"))
-                && !trimmed.contains('$');
+                || trimmed.starts_with("unsafe impl<");
             if !is_impl_header || !seen_literal.insert((file_path.clone(), idx)) {
                 continue;
             }
@@ -1128,6 +1349,30 @@ pub fn materialize_workspace_trait_impls(
             if impl_type.is_empty() && trait_name.is_empty() {
                 continue;
             }
+            let (impl_generics, where_clause) = parse_impl_header_generics(&impl_header);
+            if impl_header.contains('$') {
+                // `macro_rules!` impl template: keep its source identity (trait, header line,
+                // self-type template such as `[u8; $len]`) so `{impl#N}` expansions can adopt it
+                records.push(V2TraitImplRecord {
+                    trait_name,
+                    impl_type,
+                    impl_kind: V2ImplKind::MacroExpanded,
+                    impl_header,
+                    file_path: file_path.clone(),
+                    line_start: (idx + 1) as u32,
+                    line_end,
+                    overridden_methods,
+                    inherited_default_methods: Vec::new(),
+                    default_methods_status: V2DefaultMethodsStatus::NotApplicable,
+                    evidence_source: MACRO_TEMPLATE_EVIDENCE.to_string(),
+                    impl_def_path: None,
+                    impl_generics,
+                    where_clause,
+                    is_blanket: false,
+                });
+                continue;
+            }
+            let is_blanket = is_blanket_impl_self_type(&impl_type, &impl_generics);
             let (inherited_default_methods, default_methods_status) = match impl_kind {
                 V2ImplKind::Inherent | V2ImplKind::MacroExpanded => {
                     (Vec::new(), V2DefaultMethodsStatus::NotApplicable)
@@ -1165,9 +1410,9 @@ pub fn materialize_workspace_trait_impls(
                 default_methods_status,
                 evidence_source: "ra_lsif_source_scan".to_string(),
                 impl_def_path: None,
-                impl_generics: String::new(),
-                where_clause: String::new(),
-                is_blanket: false,
+                impl_generics,
+                where_clause,
+                is_blanket,
             });
         }
     }
@@ -1205,25 +1450,91 @@ pub fn materialize_workspace_trait_impls(
         }
     }
 
+    // Recover macro/derive impl identity from macro source templates + MIR `<impl at ..>` spans
+    // (`REQ-RUST-255.1 A`); only truly unresolvable expansions stay anonymous.
+    let mir_impl_spans: Vec<MirImplAtSpan> =
+        edges.iter().filter_map(parse_mir_impl_at_owner).collect();
+    let mut adopted_templates: std::collections::BTreeSet<usize> =
+        std::collections::BTreeSet::new();
+    let mut recovered: Vec<V2TraitImplRecord> = Vec::new();
     for ((file_path, impl_id), (line_start, line_end, methods)) in macro_grouped {
-        records.push(V2TraitImplRecord {
-            trait_name: String::new(),
-            impl_type: impl_id.clone(),
-            impl_kind: V2ImplKind::MacroExpanded,
-            impl_header: format!("macro-expanded {impl_id} at {file_path}:{line_start}"),
-            file_path,
-            line_start,
-            line_end: line_end.max(line_start),
-            overridden_methods: methods.into_iter().collect(),
-            inherited_default_methods: Vec::new(),
-            default_methods_status: V2DefaultMethodsStatus::NotApplicable,
-            evidence_source: "rustc_thir_macro_impl".to_string(),
-            impl_def_path: Some(impl_id),
-            impl_generics: String::new(),
-            where_clause: String::new(),
-            is_blanket: false,
+        let header_span = mir_impl_spans.iter().find(|span| {
+            span.edge_file == file_path
+                && methods.contains(&span.method)
+                && ((line_start <= span.edge_line && span.edge_line <= line_end)
+                    || (span.header_line <= line_start && line_start <= span.header_end_line))
+        });
+        let template_idx = header_span
+            .and_then(|span| {
+                records.iter().position(|r| {
+                    r.evidence_source == MACRO_TEMPLATE_EVIDENCE
+                        && r.file_path == file_path
+                        && r.line_start == span.header_line
+                })
+            })
+            .or_else(|| find_enclosing_macro_identity_index(&records, &file_path, line_start));
+        let identity = if let Some(idx) = template_idx {
+            adopted_templates.insert(idx);
+            let t = &records[idx];
+            Some(RecoveredImplIdentity {
+                trait_name: t.trait_name.clone(),
+                impl_type: t.impl_type.clone(),
+                impl_header: t.impl_header.clone(),
+                line_start: t.line_start,
+                line_end: t.line_end,
+                impl_generics: t.impl_generics.clone(),
+                where_clause: t.where_clause.clone(),
+            })
+        } else {
+            header_span.and_then(|span| {
+                let content = file_cache.get(&file_path)?;
+                let lines: Vec<&str> = content.lines().collect();
+                recover_derive_impl_identity(&lines, span)
+            })
+        };
+        let methods: Vec<String> = methods.into_iter().collect();
+        recovered.push(match identity {
+            Some(id) => V2TraitImplRecord {
+                trait_name: id.trait_name,
+                impl_type: id.impl_type,
+                impl_kind: V2ImplKind::MacroExpanded,
+                impl_header: id.impl_header,
+                file_path,
+                line_start: id.line_start,
+                line_end: id.line_end.max(id.line_start),
+                overridden_methods: methods,
+                inherited_default_methods: Vec::new(),
+                default_methods_status: V2DefaultMethodsStatus::NotApplicable,
+                evidence_source: "rustc_thir_macro_impl".to_string(),
+                impl_def_path: Some(impl_id),
+                impl_generics: id.impl_generics,
+                where_clause: id.where_clause,
+                is_blanket: false,
+            },
+            None => V2TraitImplRecord {
+                trait_name: String::new(),
+                impl_type: impl_id.clone(),
+                impl_kind: V2ImplKind::MacroExpanded,
+                impl_header: format!("macro-expanded {impl_id} at {file_path}:{line_start}"),
+                file_path,
+                line_start,
+                line_end: line_end.max(line_start),
+                overridden_methods: methods,
+                inherited_default_methods: Vec::new(),
+                default_methods_status: V2DefaultMethodsStatus::NotApplicable,
+                evidence_source: "rustc_thir_macro_impl".to_string(),
+                impl_def_path: Some(impl_id),
+                impl_generics: String::new(),
+                where_clause: String::new(),
+                is_blanket: false,
+            },
         });
     }
+    // A template with compiler-verified expansions is represented by those expansions
+    for idx in adopted_templates.into_iter().rev() {
+        records.remove(idx);
+    }
+    records.extend(recovered);
 
     // Include any explicit `<impl Trait for Type>` THIR records not already covered by a literal span
     for explicit in extract_thir_trait_impls(edges) {
@@ -1242,6 +1553,10 @@ pub fn materialize_workspace_trait_impls(
             .cmp(&b.file_path)
             .then_with(|| a.line_start.cmp(&b.line_start))
             .then_with(|| a.impl_type.cmp(&b.impl_type))
+            .then_with(|| {
+                impl_ordinal_sort_key(a.impl_def_path.as_deref())
+                    .cmp(&impl_ordinal_sort_key(b.impl_def_path.as_deref()))
+            })
     });
     records
 }
@@ -1253,428 +1568,11 @@ pub fn execute_unified_symbol_inspect(
     query: &str,
     file_filter: Option<&str>,
 ) -> Result<Value, V2StoreQueryError> {
-    let conn = open_readonly_connection(db_path)?;
-    let meta_rows = read_snapshot_index_metadata(db_path).unwrap_or_default();
-    let live_stamp =
-        crate::workspace_fingerprint_scanner::compute_workspace_file_stamp(workspace_root).ok();
-    let freshness = live_stamp
-        .as_ref()
-        .map_or(SnapshotFreshnessState::Unavailable, |s| {
-            crate::workspace_fingerprint_scanner::evaluate_workspace_metadata_freshness(
-                &meta_rows, s,
-            )
-        });
-    let features_indexed: Vec<String> = meta_rows
-        .iter()
-        .map(|m| {
-            if m.features_csv.is_empty() {
-                "default".to_string()
-            } else {
-                m.features_csv.clone()
-            }
-        })
-        .collect();
-    let available_features: Vec<String> = meta_rows
-        .first()
-        .and_then(|m| serde_json::from_str::<Vec<String>>(&m.available_features_json).ok())
-        .unwrap_or_default();
-    let inactive_code_files: Vec<String> = meta_rows
-        .first()
-        .and_then(|m| serde_json::from_str::<Vec<String>>(&m.inactive_code_files_json).ok())
-        .unwrap_or_default();
-    let cbm_project_name = meta_rows.first().and_then(|m| m.cbm_project_name.clone());
-
-    let trimmed = query.trim();
-    let is_file_query = trimmed.ends_with(".rs") || trimmed.contains('/');
-    let query_kind = if is_file_query { "file" } else { "symbol" };
-    let like_pat = format!("%{trimmed}%");
-
-    let mut definitions = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature, def_file, def_line, ref_count
-         FROM v2_ra_symbols
-         WHERE symbol_short = ?1 OR symbol_id LIKE ?2 OR def_file LIKE ?2
-         ORDER BY CASE WHEN symbol_short = ?1 THEN 0 ELSE 1 END, ref_count DESC
-         LIMIT 50",
-    ) && let Ok(rows) = stmt.query_map(duckdb::params![trimmed, like_pat], |row| {
-        Ok(json!({
-            "symbol_id": row.get::<_, String>(0)?,
-            "symbol_short": row.get::<_, String>(1)?,
-            "module_path": row.get::<_, String>(2)?,
-            "symbol_kind": row.get::<_, String>(3)?,
-            "signature": row.get::<_, String>(4)?,
-            "def_file": row.get::<_, Option<String>>(5)?,
-            "def_line": row.get::<_, Option<i64>>(6)?,
-            "ref_count": row.get::<_, i64>(7)?,
-        }))
-    }) {
-        for item in rows.flatten() {
-            if let Some(ff) = file_filter
-                && !item["def_file"]
-                    .as_str()
-                    .is_some_and(|fp| file_path_matches_suffix(fp, ff))
-            {
-                continue;
-            }
-            definitions.push(item);
-            if definitions.len() >= 25 {
-                break;
-            }
-        }
-    }
-
-    let mut all_impls_by_file: std::collections::HashMap<String, Vec<(i64, i64)>> =
-        std::collections::HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT file_path, line_start, line_end
-         FROM v2_trait_impls
-         WHERE impl_kind != 'macro_expanded'",
-    ) && let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    }) {
-        for (fp, ls, le) in rows.flatten() {
-            all_impls_by_file.entry(fp).or_default().push((ls, le));
-        }
-    }
-
-    let mut verified_impls = Vec::new();
-    let mut structural_impls = Vec::new();
-    let mut matched_impl_spans: Vec<(String, i64, i64)> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT trait_name, impl_type, impl_kind, impl_header, file_path,
-                line_start, line_end, overridden_methods_json,
-                inherited_default_methods_json, default_methods_status, evidence_source
-         FROM v2_trait_impls
-         WHERE trait_name LIKE ?1 OR impl_type LIKE ?1 OR file_path LIKE ?1
-         LIMIT 60",
-    ) && let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |row| {
-        let ov_str: String = row.get(7)?;
-        let inh_str: String = row.get(8)?;
-        let ev: String = row.get(10)?;
-        Ok(json!({
-            "trait_name": row.get::<_, String>(0)?,
-            "impl_type": row.get::<_, String>(1)?,
-            "impl_kind": row.get::<_, String>(2)?,
-            "impl_header": row.get::<_, String>(3)?,
-            "file_path": row.get::<_, String>(4)?,
-            "line_start": row.get::<_, i64>(5)?,
-            "line_end": row.get::<_, i64>(6)?,
-            "overridden_methods": serde_json::from_str::<Value>(&ov_str).unwrap_or_else(|_| json!([])),
-            "inherited_default_methods": serde_json::from_str::<Value>(&inh_str).unwrap_or_else(|_| json!([])),
-            "default_methods_status": row.get::<_, String>(9)?,
-            "evidence_source": ev,
-        }))
-    }) {
-        for item in rows.flatten() {
-            if let Some(ff) = file_filter
-                && !item["file_path"]
-                    .as_str()
-                    .is_some_and(|fp| file_path_matches_suffix(fp, ff))
-            {
-                continue;
-            }
-            if let (Some(fp), Some(ls), Some(le)) = (
-                item["file_path"].as_str(),
-                item["line_start"].as_i64(),
-                item["line_end"].as_i64(),
-            ) {
-                matched_impl_spans.push((fp.to_string(), ls, le));
-            }
-            let ev = item["evidence_source"].as_str().unwrap_or("");
-            if ev == "rustc_thir_verified"
-                || ev == "rustc_thir_macro_impl"
-                || ev == "rustc_thir_impl"
-            {
-                verified_impls.push(item);
-            } else {
-                structural_impls.push(item);
-            }
-        }
-    }
-
-    let mut outgoing_calls = Vec::new();
-    let mut incoming_calls = Vec::new();
-    let mut implicit_try = Vec::new();
-    let mut drops_and_unwind = Vec::new();
-    let mut lock_guards_held = Vec::new();
-    let mut vtables = Vec::new();
-    let mut related_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if is_file_query {
-        related_files.insert(trimmed.to_string());
-    }
-    for d in &definitions {
-        if let Some(f) = d["def_file"].as_str() {
-            related_files.insert(f.to_string());
-        }
-    }
-    for (fp, _, _) in &matched_impl_spans {
-        related_files.insert(fp.clone());
-    }
-
-    struct InspectEdgeRow {
-        cfg: String,
-        rel: String,
-        owner: String,
-        target: String,
-        fp: String,
-        line: i64,
-        ev: String,
-        detail: Option<String>,
-        guard_json: String,
-        from_impl_span: bool,
-    }
-    let map_edge_row =
-        |row: &duckdb::Row<'_>, from_impl_span: bool| -> duckdb::Result<InspectEdgeRow> {
-            Ok(InspectEdgeRow {
-                cfg: row.get(0)?,
-                rel: row.get(1)?,
-                owner: row.get(2)?,
-                target: row.get(3)?,
-                fp: row.get(4)?,
-                line: row.get(5)?,
-                ev: row.get(6)?,
-                detail: row.get(7)?,
-                guard_json: row.get(8)?,
-                from_impl_span,
-            })
-        };
-
-    let mut collected_edges: Vec<InspectEdgeRow> = Vec::new();
-    let edge_sql = if is_file_query {
-        "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
-         FROM v2_edges
-         WHERE file_path LIKE ?1
-         LIMIT 120"
-    } else {
-        "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
-         FROM v2_edges
-         WHERE owner LIKE ?1 OR target LIKE ?1 OR owner_short = ?2 OR target_short = ?2
-         LIMIT 120"
+    let opts = V2QueryOptions {
+        file_filter: file_filter.map(str::to_string),
+        ..V2QueryOptions::default()
     };
-    if let Ok(mut stmt) = conn.prepare(edge_sql) {
-        if is_file_query {
-            if let Ok(rows) = stmt.query_map(duckdb::params![like_pat], |r| map_edge_row(r, false))
-            {
-                collected_edges.extend(rows.flatten());
-            }
-        } else if let Ok(rows) = stmt.query_map(duckdb::params![like_pat, trimmed], |r| {
-            map_edge_row(r, false)
-        }) {
-            collected_edges.extend(rows.flatten());
-        }
-    }
-
-    // Span-containment join for matched trait/inherent/macro impl blocks (narrowest enclosing span wins)
-    if !is_file_query
-        && !matched_impl_spans.is_empty()
-        && let Ok(mut span_stmt) = conn.prepare(
-            "SELECT build_config, relation, owner, target, file_path, line_start, evidence_source, detail_label, guard_types_json
-             FROM v2_edges
-             WHERE file_path = ?1 AND line_start >= ?2 AND line_start <= ?3
-             LIMIT 120",
-        )
-    {
-        for (fp, ls, le) in &matched_impl_spans {
-            if let Ok(rows) =
-                span_stmt.query_map(duckdb::params![fp, *ls, *le], |r| map_edge_row(r, true))
-            {
-                for r in rows.flatten() {
-                    let narrowest = all_impls_by_file.get(&r.fp).and_then(|spans| {
-                        spans
-                            .iter()
-                            .filter(|(s, e)| *s <= r.line && r.line <= *e)
-                            .min_by_key(|(s, e)| e.saturating_sub(*s))
-                            .copied()
-                    });
-                    if narrowest.is_none() || narrowest == Some((*ls, *le)) {
-                        collected_edges.push(r);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut seen_edges: std::collections::HashSet<(String, String, String, String, String, i64)> =
-        std::collections::HashSet::new();
-    for r in collected_edges {
-        if let Some(ff) = file_filter
-            && !file_path_matches_suffix(&r.fp, ff)
-        {
-            continue;
-        }
-        let dedup_key = (
-            r.cfg.clone(),
-            r.rel.clone(),
-            r.owner.clone(),
-            r.target.clone(),
-            r.fp.clone(),
-            r.line,
-        );
-        if !seen_edges.insert(dedup_key) {
-            continue;
-        }
-        related_files.insert(r.fp.clone());
-        let rel = r.rel;
-        let owner = r.owner;
-        let entry = json!({
-            "build_config": r.cfg,
-            "relation": rel,
-            "owner": owner,
-            "target": r.target,
-            "file_path": r.fp,
-            "line_start": r.line,
-            "evidence_source": r.ev,
-            "detail_label": r.detail,
-            "guard_types": serde_json::from_str::<Value>(&r.guard_json).unwrap_or_else(|_| json!([])),
-        });
-        match rel.as_str() {
-            "direct_fn_def" | "indirect_fn_ptr" | "other_callable" => {
-                if is_file_query || r.from_impl_span || owner.contains(trimmed) {
-                    outgoing_calls.push(entry);
-                } else {
-                    incoming_calls.push(entry);
-                }
-            }
-            "implicit_try" => implicit_try.push(entry),
-            "implicit_drop" | "unwind_cleanup" => drops_and_unwind.push(entry),
-            "live_guard_at_call" => lock_guards_held.push(entry),
-            "vtable_unsize" => vtables.push(entry),
-            _ => {}
-        }
-    }
-
-    let mut diagnostics = Vec::new();
-    let mut inactive_regions = Vec::new();
-    let diag_patterns: Vec<String> = if related_files.is_empty() {
-        vec![like_pat.clone()]
-    } else {
-        related_files.iter().map(|f| format!("%{f}%")).collect()
-    };
-    let mut seen_diags: std::collections::HashSet<(String, i64, String, String)> =
-        std::collections::HashSet::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT crate_name, file_path, line_start, line_end, col_start, severity, code, message, evidence_source
-         FROM v2_diagnostics
-         WHERE file_path LIKE ?1
-         LIMIT 50",
-    ) {
-        for pat in &diag_patterns {
-            if let Ok(rows) = stmt.query_map(duckdb::params![pat], |row| {
-                let fp: String = row.get(1)?;
-                let ls: i64 = row.get(2)?;
-                let code: String = row.get(6)?;
-                let ev: String = row.get(8)?;
-                Ok((
-                    (fp.clone(), ls, code.clone(), ev.clone()),
-                    json!({
-                        "crate_name": row.get::<_, String>(0)?,
-                        "file_path": fp,
-                        "line_start": ls,
-                        "line_end": row.get::<_, i64>(3)?,
-                        "col_start": row.get::<_, i64>(4)?,
-                        "severity": row.get::<_, String>(5)?,
-                        "code": code,
-                        "message": row.get::<_, String>(7)?,
-                        "evidence_source": ev,
-                    }),
-                ))
-            }) {
-                for (key, item) in rows.flatten() {
-                    if !seen_diags.insert(key) {
-                        continue;
-                    }
-                    if item["code"]
-                        .as_str()
-                        .is_some_and(|c| c.contains("inactive_code"))
-                    {
-                        inactive_regions.push(item);
-                    } else {
-                        diagnostics.push(item);
-                    }
-                }
-            }
-        }
-    }
-
-    let workspace_inactive_file_count = inactive_code_files.len();
-    let scoped_inactive_code_files: Vec<String> = inactive_code_files
-        .into_iter()
-        .filter(|f| {
-            f.contains(trimmed)
-                || related_files
-                    .iter()
-                    .any(|rf| f == rf || f.ends_with(rf.as_str()) || rf.ends_with(f.as_str()))
-        })
-        .collect();
-    let query_hits_inactive_file = !scoped_inactive_code_files.is_empty();
-    let inactive_feature_hint = if (query_hits_inactive_file || !inactive_regions.is_empty())
-        && !available_features.is_empty()
-    {
-        let sample: Vec<&str> = available_features
-            .iter()
-            .take(5)
-            .map(String::as_str)
-            .collect();
-        if available_features.len() > 5 {
-            Some(format!(
-                "Code in this file/symbol is inactive under current features; try parseltongue index --features {} ({} workspace features total; run `parseltongue index` to list all)",
-                sample.join(","),
-                available_features.len()
-            ))
-        } else {
-            Some(format!(
-                "Code in this file/symbol is inactive under current features; try parseltongue index --features {}",
-                sample.join(",")
-            ))
-        }
-    } else {
-        None
-    };
-
-    let has_rustc_errors = diagnostics
-        .iter()
-        .any(|d| d["evidence_source"] == "rustc" && d["severity"] == "error");
-    let l2_status = if has_rustc_errors {
-        "unavailable_or_partial_rustc_failed"
-    } else {
-        "available"
-    };
-
-    Ok(json!({
-        "query": trimmed,
-        "query_kind": query_kind,
-        "freshness": freshness.as_str(),
-        "features_indexed": features_indexed,
-        "available_feature_count": available_features.len(),
-        "cbm_project_name": cbm_project_name,
-        "definitions": definitions,
-        "trait_impls": {
-            "verified_impls": verified_impls,
-            "structural_impls": structural_impls,
-        },
-        "calls": {
-            "outgoing": outgoing_calls,
-            "incoming": incoming_calls,
-        },
-        "mir_hazards": {
-            "l2_status": l2_status,
-            "implicit_try": implicit_try,
-            "drops_and_unwind": drops_and_unwind,
-            "lock_guards_held": lock_guards_held,
-            "vtables": vtables,
-        },
-        "cfg_status": {
-            "inactive_code_files": scoped_inactive_code_files,
-            "workspace_inactive_file_count": workspace_inactive_file_count,
-            "inactive_regions": inactive_regions,
-            "inactive_feature_hint": inactive_feature_hint,
-        },
-        "diagnostics": diagnostics,
-    }))
+    execute_unified_symbol_inspect_with_options(db_path, workspace_root, query, &opts)
 }
 
 /// Validate a `parseltongue cbm <TOOL>` subcommand against CBM 0.12.1 tools.
@@ -1894,7 +1792,7 @@ pub fn merge_zero_call_macro_impls(
         if let Some(existing) = records.iter_mut().find(|r| {
             r.impl_kind == V2ImplKind::MacroExpanded
                 && r.file_path == file_path
-                && r.impl_type == impl_id
+                && (r.impl_def_path.as_deref() == Some(impl_id.as_str()) || r.impl_type == impl_id)
         }) {
             for m in methods {
                 if !existing.overridden_methods.contains(&m) {
@@ -1902,6 +1800,27 @@ pub fn merge_zero_call_macro_impls(
                 }
             }
             existing.overridden_methods.sort();
+            continue;
+        }
+        // Adopt the source identity of the enclosing macro template / sibling expansion
+        if let Some(idx) = find_enclosing_macro_identity_index(records, &file_path, line_start) {
+            if records[idx].evidence_source == MACRO_TEMPLATE_EVIDENCE {
+                let template = &mut records[idx];
+                template.evidence_source = "rustc_thir_macro_impl".to_string();
+                template.impl_def_path = Some(impl_id);
+                for m in methods {
+                    if !template.overridden_methods.contains(&m) {
+                        template.overridden_methods.push(m);
+                    }
+                }
+                template.overridden_methods.sort();
+            } else {
+                let mut sibling = records[idx].clone();
+                sibling.impl_def_path = Some(impl_id);
+                sibling.overridden_methods = methods.into_iter().collect();
+                sibling.evidence_source = "rustc_thir_macro_impl".to_string();
+                records.push(sibling);
+            }
             continue;
         }
         records.push(V2TraitImplRecord {
@@ -2007,115 +1926,2245 @@ impl Default for V2QueryOptions {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// v2.1.0 focused agent query API (`REQ-RUST-253.1` .. `REQ-RUST-257.1`)
+// ---------------------------------------------------------------------------------------------
+
+const CALL_RELATIONS_SQL: &str = "('direct_fn_def', 'indirect_fn_ptr', 'other_callable')";
+const EDGE_COLUMNS_SQL: &str = "build_config, relation, owner, target, file_path, line_start, col_start, \
+     evidence_source, detail_label, guard_types_json, basic_block, local_slot";
+
+/// `limit == 0` means "unbounded" for every focused verb.
+fn effective_row_limit(limit: usize) -> usize {
+    if limit == 0 { usize::MAX } else { limit }
+}
+
+/// Run a read-only query and return each row as a JSON object. Missing tables/columns
+/// (older snapshots) yield an empty result instead of an error.
+fn fetch_json_rows(conn: &Connection, sql: &str, params: &[String]) -> Vec<Map<String, Value>> {
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(mut rows) = stmt.query(duckdb::params_from_iter(params.iter())) else {
+        return Vec::new();
+    };
+    let col_count = rows.as_ref().map_or(0, duckdb::Statement::column_count);
+    let columns: Vec<String> = (0..col_count)
+        .map(|idx| {
+            rows.as_ref()
+                .and_then(|s| s.column_name(idx).ok())
+                .cloned()
+                .unwrap_or_else(|| format!("col_{idx}"))
+        })
+        .collect();
+    let mut out = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        let mut obj = Map::with_capacity(columns.len());
+        for (idx, col_name) in columns.iter().enumerate() {
+            let cell = row
+                .get_ref(idx)
+                .map(value_ref_to_json)
+                .unwrap_or(Value::Null);
+            obj.insert(col_name.clone(), cell);
+        }
+        out.push(obj);
+    }
+    out
+}
+
+fn count_sql_rows(conn: &Connection, sql: &str, params: &[String]) -> u64 {
+    fetch_json_rows(conn, sql, params)
+        .first()
+        .and_then(|row| row.values().next().and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn row_str<'a>(row: &'a Map<String, Value>, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn row_i64(row: &Map<String, Value>, key: &str) -> i64 {
+    row.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn is_file_like_query(trimmed: &str) -> bool {
+    trimmed.ends_with(".rs") || trimmed.contains('/')
+}
+
+/// SQL predicate matching a normalized path suffix bound as `?1` on a path-component boundary.
+fn sql_file_suffix_predicate(column: &str) -> String {
+    format!("({column} = ?1 OR {column} LIKE '%/' || ?1)")
+}
+
+fn paths_refer_to_same_file(a: &str, b: &str) -> bool {
+    file_path_matches_suffix(a, b) || file_path_matches_suffix(b, a)
+}
+
+fn serialized_json_len(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(0, |s| s.len())
+}
+
+// ----- path matching ---------------------------------------------------------------------------
+
+/// Remove every balanced `<...>` generic argument group from a rustc/RA path.
+fn strip_all_generic_args(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    let mut prev = '\0';
+    for ch in raw.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' if prev != '-' && depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+        prev = ch;
+    }
+    out
+}
+
+fn split_item_path_segments(raw: &str) -> Vec<String> {
+    let mut segments: Vec<String> = strip_all_generic_args(raw)
+        .split("::")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    while segments.len() > 1
+        && segments
+            .last()
+            .is_some_and(|s| s.starts_with("{closure") || s.starts_with("{constant"))
+    {
+        segments.pop();
+    }
+    segments
+}
+
+/// Candidate item paths for a rustc owner/target: `<Self as Trait>::m` yields both
+/// `Trait::m` and `Self::m`; plain paths yield themselves.
+fn candidate_item_paths(raw: &str) -> Vec<Vec<String>> {
+    let trimmed = raw.trim();
+    if let Some(body) = trimmed.strip_prefix('<') {
+        let mut depth = 1usize;
+        let mut close_idx = None;
+        let mut prev = '\0';
+        for (idx, ch) in body.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' if prev != '-' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            prev = ch;
+        }
+        if let Some(idx) = close_idx {
+            let inner = &body[..idx];
+            let rest = &body[idx + 1..];
+            if let Some((self_ty, trait_path)) = inner.split_once(" as ") {
+                return vec![
+                    split_item_path_segments(&format!("{trait_path}{rest}")),
+                    split_item_path_segments(&format!("{self_ty}{rest}")),
+                ];
+            }
+            return vec![split_item_path_segments(&format!("{inner}{rest}"))];
+        }
+    }
+    vec![split_item_path_segments(trimmed)]
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ItemPathMatch {
+    /// The path IS the queried item.
+    Direct,
+    /// The queried item is the parent of the final segment (trait/type -> member method).
+    Member,
+}
+
+fn match_query_segments(segments: &[String], query: &[String]) -> Option<ItemPathMatch> {
+    let (n, k) = (segments.len(), query.len());
+    if k == 0 || n < k {
+        return None;
+    }
+    if segments[n - k..] == *query {
+        return Some(ItemPathMatch::Direct);
+    }
+    if n > k && segments[n - k - 1..n - 1] == *query {
+        return Some(ItemPathMatch::Member);
+    }
+    None
+}
+
+fn shared_prefix_len(a: &[String], b: &[String]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn is_type_like_symbol_kind(kind: &str) -> bool {
+    let k = kind.to_ascii_lowercase();
+    [
+        "trait",
+        "struct",
+        "enum",
+        "union",
+        "type",
+        "class",
+        "interface",
+    ]
+    .iter()
+    .any(|tok| k.contains(tok))
+}
+
+// ----- symbol resolution -----------------------------------------------------------------------
+
+/// Resolved definition identities for a symbol query: `--file` and workspace/dependency scoping
+/// are applied here, BEFORE any ranking or row limit (`REQ-RUST-254.1 D`, `REQ-RUST-255.1 D`).
+struct ResolvedSymbolScope {
+    query_segments: Vec<String>,
+    /// Definitions in scope, already ranked deterministically.
+    selected: Vec<Map<String, Value>>,
+    /// Paths used to attribute edges to in-scope definitions.
+    selected_paths: Vec<Vec<String>>,
+    /// Paths of same-named definitions that are out of scope (other files / dependencies).
+    excluded_paths: Vec<Vec<String>>,
+    dependency_collisions: usize,
+    /// `Some("definition")` when `--file` resolved a definition, `Some("edge_location")` when it
+    /// fell back to filtering edge locations, `None` without `--file`.
+    file_scope_mode: Option<&'static str>,
+    allows_member_match: bool,
+}
+
+impl ResolvedSymbolScope {
+    fn last_segment(&self) -> &str {
+        self.query_segments.last().map_or("", String::as_str)
+    }
+
+    fn selected_symbol_ids(&self) -> Vec<String> {
+        self.selected
+            .iter()
+            .map(|d| row_str(d, "symbol_id").to_string())
+            .collect()
+    }
+
+    fn definition_sites(&self) -> Vec<(String, i64)> {
+        self.selected
+            .iter()
+            .filter_map(|d| {
+                let file = d.get("def_file").and_then(Value::as_str)?;
+                let line = d.get("def_line").and_then(Value::as_i64)?;
+                Some((file.to_string(), line))
+            })
+            .collect()
+    }
+
+    /// Decide whether a rustc owner/target path refers to one of the in-scope definitions.
+    fn classify_item_path(&self, raw: &str) -> Option<ItemPathMatch> {
+        let candidates = candidate_item_paths(raw);
+        let mut best: Option<ItemPathMatch> = None;
+        for cand in &candidates {
+            match match_query_segments(cand, &self.query_segments) {
+                Some(ItemPathMatch::Direct) => {
+                    best = Some(ItemPathMatch::Direct);
+                    break;
+                }
+                Some(ItemPathMatch::Member) if self.allows_member_match => {
+                    best = Some(ItemPathMatch::Member);
+                }
+                _ => {}
+            }
+        }
+        let found = best?;
+        if self.excluded_paths.is_empty() {
+            return Some(found);
+        }
+        let score = |paths: &[Vec<String>]| -> usize {
+            paths
+                .iter()
+                .flat_map(|p| candidates.iter().map(move |c| shared_prefix_len(p, c)))
+                .max()
+                .unwrap_or(0)
+        };
+        (score(&self.selected_paths) >= score(&self.excluded_paths)).then_some(found)
+    }
+}
+
+fn resolve_symbol_scope(
+    conn: &Connection,
+    query: &str,
+    opts: &V2QueryOptions,
+    two_step_file: bool,
+) -> ResolvedSymbolScope {
+    let trimmed = query.trim();
+    let query_segments = split_item_path_segments(trimmed);
+    let last = query_segments.last().cloned().unwrap_or_default();
+    let order = "ORDER BY CASE WHEN origin = 'workspace' THEN 0 ELSE 1 END, ref_count DESC, \
+                 def_file, def_line, symbol_id";
+    let mut all = fetch_json_rows(
+        conn,
+        &format!(
+            "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature, def_file, \
+                    def_line, ref_count, origin
+             FROM v2_ra_symbols WHERE symbol_short = ?1 {order}"
+        ),
+        std::slice::from_ref(&last),
+    );
+    if all.is_empty() {
+        // Pre-v2.1.0 snapshots have no `origin` column
+        all = fetch_json_rows(
+            conn,
+            "SELECT symbol_id, symbol_short, module_path, symbol_kind, signature, def_file, \
+                    def_line, ref_count,
+                    CASE WHEN def_file IS NULL THEN 'dependency' ELSE 'workspace' END AS origin
+             FROM v2_ra_symbols WHERE symbol_short = ?1
+             ORDER BY 9 DESC, ref_count DESC, def_file, def_line, symbol_id",
+            std::slice::from_ref(&last),
+        );
+    }
+    if query_segments.len() > 1 {
+        all.retain(|d| {
+            let path = split_item_path_segments(row_str(d, "symbol_id"));
+            match_query_segments(&path, &query_segments) == Some(ItemPathMatch::Direct)
+        });
+    }
+
+    let is_in_origin_scope =
+        |d: &Map<String, Value>| opts.include_deps || row_str(d, "origin") == "workspace";
+    let dependency_collisions = all.iter().filter(|d| !is_in_origin_scope(d)).count();
+    let in_file = |d: &Map<String, Value>, filter: &str| {
+        d.get("def_file")
+            .and_then(Value::as_str)
+            .is_some_and(|fp| file_path_matches_suffix(fp, filter))
+    };
+
+    let mut file_scope_mode = None;
+    let mut selected_flags: Vec<bool> = all.iter().map(is_in_origin_scope).collect();
+    if let Some(filter) = opts.file_filter.as_deref() {
+        let any_in_file = all
+            .iter()
+            .zip(&selected_flags)
+            .any(|(d, sel)| *sel && in_file(d, filter));
+        if any_in_file || !two_step_file {
+            file_scope_mode = Some("definition");
+            for (d, sel) in all.iter().zip(selected_flags.iter_mut()) {
+                *sel = *sel && in_file(d, filter);
+            }
+        } else {
+            file_scope_mode = Some("edge_location");
+        }
+    }
+
+    let mut selected = Vec::new();
+    let mut selected_paths = Vec::new();
+    let mut excluded_paths = Vec::new();
+    for (d, sel) in all.into_iter().zip(selected_flags) {
+        let path = split_item_path_segments(row_str(&d, "symbol_id"));
+        if sel {
+            selected_paths.push(path);
+            selected.push(d);
+        } else {
+            excluded_paths.push(path);
+        }
+    }
+    // With no in-scope definition there is nothing to disambiguate against: workspace code that
+    // calls a dependency item must still be attributable to it.
+    if selected.is_empty() && file_scope_mode != Some("definition") {
+        excluded_paths.clear();
+    }
+    let allows_member_match = selected
+        .iter()
+        .any(|d| is_type_like_symbol_kind(row_str(d, "symbol_kind")))
+        || last.chars().next().is_some_and(char::is_uppercase);
+
+    ResolvedSymbolScope {
+        query_segments,
+        selected,
+        selected_paths,
+        excluded_paths,
+        dependency_collisions,
+        file_scope_mode,
+        allows_member_match,
+    }
+}
+
+fn file_scope_json(scope: &ResolvedSymbolScope, opts: &V2QueryOptions) -> Option<Value> {
+    let mode = scope.file_scope_mode?;
+    Some(json!({ "file": opts.file_filter, "mode": mode }))
+}
+
+// ----- edges -----------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ScopedEdgeRow {
+    build_config: String,
+    relation: String,
+    owner: String,
+    target: String,
+    file_path: String,
+    line: i64,
+    col: i64,
+    evidence: String,
+    detail: Option<String>,
+    guard_types: Vec<String>,
+    basic_block: Option<String>,
+    local_slot: Option<String>,
+}
+
+impl ScopedEdgeRow {
+    fn from_json_row(row: &Map<String, Value>) -> Self {
+        let opt = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+        Self {
+            build_config: row_str(row, "build_config").to_string(),
+            relation: row_str(row, "relation").to_string(),
+            owner: row_str(row, "owner").to_string(),
+            target: row_str(row, "target").to_string(),
+            file_path: row_str(row, "file_path").to_string(),
+            line: row_i64(row, "line_start"),
+            col: row_i64(row, "col_start"),
+            evidence: row_str(row, "evidence_source").to_string(),
+            detail: opt("detail_label").filter(|s| !s.is_empty()),
+            guard_types: serde_json::from_str(row_str(row, "guard_types_json")).unwrap_or_default(),
+            basic_block: opt("basic_block"),
+            local_slot: opt("local_slot"),
+        }
+    }
+
+    /// Compact edge JSON: null `detail_label` and empty `guard_types` are omitted.
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("build_config".into(), json!(self.build_config));
+        obj.insert("relation".into(), json!(self.relation));
+        obj.insert("owner".into(), json!(self.owner));
+        obj.insert("target".into(), json!(self.target));
+        obj.insert("file_path".into(), json!(self.file_path));
+        obj.insert("line_start".into(), json!(self.line));
+        obj.insert("evidence_source".into(), json!(self.evidence));
+        if let Some(detail) = &self.detail {
+            obj.insert("detail_label".into(), json!(detail));
+        }
+        if !self.guard_types.is_empty() {
+            obj.insert("guard_types".into(), json!(self.guard_types));
+        }
+        Value::Object(obj)
+    }
+}
+
+fn fetch_edge_rows(conn: &Connection, predicate: &str, params: &[String]) -> Vec<ScopedEdgeRow> {
+    fetch_json_rows(
+        conn,
+        &format!(
+            "SELECT {EDGE_COLUMNS_SQL} FROM v2_edges WHERE {predicate}
+             ORDER BY file_path, line_start, col_start, owner, target, relation, build_config"
+        ),
+        params,
+    )
+    .iter()
+    .map(ScopedEdgeRow::from_json_row)
+    .collect()
+}
+
+type ImplSpan = (String, i64, i64);
+
+/// Edges located inside matched impl blocks (narrowest enclosing literal impl wins).
+fn fetch_impl_span_edges(
+    conn: &Connection,
+    relation_predicate: &str,
+    spans: &[ImplSpan],
+) -> Vec<ScopedEdgeRow> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let mut literal_spans: std::collections::HashMap<String, Vec<(i64, i64)>> =
+        std::collections::HashMap::new();
+    for row in fetch_json_rows(
+        conn,
+        "SELECT file_path, line_start, line_end FROM v2_trait_impls
+         WHERE impl_kind != 'macro_expanded'",
+        &[],
+    ) {
+        literal_spans
+            .entry(row_str(&row, "file_path").to_string())
+            .or_default()
+            .push((row_i64(&row, "line_start"), row_i64(&row, "line_end")));
+    }
+    let unique: std::collections::BTreeSet<&ImplSpan> = spans.iter().collect();
+    let mut out = Vec::new();
+    for (fp, ls, le) in unique {
+        let rows = fetch_edge_rows(
+            conn,
+            &format!(
+                "{relation_predicate} AND file_path = ?1 AND line_start >= {ls} AND line_start <= {le}"
+            ),
+            std::slice::from_ref(fp),
+        );
+        for r in rows {
+            let narrowest = literal_spans.get(&r.file_path).and_then(|all| {
+                all.iter()
+                    .filter(|(s, e)| *s <= r.line && r.line <= *e)
+                    .min_by_key(|(s, e)| e.saturating_sub(*s))
+                    .copied()
+            });
+            if narrowest.is_none() || narrowest == Some((*ls, *le)) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+struct CallBucket {
+    edges: Vec<ScopedEdgeRow>,
+    member_methods: std::collections::BTreeSet<String>,
+}
+
+/// Per-bucket call query (`REQ-RUST-254.1 A-B`): direction comes from which side of the edge the
+/// resolved identity sits on, never from substring heuristics, and ordering is deterministic.
+fn collect_call_bucket(
+    conn: &Connection,
+    scope: &ResolvedSymbolScope,
+    opts: &V2QueryOptions,
+    incoming: bool,
+    impl_spans: &[ImplSpan],
+) -> CallBucket {
+    let column = if incoming { "target" } else { "owner" };
+    let like = format!("%{}%", scope.last_segment());
+    let mut member_methods = std::collections::BTreeSet::new();
+    let mut edges: Vec<ScopedEdgeRow> = fetch_edge_rows(
+        conn,
+        &format!("relation IN {CALL_RELATIONS_SQL} AND {column} LIKE ?1"),
+        std::slice::from_ref(&like),
+    )
+    .into_iter()
+    .filter(|r| {
+        let side = if incoming { &r.target } else { &r.owner };
+        match scope.classify_item_path(side) {
+            Some(ItemPathMatch::Member) => {
+                if incoming {
+                    member_methods.insert(extract_short_symbol_name(side));
+                }
+                true
+            }
+            Some(ItemPathMatch::Direct) => true,
+            None => false,
+        }
+    })
+    .collect();
+    if !incoming {
+        edges.extend(fetch_impl_span_edges(
+            conn,
+            &format!("relation IN {CALL_RELATIONS_SQL}"),
+            impl_spans,
+        ));
+    }
+    if scope.file_scope_mode == Some("edge_location")
+        && let Some(filter) = opts.file_filter.as_deref()
+    {
+        edges.retain(|r| file_path_matches_suffix(&r.file_path, filter));
+    }
+    edges.sort_by(|a, b| {
+        let key = |r: &ScopedEdgeRow| {
+            let (first, second) = if incoming {
+                (r.owner.clone(), r.target.clone())
+            } else {
+                (r.target.clone(), r.owner.clone())
+            };
+            (
+                r.file_path.clone(),
+                r.line,
+                r.col,
+                first,
+                second,
+                r.build_config.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    let mut seen = std::collections::HashSet::new();
+    edges.retain(|r| {
+        seen.insert((
+            r.build_config.clone(),
+            r.relation.clone(),
+            r.owner.clone(),
+            r.target.clone(),
+            r.file_path.clone(),
+            r.line,
+        ))
+    });
+    CallBucket {
+        edges,
+        member_methods,
+    }
+}
+
+fn truncate_to_json<T>(items: &[T], limit: usize, to_json: impl Fn(&T) -> Value) -> Vec<Value> {
+    items
+        .iter()
+        .take(effective_row_limit(limit))
+        .map(to_json)
+        .collect()
+}
+
+// ----- snapshot context ------------------------------------------------------------------------
+
+struct SnapshotQueryContext {
+    meta_rows: Vec<V2IndexMetadataRecord>,
+    freshness: SnapshotFreshnessState,
+    features_indexed: Vec<String>,
+    available_features: Vec<String>,
+    enabled_features: std::collections::BTreeSet<String>,
+    inactive_code_files: Vec<String>,
+    cbm_project_name: Option<String>,
+}
+
+fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> SnapshotQueryContext {
+    let meta_rows = read_snapshot_index_metadata(db_path).unwrap_or_default();
+    let freshness =
+        crate::workspace_fingerprint_scanner::compute_workspace_file_stamp(workspace_root)
+            .ok()
+            .as_ref()
+            .map_or(SnapshotFreshnessState::Unavailable, |s| {
+                crate::workspace_fingerprint_scanner::evaluate_workspace_metadata_freshness(
+                    &meta_rows, s,
+                )
+            });
+    let features_indexed = meta_rows
+        .iter()
+        .map(|m| {
+            if m.features_csv.is_empty() {
+                "default".to_string()
+            } else {
+                m.features_csv.clone()
+            }
+        })
+        .collect();
+    let parse_list = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
+    let available_features = meta_rows
+        .first()
+        .map(|m| parse_list(&m.available_features_json))
+        .unwrap_or_default();
+    let inactive_code_files = meta_rows
+        .first()
+        .map(|m| parse_list(&m.inactive_code_files_json))
+        .unwrap_or_default();
+    let mut enabled_features = std::collections::BTreeSet::new();
+    for m in &meta_rows {
+        enabled_features.extend(parse_list(&m.effective_features_json));
+        enabled_features.extend(
+            m.features_csv
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string),
+        );
+    }
+    let cbm_project_name = meta_rows.first().and_then(|m| m.cbm_project_name.clone());
+    SnapshotQueryContext {
+        meta_rows,
+        freshness,
+        features_indexed,
+        available_features,
+        enabled_features,
+        inactive_code_files,
+        cbm_project_name,
+    }
+}
+
+/// Which target kinds were actually indexed, so an empty `incoming` list is never mistaken for
+/// "no callers" when test targets were skipped (`REQ-RUST-254.1 C`).
+fn build_incoming_coverage(ctx: &SnapshotQueryContext) -> Value {
+    let mut indexed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut skipped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for meta in &ctx.meta_rows {
+        let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&meta.target_coverage_json)
+        else {
+            continue;
+        };
+        for entry in entries {
+            let Some(kind) = entry.get("kind").and_then(Value::as_str) else {
+                continue;
+            };
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("indexed");
+            if status == "indexed" {
+                indexed.insert(kind.to_string());
+            } else {
+                skipped.insert(kind.to_string());
+            }
+        }
+    }
+    let skipped: Vec<String> = skipped.difference(&indexed).cloned().collect();
+    let include_tests = ctx.meta_rows.iter().any(|m| m.include_tests);
+    let test_targets_indexed = indexed
+        .iter()
+        .any(|k| k.to_ascii_lowercase().contains("test"));
+    let mut obj = Map::new();
+    obj.insert("indexed_target_kinds".into(), json!(indexed));
+    obj.insert("skipped_target_kinds".into(), json!(skipped));
+    obj.insert("test_targets_indexed".into(), json!(test_targets_indexed));
+    obj.insert("include_tests".into(), json!(include_tests));
+    if !test_targets_indexed {
+        obj.insert(
+            "note".into(),
+            json!("test/bench/example targets were not indexed; callers inside them are not visible (re-index with --include-tests)"),
+        );
+    }
+    Value::Object(obj)
+}
+
+// ----- definitions / callers / callees ---------------------------------------------------------
+
+/// `parseltongue defs <SYMBOL>`: workspace-only by default; `--file` scopes BEFORE ranking/limit.
 pub fn execute_symbol_defs(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "definitions": [], "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let conn = open_readonly_connection(db_path)?;
+    let scope = resolve_symbol_scope(&conn, query, opts, false);
+    let total = scope.selected.len();
+    let definitions = truncate_to_json(&scope.selected, opts.limit, |d| Value::Object(d.clone()));
+    let mut out = Map::new();
+    out.insert("query".into(), json!(query.trim()));
+    if let Some(fs) = file_scope_json(&scope, opts) {
+        out.insert("file_scope".into(), fs);
+    }
+    out.insert("total".into(), json!(total));
+    out.insert("returned".into(), json!(definitions.len()));
+    out.insert("truncated".into(), json!(definitions.len() < total));
+    out.insert(
+        "dependency_collisions".into(),
+        json!(scope.dependency_collisions),
+    );
+    out.insert("definitions".into(), Value::Array(definitions));
+    Ok(Value::Object(out))
 }
 
+fn query_matched_impl_spans(
+    conn: &Connection,
+    query: &str,
+    opts: &V2QueryOptions,
+) -> Vec<ImplSpan> {
+    query_impl_rows(conn, query.trim(), false, opts)
+        .iter()
+        .map(|r| {
+            (
+                row_str(r, "file_path").to_string(),
+                row_i64(r, "line_start"),
+                row_i64(r, "line_end"),
+            )
+        })
+        .collect()
+}
+
+/// `parseltongue callers <SYMBOL>`: separate incoming query with trait/type -> member-method
+/// resolution and two-step `--file` (resolve the definition, then return ALL its callers).
 pub fn execute_symbol_callers(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "incoming": [], "total": 0, "returned": 0, "truncated": false }))
+    let conn = open_readonly_connection(db_path)?;
+    let ctx = load_snapshot_query_context(db_path, workspace_root);
+    let scope = resolve_symbol_scope(&conn, query, opts, true);
+    let bucket = collect_call_bucket(&conn, &scope, opts, true, &[]);
+    let total = bucket.edges.len();
+    let incoming = truncate_to_json(&bucket.edges, opts.limit, ScopedEdgeRow::to_json);
+
+    // Reference sites of the resolved symbol(s) that no call edge accounts for
+    let edge_sites: std::collections::HashSet<(&str, i64)> = bucket
+        .edges
+        .iter()
+        .map(|e| (e.file_path.as_str(), e.line))
+        .collect();
+    let unresolved_all: Vec<Value> = query_reference_rows(&conn, &scope, opts)
+        .into_iter()
+        .filter(|r| {
+            row_str(r, "ref_kind") != "definition"
+                && !edge_sites.contains(&(row_str(r, "file_path"), row_i64(r, "line_start")))
+        })
+        .map(|r| {
+            json!({
+                "file_path": row_str(&r, "file_path"),
+                "line_start": row_i64(&r, "line_start"),
+                "ref_kind": row_str(&r, "ref_kind"),
+            })
+        })
+        .collect();
+    let unresolved_total = unresolved_all.len();
+    let unresolved: Vec<Value> = unresolved_all
+        .into_iter()
+        .take(effective_row_limit(opts.limit))
+        .collect();
+
+    let mut out = Map::new();
+    out.insert("query".into(), json!(query.trim()));
+    if let Some(fs) = file_scope_json(&scope, opts) {
+        out.insert("file_scope".into(), fs);
+    }
+    out.insert(
+        "resolved_definitions".into(),
+        json!(scope.selected_symbol_ids()),
+    );
+    out.insert(
+        "resolved_member_methods".into(),
+        json!(bucket.member_methods),
+    );
+    out.insert("total".into(), json!(total));
+    out.insert("returned".into(), json!(incoming.len()));
+    out.insert("truncated".into(), json!(incoming.len() < total));
+    out.insert("incoming".into(), Value::Array(incoming));
+    out.insert("unresolved_reference_total".into(), json!(unresolved_total));
+    out.insert(
+        "unresolved_reference_sites".into(),
+        Value::Array(unresolved),
+    );
+    out.insert("incoming_coverage".into(), build_incoming_coverage(&ctx));
+    Ok(Value::Object(out))
 }
 
+/// `parseltongue callees <SYMBOL>`: separate outgoing query, deterministic order.
 pub fn execute_symbol_callees(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "outgoing": [], "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let conn = open_readonly_connection(db_path)?;
+    let scope = resolve_symbol_scope(&conn, query, opts, true);
+    let spans = query_matched_impl_spans(&conn, query, opts);
+    let bucket = collect_call_bucket(&conn, &scope, opts, false, &spans);
+    let total = bucket.edges.len();
+    let outgoing = truncate_to_json(&bucket.edges, opts.limit, ScopedEdgeRow::to_json);
+    let mut out = Map::new();
+    out.insert("query".into(), json!(query.trim()));
+    if let Some(fs) = file_scope_json(&scope, opts) {
+        out.insert("file_scope".into(), fs);
+    }
+    out.insert("total".into(), json!(total));
+    out.insert("returned".into(), json!(outgoing.len()));
+    out.insert("truncated".into(), json!(outgoing.len() < total));
+    out.insert("outgoing".into(), Value::Array(outgoing));
+    Ok(Value::Object(out))
 }
 
+// ----- trait impls -----------------------------------------------------------------------------
+
+fn contains_identifier(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident(c));
+        let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_ident(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Raw `v2_trait_impls` rows matching a symbol (trait or self type) or a file, ordered.
+fn query_impl_rows(
+    conn: &Connection,
+    trimmed: &str,
+    is_file_query: bool,
+    opts: &V2QueryOptions,
+) -> Vec<Map<String, Value>> {
+    let base = "trait_name, impl_type, impl_kind, impl_header, file_path, line_start, line_end, \
+                overridden_methods_json, inherited_default_methods_json, default_methods_status, \
+                evidence_source";
+    let order = "ORDER BY file_path, line_start, trait_name, impl_type";
+    let (predicate, param) = if is_file_query {
+        (
+            sql_file_suffix_predicate("file_path"),
+            normalize_lookup_path(trimmed),
+        )
+    } else {
+        (
+            "(trait_name LIKE ?1 OR impl_type LIKE ?1)".to_string(),
+            format!("%{}%", extract_short_symbol_name(trimmed)),
+        )
+    };
+    let params = [param];
+    let mut rows = fetch_json_rows(
+        conn,
+        &format!(
+            "SELECT {base}, impl_def_path, impl_generics, where_clause, is_blanket
+             FROM v2_trait_impls WHERE {predicate} {order}, impl_def_path"
+        ),
+        &params,
+    );
+    if rows.is_empty() {
+        // Pre-v2.1.0 snapshots lack the identity columns
+        rows = fetch_json_rows(
+            conn,
+            &format!("SELECT {base} FROM v2_trait_impls WHERE {predicate} {order}"),
+            &params,
+        );
+    }
+    if !is_file_query {
+        let short = extract_short_symbol_name(trimmed);
+        rows.retain(|r| {
+            contains_identifier(row_str(r, "trait_name"), &short)
+                || contains_identifier(row_str(r, "impl_type"), &short)
+        });
+    }
+    if let Some(filter) = opts.file_filter.as_deref() {
+        rows.retain(|r| file_path_matches_suffix(row_str(r, "file_path"), filter));
+    }
+    rows
+}
+
+fn split_top_level_commas(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    let mut prev = '\0';
+    for ch in raw.chars() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' if prev == '-' => {}
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth <= 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+                prev = ch;
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+        prev = ch;
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+/// Bounds that constrain a blanket impl's self type parameter, e.g. `T: AsRef<[u8]>`.
+fn blanket_impl_type_bounds(
+    impl_type: &str,
+    impl_generics: &str,
+    where_clause: &str,
+) -> Option<String> {
+    let param = impl_type.trim().trim_start_matches('&').trim();
+    let prefix = format!("{param}:");
+    let inner = impl_generics
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or("");
+    let mut bounds: Vec<String> = split_top_level_commas(inner)
+        .into_iter()
+        .chain(split_top_level_commas(where_clause))
+        .filter(|part| part.starts_with(&prefix))
+        .collect();
+    bounds.dedup();
+    if bounds.is_empty() {
+        None
+    } else {
+        Some(bounds.join(", "))
+    }
+}
+
+fn impl_row_to_json(row: &Map<String, Value>) -> Map<String, Value> {
+    let parse_list =
+        |key: &str| serde_json::from_str::<Value>(row_str(row, key)).unwrap_or_else(|_| json!([]));
+    let mut obj = Map::new();
+    for key in [
+        "trait_name",
+        "impl_type",
+        "impl_kind",
+        "impl_header",
+        "file_path",
+    ] {
+        obj.insert(key.into(), json!(row_str(row, key)));
+    }
+    obj.insert("line_start".into(), json!(row_i64(row, "line_start")));
+    obj.insert("line_end".into(), json!(row_i64(row, "line_end")));
+    obj.insert(
+        "overridden_methods".into(),
+        parse_list("overridden_methods_json"),
+    );
+    obj.insert(
+        "inherited_default_methods".into(),
+        parse_list("inherited_default_methods_json"),
+    );
+    obj.insert(
+        "default_methods_status".into(),
+        json!(row_str(row, "default_methods_status")),
+    );
+    obj.insert(
+        "evidence_source".into(),
+        json!(row_str(row, "evidence_source")),
+    );
+    if let Some(def_path) = row.get("impl_def_path").and_then(Value::as_str) {
+        obj.insert("impl_def_path".into(), json!(def_path));
+    }
+    let generics = row_str(row, "impl_generics");
+    let where_clause = row_str(row, "where_clause");
+    let is_blanket = row
+        .get("is_blanket")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    obj.insert("impl_generics".into(), json!(generics));
+    obj.insert("where_clause".into(), json!(where_clause));
+    obj.insert("is_blanket".into(), json!(is_blanket));
+    if is_blanket
+        && let Some(bounds) =
+            blanket_impl_type_bounds(row_str(row, "impl_type"), generics, where_clause)
+    {
+        obj.insert("impl_type_bounds".into(), json!(bounds));
+    }
+    obj
+}
+
+/// Convert impl rows to output entries. Unless `full`, repeated macro expansions sharing
+/// `(trait_name, file_path, line_start)` collapse into one entry with `count` +
+/// `sample_impl_types` (`REQ-RUST-255.1 A`).
+fn build_impl_entries(rows: &[Map<String, Value>], full: bool) -> Vec<Value> {
+    if full {
+        return rows
+            .iter()
+            .map(|r| Value::Object(impl_row_to_json(r)))
+            .collect();
+    }
+    let mut entries: Vec<Map<String, Value>> = Vec::new();
+    let mut samples: Vec<Vec<String>> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let mut group_index: std::collections::HashMap<(String, String, i64), usize> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let is_macro = row_str(row, "impl_kind") == "macro_expanded";
+        let key = (
+            row_str(row, "trait_name").to_string(),
+            row_str(row, "file_path").to_string(),
+            row_i64(row, "line_start"),
+        );
+        let sample = row
+            .get("impl_def_path")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| row_str(row, "impl_type"))
+            .to_string();
+        if is_macro && let Some(&idx) = group_index.get(&key) {
+            counts[idx] += 1;
+            if samples[idx].len() < 3 && !samples[idx].contains(&sample) {
+                samples[idx].push(sample);
+            }
+            continue;
+        }
+        if is_macro {
+            group_index.insert(key, entries.len());
+        }
+        entries.push(impl_row_to_json(row));
+        samples.push(vec![sample]);
+        counts.push(1);
+    }
+    entries
+        .into_iter()
+        .zip(samples)
+        .zip(counts)
+        .map(|((mut entry, sample), count)| {
+            if count > 1 {
+                entry.remove("impl_def_path");
+                entry.insert("count".into(), json!(count));
+                entry.insert("sample_impl_types".into(), json!(sample));
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+/// `parseltongue impls <TRAIT_OR_TYPE>`.
 pub fn execute_symbol_impls(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "trait_impls": [], "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let conn = open_readonly_connection(db_path)?;
+    let trimmed = query.trim();
+    let rows = query_impl_rows(&conn, trimmed, is_file_like_query(trimmed), opts);
+    let mut entries = build_impl_entries(&rows, opts.full);
+    let total = entries.len();
+    entries.truncate(effective_row_limit(opts.limit));
+    Ok(json!({
+        "query": trimmed,
+        "total": total,
+        "total_rows": rows.len(),
+        "returned": entries.len(),
+        "truncated": entries.len() < total,
+        "grouped": !opts.full,
+        "trait_impls": entries,
+    }))
 }
 
+// ----- MIR hazards -----------------------------------------------------------------------------
+
+const HAZARD_BUCKETS: [&str; 5] = [
+    "implicit_try",
+    "drops_and_unwind",
+    "lock_guards_held",
+    "vtables",
+    "slice_unsize",
+];
+
+fn hazard_bucket_for_relation(relation: &str) -> Option<usize> {
+    match relation {
+        "implicit_try" => Some(0),
+        "implicit_drop" | "unwind_cleanup" => Some(1),
+        "live_guard_at_call" => Some(2),
+        "vtable_unsize" => Some(3),
+        "slice_unsize" => Some(4),
+        _ => None,
+    }
+}
+
+fn resolve_visible_hazard_buckets(opts: &V2QueryOptions) -> Result<Vec<usize>, V2StoreQueryError> {
+    match opts.kind_filter.as_deref().map(str::trim) {
+        None | Some("") | Some("all") => Ok(if opts.full {
+            vec![0, 1, 2, 3, 4]
+        } else {
+            vec![0, 1, 2, 3]
+        }),
+        Some("try") => Ok(vec![0]),
+        Some("drop") => Ok(vec![1]),
+        Some("guard") => Ok(vec![2]),
+        Some("vtable") => Ok(vec![3]),
+        Some("slice") => Ok(vec![4]),
+        Some(other) => Err(V2StoreQueryError::ParseFailure {
+            detail: format!(
+                "unknown hazard kind `{other}`; expected one of: try, drop, guard, vtable, slice"
+            ),
+        }),
+    }
+}
+
+struct HazardAggregate {
+    /// `(bucket name, aggregated groups)` for every visible bucket, in fixed order.
+    buckets: Vec<(&'static str, Vec<Value>)>,
+    plain_drops_summary: Option<Value>,
+    total_rows: usize,
+}
+
+/// Aggregate MIR control-flow rows by `(relation, file, line, normalized target, drop class)`
+/// (`REQ-RUST-256.1 C`). Guard/resource drops stay individual; plain drops are summarized unless
+/// `full`.
+fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) -> HazardAggregate {
+    #[derive(Default)]
+    struct Acc {
+        count: usize,
+        owners: std::collections::BTreeSet<String>,
+        guards: std::collections::BTreeSet<String>,
+    }
+    type GroupKey = (usize, u8, String, i64, String, String, String);
+    let mut groups: std::collections::BTreeMap<GroupKey, Acc> = std::collections::BTreeMap::new();
+    let mut total_rows = 0usize;
+    for row in rows {
+        let Some(bucket) = hazard_bucket_for_relation(&row.relation) else {
+            continue;
+        };
+        if !visible.contains(&bucket) {
+            continue;
+        }
+        total_rows += 1;
+        let (class_rank, drop_class) = if bucket == 1 {
+            let class = match row.detail.as_deref() {
+                Some(label @ ("guard" | "resource" | "plain")) => label,
+                _ => parseltongue_core_row_types::classify_drop_significance(&row.target),
+            };
+            let rank = match class {
+                "guard" => 0,
+                "resource" => 1,
+                _ => 2,
+            };
+            (rank, class.to_string())
+        } else {
+            (0, "none".to_string())
+        };
+        let key = (
+            bucket,
+            class_rank,
+            row.file_path.clone(),
+            row.line,
+            row.relation.clone(),
+            parseltongue_core_row_types::normalize_mir_target_for_grouping(&row.target),
+            drop_class,
+        );
+        let acc = groups.entry(key).or_default();
+        acc.count += 1;
+        acc.owners.insert(row.owner.clone());
+        acc.guards.extend(row.guard_types.iter().cloned());
+    }
+
+    let mut buckets: Vec<(&'static str, Vec<Value>)> = visible
+        .iter()
+        .map(|idx| (HAZARD_BUCKETS[*idx], Vec::new()))
+        .collect();
+    let mut plain_rows = 0usize;
+    let mut plain_groups = 0usize;
+    for ((bucket, _, file_path, line, relation, target, drop_class), acc) in groups {
+        if bucket == 1 && drop_class == "plain" && !full {
+            plain_rows += acc.count;
+            plain_groups += 1;
+            continue;
+        }
+        let mut obj = Map::new();
+        obj.insert("relation".into(), json!(relation));
+        obj.insert("file_path".into(), json!(file_path));
+        obj.insert("line_start".into(), json!(line));
+        obj.insert("target".into(), json!(target));
+        obj.insert("drop_class".into(), json!(drop_class));
+        obj.insert("count".into(), json!(acc.count));
+        obj.insert("owner_count".into(), json!(acc.owners.len()));
+        obj.insert(
+            "sample_owners".into(),
+            json!(acc.owners.iter().take(3).collect::<Vec<_>>()),
+        );
+        if !acc.guards.is_empty() {
+            obj.insert("guard_types".into(), json!(acc.guards));
+        }
+        if let Some(slot) = visible.iter().position(|v| *v == bucket) {
+            buckets[slot].1.push(Value::Object(obj));
+        }
+    }
+    let plain_drops_summary = (plain_rows > 0).then(|| {
+        json!({
+            "count": plain_rows,
+            "group_count": plain_groups,
+            "note": "plain value drops (Vec/String/Box/...) are summarized; pass --full to list them",
+        })
+    });
+    HazardAggregate {
+        buckets,
+        plain_drops_summary,
+        total_rows,
+    }
+}
+
+fn collect_hazard_rows(
+    conn: &Connection,
+    trimmed: &str,
+    scope: Option<&ResolvedSymbolScope>,
+    impl_spans: &[ImplSpan],
+    opts: &V2QueryOptions,
+) -> Vec<ScopedEdgeRow> {
+    let relation_predicate = format!("relation NOT IN {CALL_RELATIONS_SQL}");
+    let mut rows = match scope {
+        None => fetch_edge_rows(
+            conn,
+            &format!(
+                "{relation_predicate} AND {}",
+                sql_file_suffix_predicate("file_path")
+            ),
+            &[normalize_lookup_path(trimmed)],
+        ),
+        Some(scope) => {
+            let like = format!("%{}%", scope.last_segment());
+            let mut rows: Vec<ScopedEdgeRow> = fetch_edge_rows(
+                conn,
+                &format!("{relation_predicate} AND owner LIKE ?1"),
+                std::slice::from_ref(&like),
+            )
+            .into_iter()
+            .filter(|r| scope.classify_item_path(&r.owner).is_some())
+            .collect();
+            rows.extend(fetch_impl_span_edges(conn, &relation_predicate, impl_spans));
+            rows
+        }
+    };
+    if let Some(filter) = opts.file_filter.as_deref() {
+        rows.retain(|r| file_path_matches_suffix(&r.file_path, filter));
+    }
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|r| {
+        seen.insert((
+            r.build_config.clone(),
+            r.relation.clone(),
+            r.owner.clone(),
+            r.target.clone(),
+            r.file_path.clone(),
+            (r.line, r.col),
+            r.basic_block.clone(),
+            r.local_slot.clone(),
+        ))
+    });
+    rows
+}
+
+/// `parseltongue hazards <SYMBOL_OR_FILE> [--kind try|drop|guard|vtable|slice]`.
 pub fn execute_symbol_hazards(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "mir_hazards": {}, "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let visible = resolve_visible_hazard_buckets(opts)?;
+    let conn = open_readonly_connection(db_path)?;
+    let trimmed = query.trim();
+    let rows = if is_file_like_query(trimmed) {
+        collect_hazard_rows(&conn, trimmed, None, &[], opts)
+    } else {
+        let scope = resolve_symbol_scope(&conn, trimmed, opts, true);
+        let spans = query_matched_impl_spans(&conn, trimmed, opts);
+        collect_hazard_rows(&conn, trimmed, Some(&scope), &spans, opts)
+    };
+    let aggregate = aggregate_hazard_rows(&rows, &visible, opts.full);
+    let cap = effective_row_limit(opts.limit);
+    let mut hazards = Map::new();
+    let mut total = 0usize;
+    let mut returned = 0usize;
+    for (name, groups) in aggregate.buckets {
+        total += groups.len();
+        let shown: Vec<Value> = groups.into_iter().take(cap).collect();
+        returned += shown.len();
+        hazards.insert(name.to_string(), Value::Array(shown));
+    }
+    if let Some(summary) = aggregate.plain_drops_summary {
+        hazards.insert("plain_drops_summary".into(), summary);
+    }
+    Ok(json!({
+        "query": trimmed,
+        "totals": { "rows": aggregate.total_rows, "groups": total },
+        "total": total,
+        "returned": returned,
+        "truncated": returned < total,
+        "mir_hazards": hazards,
+    }))
 }
 
+// ----- diagnostics + cfg -----------------------------------------------------------------------
+
+fn fetch_ordered_diagnostic_rows(conn: &Connection) -> Vec<Map<String, Value>> {
+    let columns = "crate_name, file_path, line_start, line_end, col_start, severity, code, \
+                   message, evidence_source";
+    let rows = fetch_json_rows(
+        conn,
+        &format!(
+            "SELECT {columns} FROM v2_diagnostics
+             ORDER BY severity_rank, file_path, line_start, col_start, code, message"
+        ),
+        &[],
+    );
+    if !rows.is_empty() {
+        return rows;
+    }
+    fetch_json_rows(
+        conn,
+        &format!(
+            "SELECT {columns} FROM v2_diagnostics
+             ORDER BY file_path, line_start, col_start, code, message"
+        ),
+        &[],
+    )
+}
+
+fn is_inactive_code_row(row: &Map<String, Value>) -> bool {
+    row_str(row, "code").contains("inactive_code")
+}
+
+struct CfgStatusEvidence {
+    inactive_code_files: Vec<String>,
+    workspace_inactive_file_count: usize,
+    inactive_regions: Vec<Value>,
+    inactive_feature_hint: Option<String>,
+}
+
+/// Evidence-backed cfg status (`REQ-RUST-257.1 B-C`). A feature hint is emitted only when a
+/// `feature = "x" is disabled` region covers the queried file or definition span, `x` is a real
+/// workspace feature, and `x` is not already enabled in the indexed build.
+fn compute_cfg_status_evidence(
+    ctx: &SnapshotQueryContext,
+    diagnostic_rows: &[Map<String, Value>],
+    trimmed: &str,
+    is_file_query: bool,
+    related_files: &std::collections::BTreeSet<String>,
+    definition_sites: &[(String, i64)],
+) -> CfgStatusEvidence {
+    let is_related = |file: &str| {
+        related_files
+            .iter()
+            .any(|rf| paths_refer_to_same_file(file, rf))
+    };
+    let mut inactive_regions = Vec::new();
+    let mut any_parsed = false;
+    let mut any_covering = false;
+    let mut hint_features: Vec<String> = Vec::new();
+    let mut hint_site: Option<String> = None;
+
+    for row in diagnostic_rows.iter().filter(|r| is_inactive_code_row(r)) {
+        let file = row_str(row, "file_path");
+        if !is_related(file) {
+            continue;
+        }
+        let (ls, le) = (row_i64(row, "line_start"), row_i64(row, "line_end"));
+        let message = row_str(row, "message");
+        let parsed = parseltongue_core_row_types::parse_cfg_inactive_message(message);
+        let mut region = Map::new();
+        region.insert("file_path".into(), json!(file));
+        region.insert("lines".into(), json!([ls, le]));
+        region.insert("message".into(), json!(message));
+        if let Some((kind, feature, polarity)) = &parsed {
+            region.insert("cfg_atom_kind".into(), json!(kind));
+            if let Some(feature) = feature {
+                region.insert("cfg_feature".into(), json!(feature));
+            }
+            region.insert("cfg_polarity".into(), json!(polarity));
+        }
+        inactive_regions.push(Value::Object(region));
+
+        let covers = is_file_query
+            || definition_sites.iter().any(|(def_file, def_line)| {
+                paths_refer_to_same_file(file, def_file)
+                    && ls <= *def_line
+                    && *def_line <= le.max(ls)
+            });
+        if !covers {
+            continue;
+        }
+        any_covering = true;
+        let Some((kind, feature, polarity)) = parsed else {
+            continue;
+        };
+        any_parsed = true;
+        if kind == "feature"
+            && polarity == "needs_enabled"
+            && let Some(feature) = feature
+            && ctx.available_features.contains(&feature)
+            && !ctx.enabled_features.contains(&feature)
+        {
+            if hint_site.is_none() {
+                hint_site = Some(format!("{file}:{ls}-{le}"));
+            }
+            if !hint_features.contains(&feature) {
+                hint_features.push(feature);
+            }
+        }
+    }
+
+    let workspace_inactive_file_count = ctx.inactive_code_files.len();
+    let inactive_code_files: Vec<String> = ctx
+        .inactive_code_files
+        .iter()
+        .filter(|f| f.contains(trimmed) || is_related(f))
+        .cloned()
+        .collect();
+
+    let inactive_feature_hint = if any_parsed {
+        // Precise evidence: never guess, never hint from a stale snapshot
+        match (&hint_site, ctx.freshness) {
+            (Some(site), freshness)
+                if !hint_features.is_empty() && freshness != SnapshotFreshnessState::Stale =>
+            {
+                let features = hint_features.join(",");
+                Some(format!(
+                    "Code at {site} is inactive because feature `{features}` is disabled in the indexed build; run `parseltongue index --features {features}` to index it"
+                ))
+            }
+            _ => None,
+        }
+    } else if is_file_query && (any_covering || !inactive_code_files.is_empty()) {
+        // Atom-less evidence (pre-v2.1.0 snapshots, or a file excluded from the module tree by a
+        // cfg on its `mod` declaration): the whole file is inactive, list not-yet-enabled features
+        let candidates: Vec<&str> = ctx
+            .available_features
+            .iter()
+            .filter(|f| !ctx.enabled_features.contains(*f))
+            .map(String::as_str)
+            .collect();
+        let sample = candidates
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(",");
+        if candidates.is_empty() {
+            None
+        } else if candidates.len() > 5 {
+            Some(format!(
+                "Code in this file/symbol is inactive under current features; try parseltongue index --features {sample} ({} workspace features total; run `parseltongue index` to list all)",
+                ctx.available_features.len()
+            ))
+        } else {
+            Some(format!(
+                "Code in this file/symbol is inactive under current features; try parseltongue index --features {sample}"
+            ))
+        }
+    } else {
+        None
+    };
+
+    CfgStatusEvidence {
+        inactive_code_files,
+        workspace_inactive_file_count,
+        inactive_regions,
+        inactive_feature_hint,
+    }
+}
+
+fn cfg_related_files(
+    trimmed: &str,
+    is_file_query: bool,
+    scope: Option<&ResolvedSymbolScope>,
+) -> (std::collections::BTreeSet<String>, Vec<(String, i64)>) {
+    let mut related = std::collections::BTreeSet::new();
+    let mut sites = Vec::new();
+    if is_file_query {
+        related.insert(normalize_lookup_path(trimmed));
+    }
+    if let Some(scope) = scope {
+        sites = scope.definition_sites();
+        for d in &scope.selected {
+            if let Some(f) = d.get("def_file").and_then(Value::as_str) {
+                related.insert(f.to_string());
+            }
+        }
+    }
+    (related, sites)
+}
+
+/// `parseltongue cfg <SYMBOL_OR_FILE>`.
 pub fn execute_cfg_status_query(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "cfg_status": {} }))
+    let conn = open_readonly_connection(db_path)?;
+    let ctx = load_snapshot_query_context(db_path, workspace_root);
+    let trimmed = query.trim();
+    let is_file_query = is_file_like_query(trimmed);
+    let scope = (!is_file_query).then(|| resolve_symbol_scope(&conn, trimmed, opts, false));
+    let (related, sites) = cfg_related_files(trimmed, is_file_query, scope.as_ref());
+    let diagnostics = fetch_ordered_diagnostic_rows(&conn);
+    let evidence =
+        compute_cfg_status_evidence(&ctx, &diagnostics, trimmed, is_file_query, &related, &sites);
+    let total = evidence.inactive_regions.len();
+    let regions: Vec<Value> = evidence
+        .inactive_regions
+        .into_iter()
+        .take(effective_row_limit(opts.limit))
+        .collect();
+    Ok(json!({
+        "query": trimmed,
+        "freshness": ctx.freshness.as_str(),
+        "features_indexed": ctx.features_indexed,
+        "total": total,
+        "returned": regions.len(),
+        "truncated": regions.len() < total,
+        "cfg_status": {
+            "inactive_code_files": evidence.inactive_code_files,
+            "workspace_inactive_file_count": evidence.workspace_inactive_file_count,
+            "inactive_regions": regions,
+            "inactive_feature_hint": evidence.inactive_feature_hint,
+        },
+    }))
 }
 
+/// `parseltongue diag [FILE] [--severity S] [--include-inactive]`.
 pub fn execute_diagnostics_query(
     db_path: &Path,
     workspace_root: &Path,
     file_query: Option<&str>,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, file_query, opts);
-    Ok(json!({ "diagnostics": [], "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let conn = open_readonly_connection(db_path)?;
+    let file_scope = file_query
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .or(opts.file_filter.as_deref());
+    let severity = opts
+        .severity_filter
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let matching: Vec<Map<String, Value>> = fetch_ordered_diagnostic_rows(&conn)
+        .into_iter()
+        .filter(|r| opts.include_inactive || !is_inactive_code_row(r))
+        .filter(|r| {
+            severity
+                .as_deref()
+                .is_none_or(|s| row_str(r, "severity").eq_ignore_ascii_case(s))
+        })
+        .filter(|r| file_scope.is_none_or(|f| paths_refer_to_same_file(row_str(r, "file_path"), f)))
+        .collect();
+    let total = matching.len();
+    let diagnostics = truncate_to_json(&matching, opts.limit, |r| Value::Object(r.clone()));
+    Ok(json!({
+        "file": file_scope,
+        "total": total,
+        "returned": diagnostics.len(),
+        "truncated": diagnostics.len() < total,
+        "diagnostics": diagnostics,
+    }))
 }
 
+// ----- references + outline --------------------------------------------------------------------
+
+fn query_reference_rows(
+    conn: &Connection,
+    scope: &ResolvedSymbolScope,
+    opts: &V2QueryOptions,
+) -> Vec<Map<String, Value>> {
+    let last = scope.last_segment().to_string();
+    let mut rows = fetch_json_rows(
+        conn,
+        "SELECT symbol_id, symbol_kind, ref_kind, file_path, line_start, col_start
+         FROM v2_ra_references WHERE symbol_short = ?1
+         ORDER BY file_path, line_start, col_start, symbol_id, ref_kind",
+        std::slice::from_ref(&last),
+    );
+    let selected: std::collections::HashSet<String> =
+        scope.selected_symbol_ids().into_iter().collect();
+    rows.retain(|r| {
+        let id = row_str(r, "symbol_id");
+        if selected.contains(id) {
+            return true;
+        }
+        // Out-of-scope definitions (dependencies / other files) are dropped; ids with no
+        // definition row at all are kept only when nothing was excluded
+        let path = split_item_path_segments(id);
+        !scope.excluded_paths.contains(&path)
+            && (scope.selected.is_empty()
+                || match_query_segments(&path, &scope.query_segments).is_some())
+            && scope.file_scope_mode != Some("definition")
+    });
+    if scope.file_scope_mode == Some("edge_location")
+        && let Some(filter) = opts.file_filter.as_deref()
+    {
+        rows.retain(|r| file_path_matches_suffix(row_str(r, "file_path"), filter));
+    }
+    rows
+}
+
+/// `parseltongue refs <SYMBOL>`: rust-analyzer reference sites, workspace-only by default.
 pub fn execute_symbol_refs(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, query, opts);
-    Ok(json!({ "references": [], "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let conn = open_readonly_connection(db_path)?;
+    let scope = resolve_symbol_scope(&conn, query, opts, true);
+    let rows = query_reference_rows(&conn, &scope, opts);
+    let total = rows.len();
+    let references = truncate_to_json(&rows, opts.limit, |r| Value::Object(r.clone()));
+    let mut out = Map::new();
+    out.insert("query".into(), json!(query.trim()));
+    if let Some(fs) = file_scope_json(&scope, opts) {
+        out.insert("file_scope".into(), fs);
+    }
+    out.insert("total".into(), json!(total));
+    out.insert("returned".into(), json!(references.len()));
+    out.insert("truncated".into(), json!(references.len() < total));
+    out.insert(
+        "dependency_collisions".into(),
+        json!(scope.dependency_collisions),
+    );
+    out.insert("references".into(), Value::Array(references));
+    Ok(Value::Object(out))
 }
 
+struct FileOutline {
+    symbols: Vec<Value>,
+    counts: Value,
+}
+
+fn build_file_outline(conn: &Connection, file_query: &str) -> FileOutline {
+    let param = [normalize_lookup_path(file_query)];
+    let symbols: Vec<Value> = fetch_json_rows(
+        conn,
+        &format!(
+            "SELECT symbol_short, symbol_kind, def_line, symbol_id FROM v2_ra_symbols
+             WHERE {} ORDER BY def_line, symbol_id",
+            sql_file_suffix_predicate("def_file")
+        ),
+        &param,
+    )
+    .into_iter()
+    .map(Value::Object)
+    .collect();
+    let file_pred = sql_file_suffix_predicate("file_path");
+    let count = |sql: String| count_sql_rows(conn, &sql, &param);
+    let counts = json!({
+        "symbols": symbols.len(),
+        "call_edges": count(format!(
+            "SELECT COUNT(*) FROM v2_edges WHERE relation IN {CALL_RELATIONS_SQL} AND {file_pred}"
+        )),
+        "hazards": count(format!(
+            "SELECT COUNT(*) FROM v2_edges WHERE relation NOT IN {CALL_RELATIONS_SQL} AND {file_pred}"
+        )),
+        "impls": count(format!("SELECT COUNT(*) FROM v2_trait_impls WHERE {file_pred}")),
+        "diagnostics": count(format!(
+            "SELECT COUNT(*) FROM v2_diagnostics WHERE code NOT LIKE '%inactive_code%' AND {file_pred}"
+        )),
+        "inactive_regions": count(format!(
+            "SELECT COUNT(*) FROM v2_diagnostics WHERE code LIKE '%inactive_code%' AND {file_pred}"
+        )),
+    });
+    FileOutline { symbols, counts }
+}
+
+/// `parseltongue outline <FILE>`: symbols defined in the file ordered by line, plus counts.
 pub fn execute_file_outline(
     db_path: &Path,
     workspace_root: &Path,
     file_query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = (db_path, workspace_root, file_query, opts);
-    Ok(json!({ "file": file_query, "symbols": [], "total": 0, "returned": 0, "truncated": false }))
+    let _ = workspace_root;
+    let conn = open_readonly_connection(db_path)?;
+    let trimmed = file_query.trim();
+    let outline = build_file_outline(&conn, trimmed);
+    let total = outline.symbols.len();
+    let symbols: Vec<Value> = outline
+        .symbols
+        .into_iter()
+        .take(effective_row_limit(opts.limit))
+        .collect();
+    Ok(json!({
+        "file": trimmed,
+        "total": total,
+        "returned": symbols.len(),
+        "truncated": symbols.len() < total,
+        "counts": outline.counts,
+        "symbols": symbols,
+    }))
 }
 
+// ----- bounded inspect card --------------------------------------------------------------------
+
+/// One trimmable list inside the inspect card. `key` is a dotted JSON path.
+struct InspectSection {
+    key: &'static str,
+    items: Vec<Value>,
+    total: usize,
+}
+
+/// Section keys ordered from most to least important; trimming removes from the least important
+/// among the currently largest sections first.
+const INSPECT_SECTION_PRIORITY: [&str; 13] = [
+    "definitions",
+    "outline.symbols",
+    "calls.incoming",
+    "calls.outgoing",
+    "trait_impls.verified_impls",
+    "mir_hazards.lock_guards_held",
+    "mir_hazards.implicit_try",
+    "mir_hazards.drops_and_unwind",
+    "mir_hazards.vtables",
+    "mir_hazards.slice_unsize",
+    "trait_impls.structural_impls",
+    "diagnostics",
+    "cfg_status.inactive_regions",
+];
+
+fn insert_at_dotted_path(root: &mut Map<String, Value>, key: &str, value: Value) {
+    match key.split_once('.') {
+        None => {
+            root.insert(key.to_string(), value);
+        }
+        Some((parent, child)) => {
+            let slot = root
+                .entry(parent.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(obj) = slot {
+                obj.insert(child.to_string(), value);
+            }
+        }
+    }
+}
+
+fn render_inspect_card(
+    header: &Map<String, Value>,
+    extras: &[(&'static str, Value)],
+    sections: &[InspectSection],
+    caps: &[usize],
+    max_bytes: usize,
+    trimmed: bool,
+) -> Value {
+    let mut card = header.clone();
+    let mut totals = Map::new();
+    for (section, cap) in sections.iter().zip(caps) {
+        let shown: Vec<Value> = section.items.iter().take(*cap).cloned().collect();
+        totals.insert(
+            section.key.to_string(),
+            json!({
+                "total": section.total,
+                "returned": shown.len(),
+                "truncated": shown.len() < section.total,
+            }),
+        );
+        insert_at_dotted_path(&mut card, section.key, Value::Array(shown));
+    }
+    for (key, value) in extras {
+        insert_at_dotted_path(&mut card, key, value.clone());
+    }
+    card.insert("section_totals".into(), Value::Object(totals));
+    card.insert(
+        "byte_budget".into(),
+        json!({ "max_bytes": max_bytes, "trimmed": trimmed }),
+    );
+    Value::Object(card)
+}
+
+/// Enforce the hard byte budget by lowering section caps (never by cutting serialized bytes), so
+/// the result is always valid JSON with honest `section_totals` (`REQ-RUST-253.1 B`).
+fn assemble_bounded_inspect_card(
+    header: &Map<String, Value>,
+    extras: &[(&'static str, Value)],
+    sections: &[InspectSection],
+    max_bytes: usize,
+) -> Value {
+    let mut caps: Vec<usize> = sections.iter().map(|s| s.items.len()).collect();
+    let card = render_inspect_card(header, extras, sections, &caps, max_bytes, false);
+    if max_bytes == 0 || serialized_json_len(&card) <= max_bytes {
+        return card;
+    }
+    let priority = |key: &str| {
+        INSPECT_SECTION_PRIORITY
+            .iter()
+            .position(|k| *k == key)
+            .unwrap_or(INSPECT_SECTION_PRIORITY.len())
+    };
+    // Largest section first; among equals the least important one gives up a row
+    let pick_victim = |caps: &[usize]| -> Option<usize> {
+        caps.iter()
+            .enumerate()
+            .filter(|(_, cap)| **cap > 0)
+            .max_by_key(|(idx, cap)| (**cap, priority(sections[*idx].key)))
+            .map(|(idx, _)| idx)
+    };
+    let item_sizes: Vec<Vec<usize>> = sections
+        .iter()
+        .map(|s| s.items.iter().map(|i| serialized_json_len(i) + 1).collect())
+        .collect();
+    let mut estimate = serialized_json_len(&render_inspect_card(
+        header, extras, sections, &caps, max_bytes, true,
+    ));
+    while estimate > max_bytes {
+        let Some(victim) = pick_victim(&caps) else {
+            break;
+        };
+        caps[victim] -= 1;
+        estimate = estimate.saturating_sub(item_sizes[victim][caps[victim]]);
+    }
+    loop {
+        let card = render_inspect_card(header, extras, sections, &caps, max_bytes, true);
+        if serialized_json_len(&card) <= max_bytes {
+            return card;
+        }
+        let Some(victim) = pick_victim(&caps) else {
+            break;
+        };
+        caps[victim] -= 1;
+    }
+    // Budget smaller than the empty card: degrade to totals only, then to the bare marker
+    let mut minimal = Map::new();
+    for key in ["query", "query_kind"] {
+        if let Some(v) = header.get(key) {
+            minimal.insert(key.to_string(), v.clone());
+        }
+    }
+    let totals: Map<String, Value> = sections
+        .iter()
+        .map(|s| (s.key.to_string(), json!(s.total)))
+        .collect();
+    minimal.insert("section_row_totals".into(), Value::Object(totals));
+    minimal.insert(
+        "byte_budget".into(),
+        json!({ "max_bytes": max_bytes, "trimmed": true, "minimal": true }),
+    );
+    let minimal = Value::Object(minimal);
+    if serialized_json_len(&minimal) <= max_bytes {
+        return minimal;
+    }
+    let marker = json!({ "byte_budget": { "max_bytes": max_bytes, "trimmed": true } });
+    if serialized_json_len(&marker) <= max_bytes {
+        marker
+    } else {
+        json!({})
+    }
+}
+
+fn normalize_inspect_section_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "defs" | "def" | "definitions" => Some("defs"),
+        "impls" | "impl" | "trait_impls" => Some("impls"),
+        "calls" | "callers" | "callees" | "incoming" | "outgoing" => Some("calls"),
+        "hazards" | "hazard" | "mir_hazards" | "mir" => Some("hazards"),
+        "cfg" | "cfg_status" => Some("cfg"),
+        "diag" | "diagnostics" | "diags" => Some("diag"),
+        "outline" => Some("outline"),
+        _ => None,
+    }
+}
+
+fn into_capped_section(key: &'static str, mut items: Vec<Value>, cap: usize) -> InspectSection {
+    let total = items.len();
+    items.truncate(cap);
+    InspectSection { key, items, total }
+}
+
+/// Bounded, deterministic context card for `parseltongue inspect` (`REQ-RUST-253.1 B-C`).
+///
+/// Symbol queries return definitions, grouped impls, per-bucket calls, aggregated MIR hazards,
+/// evidence-backed cfg status and diagnostics, each capped at `opts.limit` rows. File queries
+/// return a compact outline plus counts instead of every call edge. The serialized card never
+/// exceeds `opts.max_bytes` (0 disables the budget).
 pub fn execute_unified_symbol_inspect_with_options(
     db_path: &Path,
     workspace_root: &Path,
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    execute_unified_symbol_inspect(db_path, workspace_root, query, opts.file_filter.as_deref())
+    let conn = open_readonly_connection(db_path)?;
+    let ctx = load_snapshot_query_context(db_path, workspace_root);
+    let trimmed = query.trim();
+    let is_file_query = is_file_like_query(trimmed);
+    let cap = effective_row_limit(opts.limit);
+
+    let requested: Vec<&'static str> = match &opts.sections {
+        Some(names) => names
+            .iter()
+            .filter_map(|n| normalize_inspect_section_name(n))
+            .collect(),
+        None if is_file_query => vec!["outline", "impls", "cfg", "diag"],
+        None => vec!["defs", "impls", "calls", "hazards", "cfg", "diag"],
+    };
+    let wants = |name: &str| requested.contains(&name);
+
+    let mut header = Map::new();
+    header.insert("query".into(), json!(trimmed));
+    header.insert(
+        "query_kind".into(),
+        json!(if is_file_query { "file" } else { "symbol" }),
+    );
+    header.insert("freshness".into(), json!(ctx.freshness.as_str()));
+    header.insert("features_indexed".into(), json!(ctx.features_indexed));
+    header.insert(
+        "available_feature_count".into(),
+        json!(ctx.available_features.len()),
+    );
+    header.insert("cbm_project_name".into(), json!(ctx.cbm_project_name));
+
+    let mut sections: Vec<InspectSection> = Vec::new();
+    let mut extras: Vec<(&'static str, Value)> = Vec::new();
+
+    let scope = (!is_file_query).then(|| resolve_symbol_scope(&conn, trimmed, opts, true));
+    if let Some(scope) = &scope {
+        header.insert(
+            "dependency_collisions".into(),
+            json!(scope.dependency_collisions),
+        );
+        if let Some(fs) = file_scope_json(scope, opts) {
+            header.insert("file_scope".into(), fs);
+        }
+        if wants("defs") {
+            let defs: Vec<Value> = scope.selected.iter().cloned().map(Value::Object).collect();
+            sections.push(into_capped_section("definitions", defs, cap));
+        }
+    }
+
+    let impl_rows = query_impl_rows(&conn, trimmed, is_file_query, opts);
+    let impl_spans: Vec<ImplSpan> = impl_rows
+        .iter()
+        .map(|r| {
+            (
+                row_str(r, "file_path").to_string(),
+                row_i64(r, "line_start"),
+                row_i64(r, "line_end"),
+            )
+        })
+        .collect();
+
+    if is_file_query && (wants("outline") || opts.sections.is_none()) {
+        let outline = build_file_outline(&conn, trimmed);
+        extras.push(("counts", outline.counts));
+        sections.push(into_capped_section("outline.symbols", outline.symbols, cap));
+    }
+
+    if wants("impls") {
+        let (verified, structural): (Vec<Value>, Vec<Value>) =
+            build_impl_entries(&impl_rows, opts.full)
+                .into_iter()
+                .partition(|entry| {
+                    matches!(
+                        entry["evidence_source"].as_str(),
+                        Some("rustc_thir_verified" | "rustc_thir_macro_impl" | "rustc_thir_impl")
+                    )
+                });
+        sections.push(into_capped_section(
+            "trait_impls.verified_impls",
+            verified,
+            cap,
+        ));
+        sections.push(into_capped_section(
+            "trait_impls.structural_impls",
+            structural,
+            cap,
+        ));
+    }
+
+    if wants("calls") {
+        let (outgoing, incoming): (Vec<ScopedEdgeRow>, Vec<ScopedEdgeRow>) = match &scope {
+            Some(scope) => (
+                collect_call_bucket(&conn, scope, opts, false, &impl_spans).edges,
+                collect_call_bucket(&conn, scope, opts, true, &[]).edges,
+            ),
+            None => {
+                let mut rows = fetch_edge_rows(
+                    &conn,
+                    &format!(
+                        "relation IN {CALL_RELATIONS_SQL} AND {}",
+                        sql_file_suffix_predicate("file_path")
+                    ),
+                    &[normalize_lookup_path(trimmed)],
+                );
+                if let Some(filter) = opts.file_filter.as_deref() {
+                    rows.retain(|r| file_path_matches_suffix(&r.file_path, filter));
+                }
+                (rows, Vec::new())
+            }
+        };
+        for (key, edges) in [("calls.outgoing", outgoing), ("calls.incoming", incoming)] {
+            let total = edges.len();
+            let items: Vec<Value> = edges.iter().take(cap).map(ScopedEdgeRow::to_json).collect();
+            sections.push(InspectSection { key, items, total });
+        }
+    }
+
+    let diagnostic_rows = fetch_ordered_diagnostic_rows(&conn);
+    let (mut related_files, definition_sites) =
+        cfg_related_files(trimmed, is_file_query, scope.as_ref());
+
+    if wants("hazards") {
+        let visible = resolve_visible_hazard_buckets(opts)?;
+        let rows = collect_hazard_rows(&conn, trimmed, scope.as_ref(), &impl_spans, opts);
+        let aggregate = aggregate_hazard_rows(&rows, &visible, opts.full);
+        for (name, groups) in aggregate.buckets {
+            let key = match name {
+                "implicit_try" => "mir_hazards.implicit_try",
+                "drops_and_unwind" => "mir_hazards.drops_and_unwind",
+                "lock_guards_held" => "mir_hazards.lock_guards_held",
+                "vtables" => "mir_hazards.vtables",
+                _ => "mir_hazards.slice_unsize",
+            };
+            sections.push(into_capped_section(key, groups, cap));
+        }
+        if let Some(summary) = aggregate.plain_drops_summary {
+            extras.push(("mir_hazards.plain_drops_summary", summary));
+        }
+    }
+
+    if wants("cfg") {
+        let evidence = compute_cfg_status_evidence(
+            &ctx,
+            &diagnostic_rows,
+            trimmed,
+            is_file_query,
+            &related_files,
+            &definition_sites,
+        );
+        sections.push(into_capped_section(
+            "cfg_status.inactive_regions",
+            evidence.inactive_regions,
+            cap,
+        ));
+        extras.push((
+            "cfg_status.inactive_code_files",
+            json!(evidence.inactive_code_files),
+        ));
+        extras.push((
+            "cfg_status.workspace_inactive_file_count",
+            json!(evidence.workspace_inactive_file_count),
+        ));
+        extras.push((
+            "cfg_status.inactive_feature_hint",
+            json!(evidence.inactive_feature_hint),
+        ));
+    }
+
+    // Diagnostics are scoped to the queried file / definition files / matched impl files
+    for (fp, _, _) in &impl_spans {
+        related_files.insert(fp.clone());
+    }
+    if let Some(filter) = opts.file_filter.as_deref() {
+        related_files.retain(|f| paths_refer_to_same_file(f, filter));
+    }
+    let scoped_diagnostics: Vec<&Map<String, Value>> = diagnostic_rows
+        .iter()
+        .filter(|r| !is_inactive_code_row(r))
+        .filter(|r| {
+            related_files
+                .iter()
+                .any(|rf| paths_refer_to_same_file(row_str(r, "file_path"), rf))
+        })
+        .collect();
+    let has_rustc_errors = scoped_diagnostics
+        .iter()
+        .any(|d| row_str(d, "evidence_source") == "rustc" && row_str(d, "severity") == "error");
+    if wants("hazards") {
+        extras.push((
+            "mir_hazards.l2_status",
+            json!(if has_rustc_errors {
+                "unavailable_or_partial_rustc_failed"
+            } else {
+                "available"
+            }),
+        ));
+    }
+    if wants("diag") {
+        let total = scoped_diagnostics.len();
+        let items: Vec<Value> = scoped_diagnostics
+            .iter()
+            .take(cap)
+            .map(|r| Value::Object((*r).clone()))
+            .collect();
+        sections.push(InspectSection {
+            key: "diagnostics",
+            items,
+            total,
+        });
+    }
+
+    Ok(assemble_bounded_inspect_card(
+        &header,
+        &extras,
+        &sections,
+        opts.max_bytes,
+    ))
 }
 
+// ----- bounded SQL + structured schema ---------------------------------------------------------
+
+/// Execute read-only SQL with a row cap (`None` -> 50, `Some(0)` -> unbounded) and return
+/// `{ columns, rows, total_rows, returned_rows, truncated }`.
 pub fn execute_readonly_sql_json_bounded(
     db_path: &Path,
     sql: &str,
     limit: Option<usize>,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = limit;
-    execute_readonly_sql_json(db_path, sql)
+    let cap = effective_row_limit(limit.unwrap_or(50));
+    let conn = open_readonly_connection(db_path)?;
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| V2StoreQueryError::ParseFailure {
+            detail: format!("SQL error: {e}"),
+        })?;
+    let mut rows_iter = stmt
+        .query([])
+        .map_err(|e| V2StoreQueryError::ParseFailure {
+            detail: format!("SQL execution error: {e}"),
+        })?;
+    let col_count = rows_iter
+        .as_ref()
+        .map_or(0, duckdb::Statement::column_count);
+    let columns: Vec<String> = (0..col_count)
+        .map(|idx| {
+            rows_iter
+                .as_ref()
+                .and_then(|s| s.column_name(idx).ok())
+                .cloned()
+                .unwrap_or_else(|| format!("col_{idx}"))
+        })
+        .collect();
+    let mut json_rows = Vec::new();
+    let mut total_rows = 0usize;
+    while let Some(row) = rows_iter.next().map_err(|e| V2StoreQueryError::IoFailure {
+        detail: format!("SQL row iteration error: {e}"),
+    })? {
+        total_rows += 1;
+        if json_rows.len() >= cap {
+            continue;
+        }
+        let mut obj = Map::with_capacity(columns.len());
+        for (idx, col_name) in columns.iter().enumerate() {
+            let cell = row
+                .get_ref(idx)
+                .map(value_ref_to_json)
+                .unwrap_or(Value::Null);
+            obj.insert(col_name.clone(), cell);
+        }
+        json_rows.push(Value::Object(obj));
+    }
+    Ok(json!({
+        "columns": columns,
+        "total_rows": total_rows,
+        "returned_rows": json_rows.len(),
+        "row_count": json_rows.len(),
+        "truncated": json_rows.len() < total_rows,
+        "rows": json_rows,
+    }))
 }
 
+/// Structured schema card for `parseltongue schema --json`: every table and view with column
+/// names/types and row counts, plus the enum-like value sets agents need for SQL.
 pub fn inspect_database_schema_json(db_path: &Path) -> Result<Value, V2StoreQueryError> {
-    let text = inspect_database_schema_summary(db_path)?;
-    Ok(json!({ "summary": text, "tables": [], "views": [] }))
+    let conn = open_readonly_connection(db_path)?;
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    for entry in fetch_json_rows(
+        &conn,
+        "SELECT table_name, table_type FROM information_schema.tables
+         WHERE table_schema = 'main' ORDER BY table_name",
+        &[],
+    ) {
+        let name = row_str(&entry, "table_name");
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let columns: Vec<Value> = fetch_json_rows(&conn, &format!("DESCRIBE {name}"), &[])
+            .iter()
+            .map(
+                |c| json!({ "name": row_str(c, "column_name"), "type": row_str(c, "column_type") }),
+            )
+            .collect();
+        let row_count = count_sql_rows(&conn, &format!("SELECT COUNT(*) FROM {name}"), &[]);
+        let card = json!({ "name": name, "row_count": row_count, "columns": columns });
+        if row_str(&entry, "table_type").eq_ignore_ascii_case("VIEW") {
+            views.push(card);
+        } else {
+            tables.push(card);
+        }
+    }
+    let distinct = |column: &str| -> Vec<Value> {
+        fetch_json_rows(
+            &conn,
+            &format!("SELECT DISTINCT {column} AS v FROM v2_edges ORDER BY 1"),
+            &[],
+        )
+        .iter()
+        .map(|r| json!(row_str(r, "v")))
+        .collect()
+    };
+    Ok(json!({
+        "database": db_path.display().to_string(),
+        "tables": tables,
+        "views": views,
+        "enums": {
+            "v2_edges.relation": distinct("relation"),
+            "v2_edges.evidence_source": distinct("evidence_source"),
+        },
+    }))
 }
