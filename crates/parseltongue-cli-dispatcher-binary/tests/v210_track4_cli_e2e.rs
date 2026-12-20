@@ -420,7 +420,7 @@ fn test_focused_cli_verbs_reject_malformed_arguments() {
         vec!["callers", "escalate", "--file"],
         // Flags that belong to other verbs are rejected, not silently ignored.
         vec!["callers", "escalate", "--include-deps", ws],
-        vec!["cfg", "alert", "--limit", "3", ws],
+        vec!["cfg", "alert", "--severity", "error", ws],
         vec!["outline", "src/lib.rs", "--file", "src/lib.rs", ws],
         vec!["def", "alert", ws, "extra-positional"],
         vec!["def", "alert", "--hints", "--no-hints", ws],

@@ -1908,6 +1908,7 @@ pub struct V2QueryOptions {
     pub kind_filter: Option<String>,
     pub severity_filter: Option<String>,
     pub include_inactive: bool,
+    pub feature_filter: Option<String>,
 }
 
 impl Default for V2QueryOptions {
@@ -1922,6 +1923,7 @@ impl Default for V2QueryOptions {
             kind_filter: None,
             severity_filter: None,
             include_inactive: false,
+            feature_filter: None,
         }
     }
 }
@@ -2298,6 +2300,7 @@ fn file_scope_json(scope: &ResolvedSymbolScope, opts: &V2QueryOptions) -> Option
 #[derive(Clone, Debug)]
 struct ScopedEdgeRow {
     build_config: String,
+    build_configs: Vec<String>,
     relation: String,
     owner: String,
     target: String,
@@ -2314,8 +2317,10 @@ struct ScopedEdgeRow {
 impl ScopedEdgeRow {
     fn from_json_row(row: &Map<String, Value>) -> Self {
         let opt = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+        let build_config = row_str(row, "build_config").to_string();
         Self {
-            build_config: row_str(row, "build_config").to_string(),
+            build_configs: vec![build_config.clone()],
+            build_config,
             relation: row_str(row, "relation").to_string(),
             owner: row_str(row, "owner").to_string(),
             target: row_str(row, "target").to_string(),
@@ -2334,6 +2339,9 @@ impl ScopedEdgeRow {
     fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("build_config".into(), json!(self.build_config));
+        if self.build_configs.len() > 1 {
+            obj.insert("build_configs".into(), json!(self.build_configs));
+        }
         obj.insert("relation".into(), json!(self.relation));
         obj.insert("owner".into(), json!(self.owner));
         obj.insert("target".into(), json!(self.target));
@@ -2480,17 +2488,53 @@ fn collect_call_bucket(
         };
         key(a).cmp(&key(b))
     });
-    let mut seen = std::collections::HashSet::new();
-    edges.retain(|r| {
-        seen.insert((
-            r.build_config.clone(),
-            r.relation.clone(),
-            r.owner.clone(),
-            r.target.clone(),
-            r.file_path.clone(),
-            r.line,
-        ))
-    });
+    if opts.full {
+        let mut seen = std::collections::HashSet::new();
+        edges.retain(|r| {
+            seen.insert((
+                r.build_config.clone(),
+                r.relation.clone(),
+                r.owner.clone(),
+                r.target.clone(),
+                r.file_path.clone(),
+                r.line,
+            ))
+        });
+    } else {
+        // Cross-shard deduplication (`REQ-RUST-259.1 B`): collapse identical source sites across
+        // build_config shards (e.g. lib + lib-test) into one row with sorted `build_configs`.
+        let mut merged: Vec<ScopedEdgeRow> = Vec::with_capacity(edges.len());
+        let mut index_by_site: std::collections::HashMap<
+            (String, String, String, String, i64, i64),
+            usize,
+        > = std::collections::HashMap::new();
+        for mut row in edges {
+            let canonical_owner =
+                parseltongue_core_row_types::strip_crate_disambiguator(&row.owner);
+            let canonical_target =
+                parseltongue_core_row_types::strip_crate_disambiguator(&row.target);
+            let site_key = (
+                row.relation.clone(),
+                canonical_owner.clone(),
+                canonical_target.clone(),
+                row.file_path.clone(),
+                row.line,
+                row.col,
+            );
+            if let Some(&idx) = index_by_site.get(&site_key) {
+                if !merged[idx].build_configs.contains(&row.build_config) {
+                    merged[idx].build_configs.push(row.build_config);
+                    merged[idx].build_configs.sort();
+                }
+            } else {
+                row.owner = canonical_owner;
+                row.target = canonical_target;
+                index_by_site.insert(site_key, merged.len());
+                merged.push(row);
+            }
+        }
+        edges = merged;
+    }
     CallBucket {
         edges,
         member_methods,
@@ -2517,6 +2561,75 @@ struct SnapshotQueryContext {
     cbm_project_name: Option<String>,
 }
 
+/// Expand enabled Cargo features transitively using `[features]` from `workspace_root/Cargo.toml`
+/// so indexing with `"default"` reflects transitive features like `default -> std -> alloc`.
+fn expand_cargo_transitive_features(
+    workspace_root: &Path,
+    enabled: &mut std::collections::BTreeSet<String>,
+    features_indexed: &[String],
+) {
+    let Ok(toml_text) = std::fs::read_to_string(workspace_root.join("Cargo.toml")) else {
+        return;
+    };
+    let mut table: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut in_features = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_features = line == "[features]";
+            continue;
+        }
+        if !in_features {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().trim_matches('"').to_string();
+            let mut deps = Vec::new();
+            let mut rest = v;
+            while let Some(open) = rest.find('"') {
+                rest = &rest[open + 1..];
+                if let Some(close) = rest.find('"') {
+                    let item = rest[..close].trim();
+                    if !item.is_empty() && !item.contains('/') && !item.starts_with("dep:") {
+                        deps.push(item.to_string());
+                    }
+                    rest = &rest[close + 1..];
+                } else {
+                    break;
+                }
+            }
+            table.insert(key, deps);
+        }
+    }
+    if table.is_empty() {
+        return;
+    }
+    let mut queue: std::collections::VecDeque<String> = enabled.iter().cloned().collect();
+    if features_indexed.is_empty() || features_indexed.iter().any(|f| f == "default") {
+        queue.push_back("default".to_string());
+    }
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(feat) = queue.pop_front() {
+        if !visited.insert(feat.clone()) {
+            continue;
+        }
+        if feat != "default" {
+            enabled.insert(feat.clone());
+        }
+        if let Some(deps) = table.get(&feat) {
+            for dep in deps {
+                if !visited.contains(dep) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+}
+
 fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> SnapshotQueryContext {
     let meta_rows = read_snapshot_index_metadata(db_path).unwrap_or_default();
     let freshness =
@@ -2528,7 +2641,7 @@ fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> Snapsho
                     &meta_rows, s,
                 )
             });
-    let features_indexed = meta_rows
+    let features_indexed: Vec<String> = meta_rows
         .iter()
         .map(|m| {
             if m.features_csv.is_empty() {
@@ -2558,6 +2671,7 @@ fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> Snapsho
                 .map(str::to_string),
         );
     }
+    expand_cargo_transitive_features(workspace_root, &mut enabled_features, &features_indexed);
     let cbm_project_name = meta_rows.first().and_then(|m| m.cbm_project_name.clone());
     SnapshotQueryContext {
         meta_rows,
@@ -2616,6 +2730,86 @@ fn build_incoming_coverage(ctx: &SnapshotQueryContext) -> Value {
 
 // ----- definitions / callers / callees ---------------------------------------------------------
 
+/// Attach `feature_gates: [...]` from workspace source files to symbol/impl JSON entries
+/// whenever the item has preceding positive `#[cfg(feature = "...")]` attributes (`REQ-RUST-260.1 B`).
+fn attach_source_feature_gates(
+    workspace_root: &Path,
+    entries: &mut [Value],
+    file_key: &str,
+    line_key: &str,
+) {
+    let mut cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let Some(file_path) = obj
+            .get(file_key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(line_start) = obj
+            .get(line_key)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            continue;
+        };
+        let src = cache.entry(file_path.clone()).or_insert_with(|| {
+            let full_path = workspace_root.join(&file_path);
+            std::fs::read_to_string(full_path).ok()
+        });
+        if let Some(source) = src.as_deref() {
+            let gates = parseltongue_core_row_types::extract_cfg_feature_gates(source, line_start);
+            if !gates.is_empty() {
+                obj.insert("feature_gates".into(), json!(gates));
+            }
+        }
+    }
+}
+
+/// Recursively collect workspace-relative `.rs` file paths for `cfg --feature <F>` (`REQ-RUST-260.1 D`).
+fn collect_workspace_rs_files(workspace_root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if ft.is_dir() {
+                if matches!(
+                    name_str.as_ref(),
+                    "target" | ".git" | ".parseltongue" | "node_modules"
+                ) || name_str.starts_with('.')
+                {
+                    continue;
+                }
+                walk(root, &path, out);
+            } else if ft.is_file()
+                && path.extension().is_some_and(|e| e == "rs")
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(workspace_root, workspace_root, &mut files);
+    files.sort();
+    files
+}
+
 /// `parseltongue defs <SYMBOL>`: workspace-only by default; `--file` scopes BEFORE ranking/limit.
 pub fn execute_symbol_defs(
     db_path: &Path,
@@ -2623,11 +2817,12 @@ pub fn execute_symbol_defs(
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = workspace_root;
     let conn = open_readonly_connection(db_path)?;
     let scope = resolve_symbol_scope(&conn, query, opts, false);
     let total = scope.selected.len();
-    let definitions = truncate_to_json(&scope.selected, opts.limit, |d| Value::Object(d.clone()));
+    let mut definitions =
+        truncate_to_json(&scope.selected, opts.limit, |d| Value::Object(d.clone()));
+    attach_source_feature_gates(workspace_root, &mut definitions, "def_file", "def_line");
     let mut out = Map::new();
     out.insert("query".into(), json!(query.trim()));
     if let Some(fs) = file_scope_json(&scope, opts) {
@@ -2998,13 +3193,13 @@ pub fn execute_symbol_impls(
     query: &str,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = workspace_root;
     let conn = open_readonly_connection(db_path)?;
     let trimmed = query.trim();
     let rows = query_impl_rows(&conn, trimmed, is_file_like_query(trimmed), opts);
     let mut entries = build_impl_entries(&rows, opts.full);
     let total = entries.len();
     entries.truncate(effective_row_limit(opts.limit));
+    attach_source_feature_gates(workspace_root, &mut entries, "file_path", "line_start");
     Ok(json!({
         "query": trimmed,
         "total": total,
@@ -3099,18 +3294,23 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
         } else {
             (0, "none".to_string())
         };
+        let canonical_target =
+            parseltongue_core_row_types::canonicalize_mir_target_for_shard_dedup(&row.target);
         let key = (
             bucket,
             class_rank,
             row.file_path.clone(),
             row.line,
             row.relation.clone(),
-            parseltongue_core_row_types::normalize_mir_target_for_grouping(&row.target),
+            parseltongue_core_row_types::normalize_mir_target_for_grouping(&canonical_target),
             drop_class,
         );
         let acc = groups.entry(key).or_default();
         acc.count += 1;
-        acc.owners.insert(row.owner.clone());
+        acc.owners
+            .insert(parseltongue_core_row_types::strip_crate_disambiguator(
+                &row.owner,
+            ));
         acc.guards.extend(row.guard_types.iter().cloned());
     }
 
@@ -3193,19 +3393,37 @@ fn collect_hazard_rows(
     if let Some(filter) = opts.file_filter.as_deref() {
         rows.retain(|r| file_path_matches_suffix(&r.file_path, filter));
     }
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|r| {
-        seen.insert((
-            r.build_config.clone(),
-            r.relation.clone(),
-            r.owner.clone(),
-            r.target.clone(),
-            r.file_path.clone(),
-            (r.line, r.col),
-            r.basic_block.clone(),
-            r.local_slot.clone(),
-        ))
-    });
+    if opts.full {
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|r| {
+            seen.insert((
+                r.build_config.clone(),
+                r.relation.clone(),
+                r.owner.clone(),
+                r.target.clone(),
+                r.file_path.clone(),
+                (r.line, r.col),
+                r.basic_block.clone(),
+                r.local_slot.clone(),
+            ))
+        });
+    } else {
+        // Cross-shard hazard deduplication (`REQ-RUST-259.1 D`): collapse identical source sites
+        // across build_config shards and crate disambiguator / module-prefix variants while
+        // preserving distinct concrete array lengths (`[u8; 1]` != `[u8; 2]`).
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|r| {
+            seen.insert((
+                r.relation.clone(),
+                parseltongue_core_row_types::strip_crate_disambiguator(&r.owner),
+                parseltongue_core_row_types::canonicalize_mir_target_for_shard_dedup(&r.target),
+                r.file_path.clone(),
+                (r.line, r.col),
+                r.basic_block.clone(),
+                r.local_slot.clone(),
+            ))
+        });
+    }
     rows
 }
 
@@ -3441,7 +3659,7 @@ fn cfg_related_files(
     (related, sites)
 }
 
-/// `parseltongue cfg <SYMBOL_OR_FILE>`.
+/// `parseltongue cfg <SYMBOL_OR_FILE>` or `parseltongue cfg --feature <F>`.
 pub fn execute_cfg_status_query(
     db_path: &Path,
     workspace_root: &Path,
@@ -3450,11 +3668,64 @@ pub fn execute_cfg_status_query(
 ) -> Result<Value, V2StoreQueryError> {
     let conn = open_readonly_connection(db_path)?;
     let ctx = load_snapshot_query_context(db_path, workspace_root);
+    let diagnostics = fetch_ordered_diagnostic_rows(&conn);
+
+    if let Some(feature_raw) = opts.feature_filter.as_deref() {
+        let feature = feature_raw.trim();
+        let feature_enabled = ctx.enabled_features.iter().any(|f| f == feature);
+        let mut all_sites: Vec<Value> = Vec::new();
+        for rel_path in collect_workspace_rs_files(workspace_root) {
+            if let Some(filter) = opts.file_filter.as_deref()
+                && !paths_refer_to_same_file(&rel_path, filter)
+            {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(workspace_root.join(&rel_path)) else {
+                continue;
+            };
+            for site in parseltongue_core_row_types::scan_source_for_feature_cfgs(&source, feature)
+            {
+                let active_in_snapshot = if site.polarity == "requires_enabled" {
+                    feature_enabled
+                } else {
+                    !feature_enabled
+                };
+                all_sites.push(json!({
+                    "file_path": rel_path,
+                    "line_start": site.line_start,
+                    "attr": site.attr,
+                    "item_preview": site.item_preview,
+                    "polarity": site.polarity,
+                    "active_in_snapshot": active_in_snapshot,
+                }));
+            }
+        }
+        let total = all_sites.len();
+        let shown: Vec<Value> = all_sites
+            .into_iter()
+            .take(effective_row_limit(opts.limit))
+            .collect();
+        return Ok(json!({
+            "feature": feature,
+            "feature_enabled_in_snapshot": feature_enabled,
+            "freshness": ctx.freshness.as_str(),
+            "features_indexed": ctx.features_indexed,
+            "available_features": ctx.available_features,
+            "total": total,
+            "returned": shown.len(),
+            "truncated": shown.len() < total,
+            "feature_sites": shown,
+            "cfg_status": {
+                "inactive_code_files": ctx.inactive_code_files,
+                "workspace_inactive_file_count": ctx.inactive_code_files.len(),
+            },
+        }));
+    }
+
     let trimmed = query.trim();
     let is_file_query = is_file_like_query(trimmed);
     let scope = (!is_file_query).then(|| resolve_symbol_scope(&conn, trimmed, opts, false));
     let (related, sites) = cfg_related_files(trimmed, is_file_query, scope.as_ref());
-    let diagnostics = fetch_ordered_diagnostic_rows(&conn);
     let evidence =
         compute_cfg_status_evidence(&ctx, &diagnostics, trimmed, is_file_query, &related, &sites);
     let total = evidence.inactive_regions.len();
@@ -3463,19 +3734,60 @@ pub fn execute_cfg_status_query(
         .into_iter()
         .take(effective_row_limit(opts.limit))
         .collect();
+    let file_active = !(is_file_query
+        && evidence
+            .inactive_code_files
+            .iter()
+            .any(|f| paths_refer_to_same_file(f, trimmed)));
+    let mut cfg_obj = Map::new();
+    cfg_obj.insert("file_active".into(), json!(file_active));
+    if !file_active {
+        let stem = Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let reason = diagnostics
+            .iter()
+            .filter(|r| is_inactive_code_row(r))
+            .find(|r| {
+                paths_refer_to_same_file(row_str(r, "file_path"), trimmed)
+                    || (!stem.is_empty() && row_str(r, "message").contains(stem))
+            })
+            .map(|r| {
+                format!(
+                    "{}:{} — {}",
+                    row_str(r, "file_path"),
+                    row_i64(r, "line_start"),
+                    row_str(r, "message")
+                )
+            })
+            .unwrap_or_else(|| {
+                "file is listed in inactive_code_files for the currently indexed feature set"
+                    .to_string()
+            });
+        cfg_obj.insert("file_inactive_reason".into(), json!(reason));
+    }
+    cfg_obj.insert(
+        "inactive_code_files".into(),
+        json!(evidence.inactive_code_files),
+    );
+    cfg_obj.insert(
+        "workspace_inactive_file_count".into(),
+        json!(evidence.workspace_inactive_file_count),
+    );
+    cfg_obj.insert("inactive_regions".into(), Value::Array(regions));
+    cfg_obj.insert(
+        "inactive_feature_hint".into(),
+        json!(evidence.inactive_feature_hint),
+    );
     Ok(json!({
         "query": trimmed,
         "freshness": ctx.freshness.as_str(),
         "features_indexed": ctx.features_indexed,
         "total": total,
-        "returned": regions.len(),
-        "truncated": regions.len() < total,
-        "cfg_status": {
-            "inactive_code_files": evidence.inactive_code_files,
-            "workspace_inactive_file_count": evidence.workspace_inactive_file_count,
-            "inactive_regions": regions,
-            "inactive_feature_hint": evidence.inactive_feature_hint,
-        },
+        "returned": cfg_obj["inactive_regions"].as_array().map_or(0, Vec::len),
+        "truncated": cfg_obj["inactive_regions"].as_array().map_or(0, Vec::len) < total,
+        "cfg_status": Value::Object(cfg_obj),
     }))
 }
 
@@ -3497,9 +3809,8 @@ pub fn execute_diagnostics_query(
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let matching: Vec<Map<String, Value>> = fetch_ordered_diagnostic_rows(&conn)
+    let scoped_rows: Vec<Map<String, Value>> = fetch_ordered_diagnostic_rows(&conn)
         .into_iter()
-        .filter(|r| opts.include_inactive || !is_inactive_code_row(r))
         .filter(|r| {
             severity
                 .as_deref()
@@ -3507,15 +3818,41 @@ pub fn execute_diagnostics_query(
         })
         .filter(|r| file_scope.is_none_or(|f| paths_refer_to_same_file(row_str(r, "file_path"), f)))
         .collect();
+    let hidden_inactive_count = if opts.include_inactive {
+        0
+    } else {
+        scoped_rows
+            .iter()
+            .filter(|r| is_inactive_code_row(r))
+            .count()
+    };
+    let matching: Vec<Map<String, Value>> = if opts.include_inactive {
+        scoped_rows
+    } else {
+        scoped_rows
+            .into_iter()
+            .filter(|r| !is_inactive_code_row(r))
+            .collect()
+    };
     let total = matching.len();
     let diagnostics = truncate_to_json(&matching, opts.limit, |r| Value::Object(r.clone()));
-    Ok(json!({
-        "file": file_scope,
-        "total": total,
-        "returned": diagnostics.len(),
-        "truncated": diagnostics.len() < total,
-        "diagnostics": diagnostics,
-    }))
+    let mut out = Map::new();
+    out.insert("file".into(), json!(file_scope));
+    out.insert("include_inactive".into(), json!(opts.include_inactive));
+    out.insert("hidden_inactive_count".into(), json!(hidden_inactive_count));
+    if hidden_inactive_count > 0 {
+        out.insert(
+            "note".into(),
+            json!(format!(
+                "{hidden_inactive_count} inactive_code diagnostic(s) hidden by default; pass --include-inactive to include them"
+            )),
+        );
+    }
+    out.insert("total".into(), json!(total));
+    out.insert("returned".into(), json!(diagnostics.len()));
+    out.insert("truncated".into(), json!(diagnostics.len() < total));
+    out.insert("diagnostics".into(), Value::Array(diagnostics));
+    Ok(Value::Object(out))
 }
 
 // ----- references + outline --------------------------------------------------------------------

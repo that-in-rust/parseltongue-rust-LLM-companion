@@ -650,9 +650,92 @@ pub fn classify_drop_significance(ty: &str) -> &'static str {
     "resource"
 }
 
-/// Normalize fixed array lengths (`[u8; 32]` -> `[u8; N]`) and impl ordinals (`{impl#107}` -> `{impl#*}`)
-/// for server-side MIR hazard aggregation (`REQ-RUST-256.1 C`).
+/// Strip rustc hex crate disambiguator suffixes (e.g. `hex[fc23]::decode` -> `hex::decode`)
+/// while preserving array syntax (`[u8; 32]`, `[u8; N]`) and impl ordinals (`{impl#107}`)
+/// (`REQ-RUST-259.1 A`).
+pub fn strip_crate_disambiguator(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let hex_len = j - (i + 1);
+            if (1..=16).contains(&hex_len) && j < bytes.len() && bytes[j] == b']' {
+                i = j + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = path[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Canonicalize a MIR target string for cross-shard deduplication (`REQ-RUST-259.1 D`):
+/// strips crate disambiguators (`hex[fc23]::`) and collapses lowercase module prefixes before
+/// PascalCase type names (`error::FromHexError` -> `FromHexError`), while preserving concrete
+/// array lengths (`[u8; 1]` != `[u8; 2]`) so distinct macro array expansions stay separate.
+pub fn canonicalize_mir_target_for_shard_dedup(target: &str) -> String {
+    let stripped = strip_crate_disambiguator(target);
+    let bytes = stripped.as_bytes();
+    let mut out = String::with_capacity(stripped.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_lowercase() || bytes[i] == b'_' {
+            // Check for one or more `lowercase_ident::` segments immediately followed by `UpperIdent`.
+            let mut j = i;
+            let mut matched_prefix_end = None;
+            loop {
+                let seg_start = j;
+                if j >= bytes.len() || !(bytes[j].is_ascii_lowercase() || bytes[j] == b'_') {
+                    break;
+                }
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > seg_start && j + 1 < bytes.len() && bytes[j] == b':' && bytes[j + 1] == b':'
+                {
+                    j += 2;
+                    if j < bytes.len() && bytes[j].is_ascii_uppercase() {
+                        matched_prefix_end = Some(j);
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if let Some(end) = matched_prefix_end {
+                i = end;
+                continue;
+            }
+        }
+        if let Some(ch) = stripped[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Normalize fixed array lengths (`[u8; 32]` -> `[u8; N]`), impl ordinals (`{impl#107}` -> `{impl#*}`),
+/// and rustc crate disambiguators (`hex[fc23]::` -> `hex::`) for server-side MIR hazard aggregation
+/// (`REQ-RUST-256.1 C`, `REQ-RUST-259.1 D`).
 pub fn normalize_mir_target_for_grouping(target: &str) -> String {
+    let stripped = strip_crate_disambiguator(target);
+    let target = stripped.as_str();
     let bytes = target.as_bytes();
     let mut out = String::with_capacity(target.len());
     let mut i = 0;
@@ -693,6 +776,242 @@ pub fn normalize_mir_target_for_grouping(target: &str) -> String {
         }
     }
     out
+}
+
+/// A `#[cfg(...)]` site in a Rust source file referencing a specific Cargo feature (`REQ-RUST-260.1 D`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfgFeatureSite {
+    pub line_start: usize,
+    pub attr: String,
+    pub item_preview: String,
+    pub polarity: String,
+}
+
+/// Parse a `#[cfg(...)]` inner expression into `(feature_name, is_positive)` atoms,
+/// respecting nested `not(...)` polarity without external regex dependencies.
+fn parse_cfg_feature_atoms(expr: &str) -> Vec<(String, bool)> {
+    let bytes = expr.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut negated = false;
+    let mut paren_stack: Vec<bool> = Vec::new(); // true if this paren frame flipped negation
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            paren_stack.push(false);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            if let Some(flipped) = paren_stack.pop()
+                && flipped
+            {
+                negated = !negated;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let mut k = i;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if ident == "not" && k < bytes.len() && bytes[k] == b'(' {
+                negated = !negated;
+                paren_stack.push(true);
+                i = k + 1;
+                continue;
+            }
+            if ident == "feature" && k < bytes.len() && bytes[k] == b'=' {
+                k += 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'"' {
+                    k += 1;
+                    let val_start = k;
+                    while k < bytes.len() && bytes[k] != b'"' {
+                        k += 1;
+                    }
+                    if k < bytes.len() {
+                        let feat = &expr[val_start..k];
+                        if !feat.is_empty() {
+                            out.push((feat.to_string(), !negated));
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract the inner `...` of a `#[cfg(...)]` or `#![cfg(...)]` attribute block.
+fn extract_cfg_attr_inner(attr: &str) -> Option<&str> {
+    let trimmed = attr.trim();
+    let rest = trimmed
+        .strip_prefix("#![")
+        .or_else(|| trimmed.strip_prefix("#["))?
+        .strip_suffix(']')?
+        .trim();
+    let inner = rest.strip_prefix("cfg")?.trim();
+    inner.strip_prefix('(')?.strip_suffix(')')
+}
+
+/// Collect balanced `#[...]` / `#![...]` attribute blocks across lines with their 1-based start/end lines.
+fn collect_attr_blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let mut blocks = Vec::new();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+            let start = idx;
+            let mut depth: i32 = 0;
+            let mut combined = String::new();
+            let mut in_str = false;
+            loop {
+                let line = lines[idx].trim();
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str(line);
+                let mut chars = line.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if in_str {
+                        if c == '\\' {
+                            let _ = chars.next();
+                        } else if c == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '"' => in_str = true,
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if depth <= 0 || idx + 1 >= lines.len() {
+                    break;
+                }
+                idx += 1;
+            }
+            blocks.push((start + 1, idx + 1, combined));
+        }
+        idx += 1;
+    }
+    blocks
+}
+
+/// Extract positive Cargo feature gates from contiguous preceding `#[cfg(...)]` attributes
+/// immediately above 1-based `line_start` (`REQ-RUST-260.1 A`).
+pub fn extract_cfg_feature_gates(source: &str, line_start: usize) -> Vec<String> {
+    if line_start <= 1 {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let target_idx = line_start.saturating_sub(1).min(lines.len());
+    let blocks = collect_attr_blocks(&lines[..target_idx]);
+
+    // Walk backward from target_idx - 1 through contiguous attributes, comments, and blank lines.
+    let mut cursor = target_idx;
+    let mut features = std::collections::BTreeSet::new();
+    while cursor > 0 {
+        let prev_line_num = cursor; // 1-based line number of lines[cursor - 1]
+        if let Some((b_start, _b_end, attr)) =
+            blocks.iter().find(|(_, end, _)| *end == prev_line_num)
+        {
+            if let Some(inner) = extract_cfg_attr_inner(attr) {
+                for (feat, is_pos) in parse_cfg_feature_atoms(inner) {
+                    if is_pos {
+                        features.insert(feat);
+                    }
+                }
+            }
+            cursor = b_start.saturating_sub(1);
+            continue;
+        }
+        let trimmed = lines[cursor - 1].trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            cursor -= 1;
+            continue;
+        }
+        break;
+    }
+    features.into_iter().collect()
+}
+
+/// Scan a Rust source file for every `#[cfg(...)]` / `#![cfg(...)]` attribute mentioning
+/// `feature = "<feature>"` (`REQ-RUST-260.1 D`).
+pub fn scan_source_for_feature_cfgs(source: &str, feature: &str) -> Vec<CfgFeatureSite> {
+    let target_feat = feature.trim();
+    if target_feat.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let blocks = collect_attr_blocks(&lines);
+    let mut sites = Vec::new();
+    for (start_line, end_line, attr) in blocks {
+        let Some(inner) = extract_cfg_attr_inner(&attr) else {
+            continue;
+        };
+        let atoms = parse_cfg_feature_atoms(inner);
+        let Some((_, is_pos)) = atoms.into_iter().find(|(f, _)| f == target_feat) else {
+            continue;
+        };
+        let mut preview = String::new();
+        for line in lines.iter().skip(end_line) {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("//") || t.starts_with("#[") || t.starts_with("#![") {
+                continue;
+            }
+            preview = t.chars().take(120).collect();
+            break;
+        }
+        sites.push(CfgFeatureSite {
+            line_start: start_line,
+            attr,
+            item_preview: preview,
+            polarity: if is_pos {
+                "requires_enabled".to_string()
+            } else {
+                "disabled_when_enabled".to_string()
+            },
+        });
+    }
+    sites
 }
 
 /// Parse an `inactive_code` diagnostic message into `(atom_kind, feature_name, polarity)` (`REQ-RUST-257.1 B`).

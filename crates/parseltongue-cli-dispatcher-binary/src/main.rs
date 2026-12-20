@@ -1328,10 +1328,10 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     FocusedVerbSpec {
         verb: FocusedVerb::Cfg,
         name: "cfg",
-        positional: "<SYMBOL_OR_FILE>",
-        positional_required: true,
-        flags: &["--file"],
-        summary: "#[cfg] / feature-gate status for a symbol or file",
+        positional: "[SYMBOL_OR_FILE]",
+        positional_required: false,
+        flags: &["--file", "--feature", "--limit"],
+        summary: "#[cfg] / feature-gate status for a symbol, file, or --feature <NAME>",
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Diag,
@@ -1372,6 +1372,7 @@ const LOOKUP_ALIAS_SPEC: FocusedVerbSpec = FocusedVerbSpec {
 fn focused_flag_synopsis(flag: &str) -> String {
     match flag {
         "--file" => "[--file PATH]".to_string(),
+        "--feature" => "[--feature NAME]".to_string(),
         "--limit" => "[--limit N]".to_string(),
         "--line" => "[--line N]".to_string(),
         "--kind" => format!("[--kind {}]", HAZARD_KIND_CHOICES.join("|")),
@@ -1448,6 +1449,7 @@ fn parse_focused_verb_args(
                 let value = take_flag_value(args, i, valued)?;
                 match valued {
                     "--file" => opts.file_filter = Some(value.to_string()),
+                    "--feature" => opts.feature_filter = Some(value.to_string()),
                     "--limit" => opts.limit = parse_count_flag(value, valued)?,
                     "--kind" => {
                         opts.kind_filter =
@@ -1482,7 +1484,7 @@ fn parse_focused_verb_args(
             ));
         }
         (false, []) => (None, None),
-        // `diag .` / `diag /path/to/ws`: a lone existing directory is the workspace.
+        // `diag .` / `cfg --feature alloc /path/to/ws`: a lone existing directory is the workspace.
         (false, [only]) if Path::new(only).is_dir() => (None, Some(*only)),
         (_, [query]) => (Some(*query), None),
         (_, [query, dir]) => (Some(*query), Some(*dir)),
@@ -1493,6 +1495,9 @@ fn parse_focused_verb_args(
             ));
         }
     };
+    if spec.verb == FocusedVerb::Cfg && query.is_none() && opts.feature_filter.is_none() {
+        return Err("missing SYMBOL_OR_FILE or --feature NAME for cfg".to_string());
+    }
     Ok(ParsedFocusedQuery {
         query: query.map(str::to_string),
         dir: PathBuf::from(dir.unwrap_or(".")),
@@ -1504,6 +1509,24 @@ fn parse_focused_verb_args(
 
 fn focused_response_is_empty(verb: FocusedVerb, response: &Value) -> bool {
     match verb {
+        FocusedVerb::Diag
+            if response
+                .get("hidden_inactive_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0 =>
+        {
+            false
+        }
+        FocusedVerb::Cfg
+            if response
+                .get("cfg_status")
+                .and_then(|s| s.get("file_active"))
+                .and_then(Value::as_bool)
+                == Some(false) =>
+        {
+            false
+        }
         FocusedVerb::Cfg if response.get("total").is_none() => {
             response.get("cfg_status").is_none_or(|status| {
                 status.is_null() || status.as_object().is_some_and(serde_json::Map::is_empty)
@@ -1518,6 +1541,7 @@ fn focused_response_is_empty(verb: FocusedVerb, response: &Value) -> bool {
                 "trait_impls",
                 "mir_hazards",
                 "diagnostics",
+                "feature_sites",
                 "references",
                 "symbols",
             ],
