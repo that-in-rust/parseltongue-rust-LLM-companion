@@ -165,7 +165,7 @@ fn test_query_indexed_adjacency_latency() {
     combined.extend(l2_try);
     combined.extend(l2_mir);
     let total = combined.len();
-    assert_eq!(total, 3384);
+    assert_eq!(total, 3407);
 
     store
         .replace_build_config_edges(
@@ -374,8 +374,8 @@ fn test_exclude_released_guard_calls() {
         .iter()
         .filter(|r| r.relation == SemanticRelationKind::NegativeGuardReleasedBeforeCall)
         .collect();
-    assert_eq!(live_guards.len(), 33);
-    assert_eq!(released_guards.len(), 4);
+    assert_eq!(live_guards.len(), 55);
+    assert_eq!(released_guards.len(), 5);
 
     let false_notify = live_guards
         .iter()

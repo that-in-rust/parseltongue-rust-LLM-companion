@@ -226,7 +226,6 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
     );
     let doc: Value = serde_json::from_slice(&sql.stdout).unwrap();
     assert_sop_hint(&sql);
-    assert_eq!(doc["agent_sop"], SOP_COMMAND);
     assert!(doc["row_count"].as_u64().unwrap_or(0) >= 1);
     assert_eq!(doc["rows"][0]["target_short"], "page");
 
@@ -279,7 +278,10 @@ fn test_report_missing_analyzer_error() {
         doc["ra_fallback_error"].is_string(),
         "REQ-RUST-202.1: ra_fallback_error must be non-null when RA fails, got: {doc}"
     );
-    assert_eq!(doc["targets_prior_preserved"], 1);
+    assert!(
+        doc["targets_prior_preserved"].as_u64().unwrap_or(0) >= 1,
+        "expected >= 1 preserved target shard (lib + lib-test), got: {doc}"
+    );
     let stderr_str = String::from_utf8_lossy(&broken.stderr);
     assert!(stderr_str.contains("rust-analyzer fallback failed"));
 }

@@ -64,23 +64,24 @@ fn test_cli_responses_include_example_queries() {
     );
 
     let (ok, stdout, stderr) = run_pt(
-        &["inspect", "Buffer", fix1.to_str().expect("utf8")],
+        &["inspect", "--hints", "Buffer", fix1.to_str().expect("utf8")],
         &target_dir,
     );
     assert!(ok, "inspect failed: {stderr}");
     let ji: Value = serde_json::from_str(&stdout).expect("json");
     assert!(
         ji["sop_reminder"].as_str().is_some(),
-        "missing sop_reminder in inspect"
+        "missing sop_reminder in inspect --hints"
     );
     assert!(
         (5..=6).contains(&ji["example_queries"].as_array().map_or(0, Vec::len)),
-        "expected 5-6 example_queries in inspect"
+        "expected 5-6 example_queries in inspect --hints"
     );
 
     let (ok, stdout, stderr) = run_pt(
         &[
             "sql",
+            "--hints",
             "SELECT evidence_source FROM v2_diagnostics LIMIT 5",
             fix1.to_str().expect("utf8"),
         ],
@@ -90,11 +91,11 @@ fn test_cli_responses_include_example_queries() {
     let js: Value = serde_json::from_str(&stdout).expect("json");
     assert!(
         js["sop_reminder"].as_str().is_some(),
-        "missing sop_reminder in sql"
+        "missing sop_reminder in sql --hints"
     );
     assert!(
         (5..=6).contains(&js["example_queries"].as_array().map_or(0, Vec::len)),
-        "expected 5-6 example_queries in sql"
+        "expected 5-6 example_queries in sql --hints"
     );
     let rows = js["rows"].as_array().expect("rows");
     assert!(!rows.is_empty(), "fixture 1 has 1 inactive_code diagnostic");

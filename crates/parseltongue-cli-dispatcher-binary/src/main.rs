@@ -658,32 +658,38 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         }
     }
 
-    let discovery = match collector.discover_workspace_targets_filtered(
-        &effective_features,
-        &packages,
-        all_features,
-    ) {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "{err}");
-            return ExitCode::from(1);
-        }
-    };
-    let targets = discovery.targets;
-    let targets_skipped = discovery.skipped;
-    // Track 1 target discovery consumes `include_tests` / `all_targets`; this command resolves and
-    // persists the selection so the snapshot records what was requested.
-    let workspace_package_count = targets
-        .iter()
-        .filter_map(|spec| spec.package_name.as_deref())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let all_discovered =
+        match collector.discover_all_workspace_targets(&effective_features, &packages) {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                return ExitCode::from(1);
+            }
+        };
+    let workspace_package_count = collector.workspace_package_count().unwrap_or_else(|_| {
+        all_discovered
+            .iter()
+            .filter_map(|t| t.spec.package_name.as_deref())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    });
     let include_tests = resolve_include_tests_default(
         target_selection,
         !packages.is_empty(),
         workspace_package_count,
     );
     let all_targets = target_selection.all_targets;
+    let (targets, mut target_coverage) = parseltongue_v2_rustc_adapter::select_targets_for_index(
+        &all_discovered,
+        include_tests,
+        all_targets,
+        &effective_features,
+        false,
+    );
+    let targets_skipped = target_coverage
+        .iter()
+        .filter(|e| e.status.starts_with("skipped"))
+        .count();
 
     let had_existing_snapshot = output_path.exists();
     let mut store = if !clean_reindex && had_existing_snapshot {
@@ -833,6 +839,11 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                             if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
                                 targets_prior_preserved += 1;
                             }
+                            parseltongue_v2_rustc_adapter::mark_target_coverage_failed(
+                                &mut target_coverage,
+                                &spec.build_config_label,
+                                &err_detail,
+                            );
                             targets_failed
                                 .push(format!("{}: {err_detail}", spec.build_config_label));
                         }
@@ -841,6 +852,11 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                             if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
                                 targets_prior_preserved += 1;
                             }
+                            parseltongue_v2_rustc_adapter::mark_target_coverage_failed(
+                                &mut target_coverage,
+                                &spec.build_config_label,
+                                &err_detail,
+                            );
                             targets_failed
                                 .push(format!("{}: {err_detail}", spec.build_config_label));
                         }
@@ -1000,8 +1016,12 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 ra_diagnostics_status: ra_diagnostics_status.clone(),
                 manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
                 inactive_code_files_json: inactive_code_files_json.clone(),
-                target_coverage_json: "[]".to_string(),
-                effective_features_json: "[]".to_string(),
+                target_coverage_json:
+                    parseltongue_v2_rustc_adapter::target_coverage_entries_to_json(
+                        &target_coverage,
+                    ),
+                effective_features_json: serde_json::to_string(&effective_features)
+                    .unwrap_or_else(|_| "[]".to_string()),
                 include_tests,
             });
         } else if targets_prior_preserved > 0 {
@@ -1929,8 +1949,11 @@ fn run_sql_command(args: &[String]) -> ExitCode {
     };
     let dir = parsed.dir.as_path();
     let db_path = default_db_path(dir);
-    let mut payload = match execute_readonly_sql_json_bounded(&db_path, &parsed.query, parsed.limit)
-    {
+    let mut payload = match execute_readonly_sql_json_bounded(
+        &db_path,
+        &parsed.query,
+        Some(parsed.limit.unwrap_or(0)),
+    ) {
         Ok(payload) => payload,
         Err(err) => return report_query_error(&err),
     };

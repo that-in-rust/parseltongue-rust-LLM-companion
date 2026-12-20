@@ -63,7 +63,16 @@ fn test_fixture1_itoa_macro_impls_and_empty_diags() {
     assert!(idx_json["trait_impls_indexed"].as_u64().unwrap() >= 4);
 
     let insp = Command::new(parseltongue_bin())
-        .args(["inspect", "src/lib.rs", fx1.to_str().unwrap()])
+        .args([
+            "inspect",
+            "--full",
+            "--limit",
+            "0",
+            "--max-bytes",
+            "0",
+            "src/lib.rs",
+            fx1.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(insp.status.success());
