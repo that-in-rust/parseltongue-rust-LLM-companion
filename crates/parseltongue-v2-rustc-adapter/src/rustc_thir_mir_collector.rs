@@ -1,7 +1,7 @@
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, RustcTargetKind, SemanticRelationKind,
     V2RaDiagnosticRecord, V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange,
-    classify_drop_significance, is_guard_type_name,
+    classify_drop_significance,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use std::collections::{BTreeSet, HashMap};
@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod guard_flow;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RustcBuildTargetSpec {
@@ -1368,6 +1370,8 @@ fn collect_mir_local_types(body_lines: &[&str]) -> HashMap<String, String> {
 /// True only for a real trait-object coercion target (`&dyn Trait`,
 /// `Box<dyn Trait + Send>`, `dyn(...)`), which is what installs a vtable.
 fn is_trait_object_unsize_target(target_type: &str) -> bool {
+    // A dyn inside a slice element does not supply the outer pointer metadata.
+    let target_type = target_type.split('[').next().unwrap_or_default();
     ["dyn ", "dyn+", "dyn("].iter().any(|marker| {
         target_type.match_indices(marker).any(|(pos, _)| {
             target_type[..pos]
@@ -1485,20 +1489,7 @@ pub fn parse_mir_lifecycle_facts(
     for (owner, body_lines) in split_mir_bodies(mir) {
         let locals_map = collect_mir_local_types(&body_lines);
 
-        let guard_locals: BTreeSet<String> = locals_map
-            .iter()
-            .filter(|(_, ty)| is_guard_type_name(ty))
-            .map(|(loc, _)| loc.clone())
-            .collect();
-        let sorted_guard_types: Vec<String> = guard_locals
-            .iter()
-            .filter_map(|g| locals_map.get(g).cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        let mut guard_live = false;
-        let mut guard_released = false;
+        let guard_calls = guard_flow::analyze(&body_lines, &locals_map);
         let mut i = 0usize;
 
         while i < body_lines.len() {
@@ -1518,21 +1509,24 @@ pub fn parse_mir_lifecycle_facts(
                     end += 1;
                 }
 
-                for &raw_line in &body_lines[start..end] {
+                for (offset, &raw_line) in body_lines[start..end].iter().enumerate() {
                     let trimmed = raw_line.trim();
                     let span_pair = extract_mir_span_comment(trimmed);
 
-                    if let Some(after_drop) = trimmed.strip_prefix("drop(_")
-                        && let Some((digits, _)) = after_drop.split_once(')')
-                        && digits.chars().all(|c| c.is_ascii_digit())
+                    if let Some(place) = guard_flow::drop_place(trimmed)
+                        && (place.starts_with('_')
+                            || guard_flow::projected_guard_type(place).is_some())
                         && let Some((ref file_raw, lc)) = span_pair
                     {
                         let span = normalize_span(file_raw, lc, src_lines);
                         if is_workspace_source_path(&span.relative_file_path, src_lines) {
-                            let loc = format!("_{digits}");
+                            let loc = place.to_string();
                             let target_type = locals_map
                                 .get(&loc)
                                 .cloned()
+                                .or_else(|| {
+                                    guard_flow::projected_guard_type(place).map(str::to_string)
+                                })
                                 .unwrap_or_else(|| "unresolved_local".to_string());
                             let significance = classify_drop_significance(&target_type);
                             rows.push(V2SemanticEdgeRecord {
@@ -1563,9 +1557,9 @@ pub fn parse_mir_lifecycle_facts(
                         let span = normalize_span(file_raw, lc, src_lines);
                         if is_workspace_source_path(&span.relative_file_path, src_lines) {
                             let target_type = trimmed
-                                .split_once(" as ")
-                                .and_then(|(_, r)| r.split_once(" (PointerCoercion(Unsize"))
-                                .map_or("unknown", |(ty, _)| ty.trim())
+                                .split_once(" (PointerCoercion(Unsize")
+                                .and_then(|(cast, _)| cast.rsplit_once(" as "))
+                                .map_or("unknown", |(_, ty)| ty.trim())
                                 .to_string();
                             rows.push(V2SemanticEdgeRecord {
                                 build_config: BuildConfigIdentityKey(build_config.to_string()),
@@ -1589,64 +1583,30 @@ pub fn parse_mir_lifecycle_facts(
                         }
                     }
 
-                    if !guard_locals.is_empty()
-                        && !is_cleanup
-                        && trimmed.starts_with('_')
-                        && let Some((lhs, rest)) = trimmed.split_once(" = ")
-                        && let Some((rhs, _)) = rest.split_once(" -> [return:")
+                    if let Some(call) = guard_calls.get(&(start + offset))
+                        && let Some((ref file_raw, lc)) = span_pair
                     {
-                        let callee = rhs.split('(').next().unwrap_or_default().trim();
-                        if guard_locals.contains(lhs) {
-                            guard_live = true;
-                            continue;
-                        }
-                        if callee.contains("std::mem::drop") && is_guard_type_name(callee) {
-                            guard_live = false;
-                            guard_released = true;
-                            continue;
-                        }
-                        if let Some((ref file_raw, lc)) = span_pair {
-                            let span = normalize_span(file_raw, lc, src_lines);
-                            if is_workspace_source_path(&span.relative_file_path, src_lines) {
-                                if guard_live {
-                                    rows.push(V2SemanticEdgeRecord {
-                                        build_config: BuildConfigIdentityKey(
-                                            build_config.to_string(),
-                                        ),
-                                        relation: SemanticRelationKind::LiveGuardAtCall,
-                                        owner: owner.clone(),
-                                        target: callee.to_string(),
-                                        span,
-                                        evidence_source: EvidenceProvenanceKind::RustcMir,
-                                        from_hir_call: None,
-                                        syntax_context: None,
-                                        detail_label: None,
-                                        secondary_type: None,
-                                        basic_block: Some(bb_name.clone()),
-                                        local_slot: None,
-                                        guard_types: sorted_guard_types.clone(),
-                                    });
-                                } else if guard_released {
-                                    rows.push(V2SemanticEdgeRecord {
-                                        build_config: BuildConfigIdentityKey(
-                                            build_config.to_string(),
-                                        ),
-                                        relation:
-                                            SemanticRelationKind::NegativeGuardReleasedBeforeCall,
-                                        owner: owner.clone(),
-                                        target: callee.to_string(),
-                                        span,
-                                        evidence_source: EvidenceProvenanceKind::RustcMir,
-                                        from_hir_call: None,
-                                        syntax_context: None,
-                                        detail_label: None,
-                                        secondary_type: None,
-                                        basic_block: Some(bb_name.clone()),
-                                        local_slot: None,
-                                        guard_types: Vec::new(),
-                                    });
-                                }
-                            }
+                        let span = normalize_span(file_raw, lc, src_lines);
+                        if is_workspace_source_path(&span.relative_file_path, src_lines) {
+                            rows.push(V2SemanticEdgeRecord {
+                                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                                relation: if call.types.is_empty() {
+                                    SemanticRelationKind::NegativeGuardReleasedBeforeCall
+                                } else {
+                                    SemanticRelationKind::LiveGuardAtCall
+                                },
+                                owner: owner.clone(),
+                                target: call.callee.to_string(),
+                                span,
+                                evidence_source: EvidenceProvenanceKind::RustcMir,
+                                from_hir_call: None,
+                                syntax_context: None,
+                                detail_label: None,
+                                secondary_type: None,
+                                basic_block: Some(bb_name.clone()),
+                                local_slot: None,
+                                guard_types: call.types.iter().map(|ty| ty.to_string()).collect(),
+                            });
                         }
                     }
                 }

@@ -537,31 +537,34 @@ pub fn parse_ra_diagnostic_code(raw: &str) -> (String, String) {
 
 /// Return true if a MIR type string represents a lock or borrow guard (`REQ-RUST-256.1 B`).
 pub fn is_guard_type_name(ty: &str) -> bool {
-    let t = ty.trim();
-    if t.is_empty() {
+    // Only the outer, owned type establishes liveness. A reference or a
+    // Result<MutexGuard, PoisonError<MutexGuard>> isn't an acquired lock.
+    let outer = ty.trim().split('<').next().unwrap_or_default().trim();
+    if !outer
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
+    {
         return false;
     }
-    const GUARD_TOKENS: &[&str] = &[
-        "MutexGuard",
-        "RwLockReadGuard",
-        "RwLockWriteGuard",
-        "MappedMutexGuard",
-        "MappedRwLockReadGuard",
-        "MappedRwLockWriteGuard",
-        "OwnedMutexGuard",
-        "OwnedRwLockReadGuard",
-        "OwnedRwLockWriteGuard",
-        "ReentrantMutexGuard",
-        "Ref<",
-        "RefMut<",
-        "SemaphorePermit",
-        "OwnedSemaphorePermit",
-    ];
-    if GUARD_TOKENS.iter().any(|tok| t.contains(tok)) {
-        return true;
-    }
-    t.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|ident| ident.ends_with("Guard") && ident.len() > "Guard".len())
+    matches!(
+        outer.rsplit("::").next(),
+        Some(
+            "MutexGuard"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+                | "MappedMutexGuard"
+                | "MappedRwLockReadGuard"
+                | "MappedRwLockWriteGuard"
+                | "OwnedMutexGuard"
+                | "OwnedRwLockReadGuard"
+                | "OwnedRwLockWriteGuard"
+                | "ReentrantMutexGuard"
+                | "Ref"
+                | "RefMut"
+                | "SemaphorePermit"
+                | "OwnedSemaphorePermit"
+        )
+    )
 }
 
 /// Classify a MIR drop target type into `"guard"`, `"resource"`, or `"plain"` (`REQ-RUST-256.1 B`).
