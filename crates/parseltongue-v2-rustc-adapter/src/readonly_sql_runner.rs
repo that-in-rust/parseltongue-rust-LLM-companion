@@ -2707,8 +2707,15 @@ fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> Snapsho
     for meta in &meta_rows {
         if let Ok(Value::Array(targets)) = serde_json::from_str(&meta.target_coverage_json) {
             for target in targets {
+                // Cargo allows a binary or library to override the package name.
+                // rustc qualifies calls with the target's crate name.
                 if let Some(package) = target["package"].as_str() {
                     indexed_packages.insert(package.replace('-', "_"));
+                }
+                if matches!(target["status"].as_str(), Some("indexed" | "failed"))
+                    && let Some(name) = target["name"].as_str().filter(|s| !s.is_empty())
+                {
+                    indexed_packages.insert(name.replace('-', "_"));
                 }
             }
         }
@@ -3618,20 +3625,122 @@ fn hazard_owner_matches(scope: &ResolvedSymbolScope, row: &ScopedEdgeRow) -> boo
     if scope.classify_item_path(&owner).is_some() {
         return true;
     }
-    if scope.query_segments.len() < 2 || row.relation == "direct_fn_def" {
+    if row.relation == "direct_fn_def" {
         return false;
+    }
+    // Bare names can collide with dependency definitions. Compare the workspace
+    // crate before falling back to a shortened owner backed by a definition.
+    if scope
+        .classify_item_path(&format!("{}::{}", row.crate_name, owner))
+        .is_some()
+    {
+        return true;
     }
     // rustc shortens unique MIR owners even inside a module. Only restore
     // a missing qualifier when a selected definition backs it in this file.
-    if owner == scope.last_segment() && !scope.selected.is_empty() {
-        return scope.selected.iter().any(|def| {
+    owner == scope.last_segment()
+        && scope.selected.iter().any(|def| {
             row_str(def, "def_file") == row.file_path
                 && row_str(def, "symbol_id").split("::").next() == Some(row.crate_name.as_str())
-        });
+        })
+}
+
+// A short impl search also returns unrelated namespaces and generic arguments.
+// Reconstruct qualified names from the impl's LSIF module and its source header.
+fn hazard_impl_spans(conn: &Connection, path: &[String], opts: &V2QueryOptions) -> Vec<ImplSpan> {
+    let Some((name, namespace)) = path.split_last() else {
+        return Vec::new();
+    };
+    let candidates = query_impl_rows(conn, name, false, opts);
+    if candidates.is_empty() {
+        return Vec::new();
     }
-    scope
-        .classify_item_path(&format!("{}::{}", row.crate_name, owner))
-        .is_some()
+    let sites = if namespace.is_empty() {
+        Vec::new()
+    } else {
+        fetch_json_rows(
+            conn,
+            "SELECT symbol_id, def_file, def_line FROM v2_ra_symbols
+             WHERE symbol_id LIKE ?1 AND def_file IS NOT NULL",
+            &[format!("%::impl::%{name}%")],
+        )
+        .into_iter()
+        .filter_map(|site| {
+            let (module, _) = row_str(&site, "symbol_id").split_once("::impl::")?;
+            Some((
+                row_str(&site, "def_file").to_owned(),
+                row_i64(&site, "def_line"),
+                split_item_path_segments(module),
+            ))
+        })
+        .collect()
+    };
+    candidates
+        .iter()
+        .filter_map(|row| {
+            let file = row_str(row, "file_path");
+            let start = row_i64(row, "line_start");
+            let end = row_i64(row, "line_end");
+            let matches = ["trait_name", "impl_type"].iter().any(|field| {
+                let item = split_item_path_segments(row_str(row, field));
+                if item.last() != Some(name) {
+                    return false;
+                }
+                item.ends_with(path)
+                    || sites.iter().any(|(fp, line, module)| {
+                        fp == file
+                            && (start..=end).contains(line)
+                            && [module.as_slice(), &item].concat().ends_with(path)
+                    })
+            });
+            matches.then(|| (file.to_owned(), start, end))
+        })
+        .collect()
+}
+
+// THIR gives the test body a numbered name. MIR omits that suffix. Require
+// the actual harness-to-body edge before treating the two names as aliases.
+fn test_harness_body(call: &ScopedEdgeRow) -> Option<&str> {
+    let (owner, _) = call.owner.split_once("::{closure#")?;
+    let (body, number) = call.target.rsplit_once('#')?;
+    (owner == body && number.parse::<u32>().is_ok()).then_some(body)
+}
+
+fn test_body_hazard_rows(
+    conn: &Connection,
+    scope: &ResolvedSymbolScope,
+    predicate: &str,
+) -> Vec<ScopedEdgeRow> {
+    use parseltongue_core_row_types::strip_crate_disambiguator;
+    if !scope.last_segment().contains('#') {
+        return Vec::new();
+    }
+    let harnesses = fetch_edge_rows(
+        conn,
+        "relation='direct_fn_def' AND target LIKE ?1",
+        &[format!("%{}", scope.last_segment())],
+    );
+    let mut rows = Vec::new();
+    for call in harnesses {
+        let Some(body) = test_harness_body(&call) else {
+            continue;
+        };
+        let Some((_, relative)) = body.split_once("::") else {
+            continue;
+        };
+        if scope.classify_item_path(&strip_crate_disambiguator(&call.target))
+            != Some(ItemPathMatch::Direct)
+        {
+            continue;
+        }
+        let relative = relative.to_owned();
+        rows.extend(fetch_edge_rows(
+            conn,
+            &format!("{predicate} AND build_config=?1 AND file_path=?2 AND owner=?3"),
+            &[call.build_config, call.file_path, relative],
+        ));
+    }
+    rows
 }
 
 fn dedup_hazard_sites(rows: &mut Vec<ScopedEdgeRow>, full: bool) {
@@ -3680,15 +3789,18 @@ fn collect_hazard_rows(
                 &[format!("%{}%", scope.last_segment())],
             );
             rows.retain(|row| hazard_owner_matches(scope, row));
+            rows.extend(test_body_hazard_rows(conn, scope, &relation_predicate));
             rows.extend(fetch_impl_span_edges(conn, &relation_predicate, impl_spans));
-            if let [.., parent, method] = scope.query_segments.as_slice()
-                && parent.starts_with(char::is_uppercase)
+            if let Some((method, parent)) = scope.query_segments.split_last()
+                && parent
+                    .last()
+                    .is_some_and(|name| name.starts_with(char::is_uppercase))
             {
-                let spans = query_matched_impl_spans(conn, parent, opts);
+                let spans = hazard_impl_spans(conn, parent, opts);
                 rows.extend(
                     fetch_impl_span_edges(conn, &relation_predicate, &spans)
                         .into_iter()
-                        .filter(|r| r.owner.rsplit("::").next() == Some(method.as_str())),
+                        .filter(|r| extract_short_symbol_name(&r.owner) == *method),
                 );
             }
             rows
@@ -3775,6 +3887,10 @@ fn collect_hazard_rows_with_delegation(
     use parseltongue_core_row_types::{
         extract_trait_from_callee_target, strip_crate_disambiguator,
     };
+    let qualified_spans = scope
+        .filter(|scope| scope.query_segments.len() > 1 && !impl_spans.is_empty())
+        .map(|scope| hazard_impl_spans(conn, &scope.query_segments, opts));
+    let impl_spans = qualified_spans.as_deref().unwrap_or(impl_spans);
     let direct = collect_hazard_rows(conn, query, scope, impl_spans, opts);
     // Plain argument cleanup alone must not hide a wrapper's delegated hazards.
     let only_plain_drops = direct.iter().all(|row| {
@@ -3794,8 +3910,17 @@ fn collect_hazard_rows_with_delegation(
         "relation='direct_fn_def' AND owner LIKE ?1",
         &[format!("%{}%", scope.last_segment())],
     );
+    // A test harness is not a user-level hop. Include calls made by its actual body.
+    let bodies: Vec<_> = calls
+        .iter()
+        .filter(|call| test_harness_body(call).is_some() && hazard_owner_matches(scope, call))
+        .map(|call| (call.build_config.clone(), call.target.clone()))
+        .collect();
     calls.retain(|r| {
-        hazard_owner_matches(scope, r)
+        (hazard_owner_matches(scope, r)
+            || bodies
+                .iter()
+                .any(|(build, body)| r.build_config == *build && r.owner == *body))
             && opts
                 .file_filter
                 .as_deref()

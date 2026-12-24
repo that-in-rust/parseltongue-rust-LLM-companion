@@ -156,7 +156,16 @@ fn test_filter_external_calls_default() {
     )
     .unwrap();
     fs::write(ws.join("other/src/lib.rs"), "pub fn external() {}").unwrap();
-    fs::write(ws.join("Cargo.toml"),"[package]\nname='audit-scope'\nversion='0.1.0'\nedition='2021'\n[dependencies]\noutside={path='other'}\n").unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname='audit-scope'\nversion='0.1.0'\nedition='2021'\n[dependencies]\noutside={path='other'}\n[lib]\nname='custom_lib'\n[[bin]]\nname='driver'\npath='src/main.rs'\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/main.rs"),
+        "fn dispatch() {}\nfn main() { dispatch(); outside::external(); }\n",
+    )
+    .unwrap();
     fs::write(
         ws.join("src/lib.rs"),
         "pub fn helper() {}\npub fn caller() {\n outside::external();\n helper();\n}\n",
@@ -165,7 +174,10 @@ fn test_filter_external_calls_default() {
     cli(ws, &["reindex"]);
     let r = query(ws, &["callees", "caller", "--internal-only"]);
     assert_eq!(r["filtered_external_count"], 1, "{r}");
-    assert_eq!(r["outgoing"][0]["target"], "audit_scope::helper");
+    assert_eq!(r["outgoing"][0]["target"], "custom_lib::helper");
+    let binary = query(ws, &["callees", "main", "--internal-only"]);
+    assert_eq!(binary["total"], 1, "{binary}");
+    assert_eq!(binary["outgoing"][0]["target"], "driver::dispatch");
 }
 
 #[test]

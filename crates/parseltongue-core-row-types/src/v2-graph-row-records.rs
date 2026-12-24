@@ -1515,6 +1515,7 @@ pub fn is_panic_or_abort_target(target: &str) -> bool {
     if matches!(
         stripped.as_str(),
         "std::rt::begin_panic"
+            | "std::rt::panic_display"
             | "std::rt::panic_fmt"
             | "std::panic::panic_any"
             | "core::slice::index::slice_index_fail"
@@ -1551,9 +1552,9 @@ pub fn is_panic_or_abort_target(target: &str) -> bool {
     }
 }
 
-/// Classify MIR terminators only. Arithmetic and other assertions are distinct from bounds checks.
+/// Classify MIR terminators only. Short paths require THIR identity confirmation.
 pub fn mir_panic_target(line: &str) -> Option<&str> {
-    let (statement, _) = line.trim().split_once(" -> ")?;
+    let (statement, _) = line.trim().rsplit_once(" -> ")?;
     if statement.starts_with("assert(") && statement.contains("\"index out of bounds:") {
         return Some("core::panicking::panic_bounds_check");
     }
@@ -1574,5 +1575,15 @@ pub fn mir_panic_target(line: &str) -> Option<&str> {
         return matches!(method, "unwrap" | "expect" | "unwrap_err" | "expect_err")
             .then_some(target);
     }
-    is_panic_or_abort_target(target).then_some(target)
+    // Rust 2018 begin_panic::<&str> and panic_any::<T> specialize the
+    // function itself. Keep receiver generics on methods such as unwrap.
+    let function = target
+        .strip_suffix('>')
+        .and_then(|path| path.split_once("::<"))
+        .map_or(target, |(name, _)| name);
+    let short = matches!(
+        function,
+        "begin_panic" | "panic" | "panic_any" | "panic_display" | "panic_fmt"
+    );
+    (short || is_panic_or_abort_target(function)).then_some(function)
 }
