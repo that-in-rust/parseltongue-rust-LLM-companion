@@ -86,6 +86,94 @@ fn test_target_switch_replaces_coverage() {
 }
 
 #[test]
+fn test_failed_overlay_obeys_target_switches() {
+    let valid = r#"pub fn marker() {}
+pub fn ok() { marker(); }
+#[test] #[ignore] fn unit() { marker(); }
+pub fn after() { marker(); }
+#[cfg(test)]
+mod nested {
+    pub fn helper() { super::marker(); }
+}
+#[cfg(test)] mod checks;
+mod gated;"#;
+    let broken = format!("{valid}\npub fn broken() -> i32 {{ \"oops\" }}");
+    let ws = create_lifecycle_test_workspace(&broken);
+    let dir = ws.path();
+    fs::write(
+        dir.join("src/checks.rs"),
+        "pub fn helper() { crate::marker(); }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/gated.rs"),
+        "#![cfg(test)]\npub fn first() { crate::marker(); }\npub fn second() { crate::marker(); }",
+    )
+    .unwrap();
+    for (flag, expected) in [("--no-tests", 2), ("--tests", 7), ("--no-tests", 2)] {
+        let index = run_lifecycle_cli_query(dir, &["index", "--force", flag]);
+        assert_eq!(index["rustc_status"], "failed");
+        if index["ra_lsif_status"] == "ok" {
+            let calls = run_lifecycle_cli_query(dir, &["callers", "marker"]);
+            assert_eq!(calls["total"], expected, "{flag}: {calls}");
+            assert_eq!(index["level1_ra_overlay_edges"], expected);
+            assert_eq!(calls["incoming"][0]["evidence_source"], "ra-hir");
+            for owner in ["::ok", "::after"] {
+                assert!(
+                    calls["incoming"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["owner"].as_str().unwrap().ends_with(owner)),
+                    "{flag}: {calls}"
+                );
+            }
+        }
+    }
+    fs::write(dir.join("src/lib.rs"), valid).unwrap();
+    let fixed = run_lifecycle_cli_query(dir, &["index", "--force", "--no-tests"]);
+    assert_eq!(fixed["rustc_status"], "ok");
+    assert_eq!(fixed["level1_ra_overlay_edges"], 0);
+    let calls = run_lifecycle_cli_query(dir, &["callers", "marker"]);
+    assert_eq!(calls["total"], 2);
+    assert_eq!(calls["incoming"][0]["evidence_source"], "rustc_thir");
+}
+
+#[test]
+fn test_failed_overlay_preserves_both_sources_at_one_site() {
+    let valid = "pub fn marker() {}\npub fn ok() { marker(); }";
+    let ws = create_lifecycle_test_workspace(valid);
+    let dir = ws.path();
+    run_lifecycle_cli_query(dir, &["index", "--tests"]);
+    fs::write(
+        dir.join("src/lib.rs"),
+        format!("{valid}\npub fn broken() -> i32 {{ \"oops\" }}"),
+    )
+    .unwrap();
+    let index = run_lifecycle_cli_query(dir, &["index", "--force", "--no-tests"]);
+    assert_eq!(index["targets_prior_preserved"], 1);
+    let calls = run_lifecycle_cli_query(dir, &["callers", "marker"]);
+    assert_eq!(calls["total"], 1, "{calls}");
+    if index["ra_lsif_status"] == "ok" {
+        let site = &calls["incoming"][0];
+        assert_eq!(site["evidence_source"], "ra-hir");
+        assert_eq!(
+            site["evidence_sources"],
+            serde_json::json!(["prior-build", "ra-hir"])
+        );
+        assert_eq!(site["build_configs"].as_array().unwrap().len(), 2);
+        let raw = run_lifecycle_cli_query(
+            dir,
+            &[
+                "sql",
+                "SELECT evidence_source FROM v2_call_edges WHERE target_short='marker'",
+            ],
+        );
+        assert_eq!(raw["row_count"], 2);
+    }
+}
+
+#[test]
 fn test_failed_build_preserves_provenance() {
     let ws = create_lifecycle_test_workspace("pub fn old(){}\npub fn caller(){ old(); }");
     let dir = ws.path();

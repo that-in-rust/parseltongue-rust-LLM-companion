@@ -1120,11 +1120,59 @@ pub struct CfgGateSite {
 
 /// Scan a Rust source file for every `#[cfg(...)]` / `#![cfg(...)]` attribute (`REQ-RUST-262.1 A`).
 pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
+    scan_cfg_sites(source, false)
+}
+
+/// Items that cannot be present in a non-test build. Leave unrelated predicates
+/// unknown: the absence of a test harness says nothing about Cargo features.
+pub fn scan_test_only_items(source: &str) -> Vec<CfgGateSite> {
+    scan_cfg_sites(source, true)
+}
+
+fn excludes_non_test_build(attr: &str) -> bool {
+    if let Some(expr) = extract_cfg_attr_inner(attr) {
+        return expr.contains("test")
+            && evaluate_cfg_expression(expr, CfgFacts::NonTestBuild, 0) == Some(false);
+    }
+    let name = attr
+        .trim_start_matches("#[")
+        .trim_end_matches(']')
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    matches!(name, "test" | "bench") || name.ends_with("::test")
+}
+
+// Multiple attributes can precede a function on the same line. Keep the
+// original text for cfg_item_line_range, which matches the preview verbatim.
+fn inline_test_attributes(mut item: &str) -> (bool, &str) {
+    let mut excluded = false;
+    while item.starts_with("#[")
+        && let Some(end) = item.find(']')
+    {
+        let (attribute, rest) = item.split_at(end + 1);
+        excluded |= excludes_non_test_build(attribute);
+        item = rest.trim_start();
+    }
+    (excluded, item)
+}
+
+fn scan_cfg_sites(source: &str, test_only: bool) -> Vec<CfgGateSite> {
     let lines: Vec<&str> = source.lines().collect();
     collect_attr_blocks(&lines)
         .into_iter()
         .filter_map(|(start_line, end_line, attr)| {
-            let inner = extract_cfg_attr_inner(&attr)?;
+            let inline = lines[end_line - 1]
+                .split_once(']')
+                .map(|(_, item)| item.trim());
+            let inner = if test_only {
+                (excludes_non_test_build(&attr)
+                    || inline.is_some_and(|item| inline_test_attributes(item).0))
+                .then_some("test")?
+            } else {
+                extract_cfg_attr_inner(&attr)?
+            };
             let atoms = parse_cfg_feature_atoms(inner);
             let positive_features: Vec<String> = atoms
                 .iter()
@@ -1158,13 +1206,15 @@ pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
                 "other"
             };
             let is_any_combinator = inner_trimmed.starts_with("any(");
-            let inline = lines[end_line - 1]
-                .split_once(']')
-                .map(|(_, item)| item.trim());
             let item_preview = inline
                 .into_iter()
                 .chain(lines.iter().skip(end_line).map(|l| l.trim()))
                 .find(|t| {
+                    let t = if test_only {
+                        inline_test_attributes(t).1
+                    } else {
+                        t
+                    };
                     !t.is_empty()
                         && !t.starts_with("//")
                         && !t.starts_with("#[")
@@ -1239,28 +1289,39 @@ pub fn evaluate_cfg_gate_active(
     site: &CfgGateSite,
     enabled_features: &std::collections::BTreeSet<String>,
 ) -> Option<bool> {
-    evaluate_cfg_expression(extract_cfg_attr_inner(&site.attr)?, enabled_features, 0)
+    evaluate_cfg_expression(
+        extract_cfg_attr_inner(&site.attr)?,
+        CfgFacts::Features(enabled_features),
+        0,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CfgFacts<'a> {
+    Features(&'a std::collections::BTreeSet<String>),
+    NonTestBuild,
 }
 
 // REQ-RUST-269.1. Preserve nesting and use three-valued logic for predicates
 // outside the Cargo feature set, e.g. any(unix, feature = "portable").
-fn evaluate_cfg_expression(
-    expr: &str,
-    enabled: &std::collections::BTreeSet<String>,
-    depth: usize,
-) -> Option<bool> {
+fn evaluate_cfg_expression(expr: &str, facts: CfgFacts<'_>, depth: usize) -> Option<bool> {
     if depth > 128 {
         return None;
     }
     let expr = expr.trim();
-    if let Some(feature) = expr.strip_prefix("feature") {
+    if expr == "test" && matches!(facts, CfgFacts::NonTestBuild) {
+        return Some(false);
+    }
+    if let CfgFacts::Features(enabled) = facts
+        && let Some(feature) = expr.strip_prefix("feature")
+    {
         let value = feature.trim().strip_prefix('=')?.trim();
         return Some(enabled.contains(value.strip_prefix('"')?.strip_suffix('"')?));
     }
     let (op, body) = expr.split_once('(')?;
     let body = body.strip_suffix(')')?.trim().trim_end_matches(',');
     let any = match op.trim() {
-        "not" => return evaluate_cfg_expression(body, enabled, depth + 1).map(|b| !b),
+        "not" => return evaluate_cfg_expression(body, facts, depth + 1).map(|b| !b),
         "all" => false,
         "any" => true,
         _ => return None,
@@ -1279,7 +1340,7 @@ fn evaluate_cfg_expression(
         false
     });
     for term in terms {
-        match evaluate_cfg_expression(term, enabled, depth + 1) {
+        match evaluate_cfg_expression(term, facts, depth + 1) {
             Some(value) if value == any => return Some(value),
             None => result = None,
             _ => {}

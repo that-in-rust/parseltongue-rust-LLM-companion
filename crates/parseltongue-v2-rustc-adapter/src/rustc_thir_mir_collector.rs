@@ -1104,9 +1104,26 @@ impl RustcThirMirCollector {
             }
         }
         let mut grouped = HashMap::<String, Vec<_>>::new();
+        // LSIF includes unit tests in the library source even when Cargo's
+        // lib-test target was skipped. Filter before counting or storing edges.
+        let mut excluded = TestOnlySites::default();
+        if !edges.is_empty()
+            && !coverage.iter().any(|entry| {
+                matches!(entry.kind.as_str(), "lib-test" | "test" | "bench")
+                    && matches!(
+                        entry.status.as_str(),
+                        TARGET_STATUS_INDEXED | TARGET_STATUS_FAILED
+                    )
+            })
+        {
+            for (file, lines) in self.load_source_lines()? {
+                let is_root = entry_points.contains_key(root.join(&file).as_path());
+                excluded.scan(Path::new(&file), &lines.concat(), is_root);
+            }
+        }
         for edge in edges {
             let path = root.join(&edge.span.relative_file_path);
-            if entry_points.get(path.as_path()) == Some(&false) {
+            if entry_points.get(path.as_path()) == Some(&false) || excluded.contains(&edge.span) {
                 continue;
             }
             if let Some(pkg) = path.ancestors().find_map(|dir| packages.get(dir)) {
@@ -1269,6 +1286,58 @@ fn is_workspace_source_path(path: &str, src_lines: &HashMap<String, Vec<String>>
         && !path.starts_with("registry/")
         && !path.starts_with("library/")
         && (path.starts_with("src/") || path.starts_with("crates/"))
+}
+
+#[derive(Default)]
+struct TestOnlySites {
+    lines: HashMap<PathBuf, Vec<std::ops::RangeInclusive<usize>>>,
+    modules: BTreeSet<PathBuf>,
+}
+
+impl TestOnlySites {
+    fn scan(&mut self, file: &Path, source: &str, is_root: bool) {
+        for site in parseltongue_core_row_types::scan_test_only_items(source) {
+            // A leading inner cfg governs the module, including later items.
+            if site.attr.starts_with("#![")
+                && source.lines().take(site.line_start - 1).all(|line| {
+                    let line = line.trim();
+                    line.is_empty() || line.starts_with("//") || line.starts_with("#![")
+                })
+            {
+                self.modules.insert(file.with_extension(""));
+                return;
+            }
+            let (first, last) = parseltongue_core_row_types::cfg_item_line_range(source, &site);
+            self.lines
+                .entry(file.to_owned())
+                .or_default()
+                .push(first..=last);
+            // An out-of-line module has no calls at its declaration. Both
+            // foo.rs and foo/mod.rs may contain the body, including children.
+            if let Some((_, name)) = site.item_preview.split_once("mod ")
+                && let Some((name, _)) = name.split_once(';')
+            {
+                let dir = if is_root || file.ends_with("mod.rs") {
+                    file.parent().unwrap_or(Path::new("")).to_owned()
+                } else {
+                    file.with_extension("")
+                };
+                self.modules.insert(dir.join(name.trim()));
+            }
+        }
+    }
+
+    fn contains(&self, span: &V2SourceSpanRange) -> bool {
+        let file = Path::new(&span.relative_file_path);
+        let line = span.line_columns[0] as usize;
+        self.lines
+            .get(file)
+            .is_some_and(|ranges| ranges.iter().any(|range| range.contains(&line)))
+            || file
+                .with_extension("")
+                .ancestors()
+                .any(|path| self.modules.contains(path))
+    }
 }
 
 fn collect_rs_files(
