@@ -111,7 +111,7 @@ fn test_resolve_qualified_alias_shadowing() {
     let source = fs::read_to_string(&root).unwrap();
     fs::write(
         &root,
-        format!("{source}pub mod noise {{\n pub struct Original;\n}}\n"),
+        format!("{source}pub mod noise {{\n pub struct Original;\n pub use crate::pick::Original as Nested;\n}}\n"),
     )
     .unwrap();
     cli(ws, &["index", "--force"]);
@@ -120,6 +120,24 @@ fn test_resolve_qualified_alias_shadowing() {
         let defs = r["definitions"].as_array().unwrap();
         assert_eq!(defs.len(), 1, "{r}");
         assert_eq!(defs[0]["def_file"], "src/pick.rs");
+        for name in [
+            "audit_scope::Renamed",
+            "noise::Nested",
+            "crate::noise::Nested",
+        ] {
+            assert_eq!(
+                query(ws, &[verb, name])["definitions"],
+                r["definitions"],
+                "{name}"
+            );
+        }
+        for name in ["noise::Renamed", "wrong::Nested"] {
+            assert_eq!(
+                query(ws, &[verb, name])["definitions"],
+                serde_json::json!([]),
+                "{name}"
+            );
+        }
     }
     assert_eq!(
         query(ws, &["refs", "Renamed"])["references"],

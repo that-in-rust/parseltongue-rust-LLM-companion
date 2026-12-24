@@ -2864,6 +2864,50 @@ fn collect_workspace_rs_files(workspace_root: &Path) -> Vec<String> {
     files
 }
 
+/// A qualifier on a re-export names its declaring module, independently of the target.
+fn alias_matches_declaring_module(
+    conn: &Connection,
+    qualifier: &str,
+    file: &str,
+    source: &str,
+    line: usize,
+) -> bool {
+    let modules = fetch_json_rows(
+        conn,
+        "SELECT symbol_id, def_line FROM v2_ra_symbols
+         WHERE def_file = ?1 AND symbol_kind IN ('module', 'extern_crate')
+         ORDER BY def_line DESC, length(symbol_id) DESC",
+        &[file.to_owned()],
+    );
+    let lines: Vec<_> = source.lines().collect();
+    let module = modules.iter().find(|row| {
+        let start = row_i64(row, "def_line") as usize;
+        if start == 0 || start > line {
+            return false;
+        }
+        // A file module and the crate root start at line one. Inline modules have
+        // a declaration and only own aliases inside their brace range.
+        let inline = lines.get(start - 1).is_some_and(|text| {
+            let name = extract_short_symbol_name(row_str(row, "symbol_id"));
+            text.contains(&format!("mod {name}"))
+        });
+        if inline {
+            line - start < collect_brace_block_lines(&lines, start - 1).len()
+        } else {
+            start == 1
+        }
+    });
+    module.is_some_and(|row| {
+        let path = row_str(row, "symbol_id").trim_end_matches("::crate");
+        let segments = split_item_path_segments(path);
+        let requested = split_item_path_segments(qualifier);
+        if requested.first().is_some_and(|root| root == "crate") {
+            return segments.get(1..) == requested.get(1..);
+        }
+        segments.ends_with(&requested)
+    })
+}
+
 fn resolve_scope_with_aliases(
     conn: &Connection,
     workspace_root: &Path,
@@ -2876,7 +2920,9 @@ fn resolve_scope_with_aliases(
     // REQ-RUST-263.1 C: when direct lookup finds 0 definitions, resolve renaming `pub use ... as Alias`
     // and `pub type Alias = Target` declarations across workspace Rust files.
     if scope.selected.is_empty() && !trimmed.is_empty() {
-        let query_last = trimmed.rsplit("::").next().unwrap_or(trimmed);
+        let (qualifier, query_last) = trimmed
+            .rsplit_once("::")
+            .map_or((None, trimmed), |(module, name)| (Some(module), name));
         let matched_aliases: Vec<(String, parseltongue_core_row_types::SourceAliasRecord)> =
             collect_workspace_rs_files(workspace_root)
                 .into_iter()
@@ -2886,14 +2932,26 @@ fn resolve_scope_with_aliases(
                         .is_none_or(|f| paths_refer_to_same_file(rel, f))
                 })
                 .flat_map(|rel| {
-                    let src = std::fs::read_to_string(workspace_root.join(&rel)).ok();
-                    src.into_iter().flat_map(move |s| {
-                        let rel_inner = rel.clone();
-                        parseltongue_core_row_types::extract_source_reexport_aliases(&s)
-                            .into_iter()
-                            .filter(move |a| a.alias == query_last)
-                            .map(move |a| (rel_inner.clone(), a))
-                    })
+                    let source =
+                        std::fs::read_to_string(workspace_root.join(&rel)).unwrap_or_default();
+                    parseltongue_core_row_types::extract_source_reexport_aliases(&source)
+                        .into_iter()
+                        .filter_map(move |alias| {
+                            if alias.alias != query_last
+                                || qualifier.is_some_and(|module| {
+                                    !alias_matches_declaring_module(
+                                        conn,
+                                        module,
+                                        &rel,
+                                        &source,
+                                        alias.line_start,
+                                    )
+                                })
+                            {
+                                return None;
+                            }
+                            Some((rel.clone(), alias))
+                        })
                 })
                 .collect();
         let target_paths: std::collections::BTreeSet<String> = matched_aliases
