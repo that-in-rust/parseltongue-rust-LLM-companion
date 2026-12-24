@@ -29,10 +29,10 @@ Use `parseltongue schema --json .` for tables, views, columns, and enum values. 
 1. Call `parseltongue index .` once. Test targets follow a conservative default: a single-package workspace (or any run with `--package P`) also indexes lib-test and integration-test targets; a multi-crate workspace indexes lib/bin targets only.
    - Need callers that live in `tests/` or `#[cfg(test)]` modules of a multi-crate workspace? Run `parseltongue index . --tests` (or `--package P`).
    - Need bench targets too? Run `parseltongue index . --all-targets`. Want the fastest lib-only index? Pass `--no-tests`.
-   - The index JSON reports the resolved choice as `include_tests` / `all_targets`.
+   - Check `include_tests`, `all_targets`, `rustc_status` and `targets_failed`. Indexing can succeed with analyzer evidence after a compiler error. Rows marked `prior-build` describe the previous successful build. Repair the error and index again before relying on those rows.
 2. Immediately inspect `available_features`, `inactive_code_files`, and `example_queries` in the JSON output:
    - If the issue involves an optional feature (e.g., `serde`, `alloc`, `full`) or a target file appears in `inactive_code_files`, run `parseltongue index . --features <F>` (or `parseltongue reindex . --features <F>` for a clean slate) **immediately before querying**.
-   - Remember `v2_ra_symbols`/`v2_ra_references` reflect **default features**; `v2_edges` and `parseltongue inspect` cover active `--features` shards directly.
+   - Use `--features package/feature` to select a workspace member's feature. When `ra_lsif_status` is `default_features_only`, definitions and references can omit active code. Check `cfg` and compiler edges for the selected build. A null gate result means mixed or missing evidence.
 
 ### Step 2 — Ask One Focused Question per Call (Turn 2)
 Pick the verb that matches the question. Each returns **one section** as JSON with `{total, returned, truncated}`, ordered by `file_path, line_start`, and stays quiet (no hints) when it has data:
@@ -49,7 +49,8 @@ Pick the verb that matches the question. Each returns **one section** as JSON wi
 | Where is it referenced (non-call uses included)? | `parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
 | What is in this file? | `parseltongue outline <FILE> [--limit N] .` (symbols and line spans only, zero call edges) |
 
-- `--limit` defaults to 20 for focused verbs; `--limit 0` is unbounded. When `truncated` is `true`, narrow with `--file PATH` before raising the limit.
+- Focused verbs default to 20 rows. `--limit 0` removes the cap. For `impls` and `hazards`, `--full` lifts the default cap and honors any explicit limit.
+- Check `hazard_scope` and `delegated_from_callees` for one-hop results. When `delegation_ambiguous` is true, multiple receivers or a generic or dynamic call can contribute candidate sites.
 - `--file PATH` disambiguates same-named symbols (`new`, `fmt`, `from`) by scoping to one file.
 - An empty result (`total: 0`) comes back with `sop_reminder` + `example_queries` so you can recover; check `cfg` / `inactive_code_files` and the `--features` / `--tests` you indexed before concluding the symbol is unused.
 
@@ -61,7 +62,7 @@ Use the bounded summary card when you need several sections at once:
 - `--workspace-only` is the default. `--include-deps` adds dependency rows. For scoped callers, `--file` selects a definition and allows callers in other files. Check `file_scope.mode` for fallback to edge location.
 - A live guard at a control-flow join means at least one incoming path can hold it. The analysis includes owned arguments and suspended coroutine fields. Array-to-slice coercions are `slice_unsize` even when elements contain trait objects.
 - A file query (`*.rs` or a path containing `/`) returns the outline plus counts and diagnostics; add `--sections calls` to see its call edges.
-- The card covers definitions, span-resolved `trait` / `inherent` / `macro_expanded` impls (including zero-call derives) + `inherited_default_methods`, incoming/outgoing calls resolved by narrowest impl span, Level-2 MIR hazards (`implicit_try`, `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`), `#[cfg]` status, and unified `rustc` + `rust_analyzer` diagnostics.
+- The card covers definitions, span-resolved impls, inherited methods, incoming and outgoing calls, MIR hazards (`implicit_try`, `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`, `slice_unsize`, `panic_abort`), `#[cfg]` status and compiler and analyzer diagnostics.
 
 **Hints policy:** `sop_reminder`, `example_queries`, and `agent_sop` appear only on `index` / `reindex` output and on empty query results (errors print the `parseltongue sop` pointer on stderr). Pass `--hints` to force them onto any query response; `--no-hints` or `PARSELTONGUE_HINTS=0` suppresses them everywhere.
 

@@ -25,6 +25,8 @@ L1 owns pure identity, predicate and MIR classification. L2 uses the existing st
 | --- | --- | --- | --- | --- |
 | 267 | panic | compiler + CLI | real sites and negative controls | 26/26 synthetic sites, zero fallback matches |
 | 268 | delegation | compiler + adapter | Vec receiver and safe sibling | zero unrelated methods, counts match stored sites |
+| 268 | dynamic dispatch | compiler + CLI | dyn receiver discloses ambiguity, plain drops allow delegation | one try site for each wrapper |
+| 273 | full hazards | CLI | only explicit limits cap full results | 26/26 panic sites, 2 with explicit limit |
 | 269 | features | Cargo + CLI | all(a,not(b)), any(a,c) | eight combinations, zero contradictions |
 | 270 | identity | compiler + CLI | scoped callers, defs, aliases, dependencies | 1→1→1→2, 2→2→3, zero external leaks |
 | 271 | guards | compiler + adapter | nested locks, release, await, dyn elements | no post-release or slice vtable false positives |

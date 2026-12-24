@@ -3668,7 +3668,9 @@ fn delegated_method_spans(
 ) -> (Vec<ImplSpan>, bool) {
     let mut candidates = query_impl_rows(conn, trait_name, false, opts);
     candidates.retain(|row| extract_short_symbol_name(row_str(row, "trait_name")) == trait_name);
-    let concrete = receiver.filter(|ty| !ty.contains("/#") && !matches!(*ty, "T" | "Self" | "_"));
+    let concrete = receiver.filter(|ty| {
+        !ty.starts_with("dyn ") && !ty.contains("/#") && !matches!(*ty, "T" | "Self" | "_")
+    });
     if let Some(ty) = concrete {
         let key = receiver_key(ty);
         let matches = |row: &Map<String, Value>| {
@@ -3716,7 +3718,14 @@ fn collect_hazard_rows_with_delegation(
         extract_trait_from_callee_target, strip_crate_disambiguator,
     };
     let direct = collect_hazard_rows(conn, query, scope, impl_spans, opts);
-    if !direct.is_empty() {
+    // Plain argument cleanup alone must not hide a wrapper's delegated hazards.
+    let only_plain_drops = direct.iter().all(|row| {
+        hazard_bucket_for_relation(&row.relation) == Some(1)
+            && parseltongue_core_row_types::classify_drop_significance(&row.target) == "plain"
+    });
+    if !direct.is_empty()
+        && (scope.is_none() || !only_plain_drops || opts.kind_filter.as_deref() == Some("drop"))
+    {
         return (direct, "direct", Vec::new(), false);
     }
     let Some(scope) = scope else {
@@ -3785,13 +3794,18 @@ fn collect_hazard_rows_with_delegation(
             delegated.extend(rows);
         }
     }
+    if delegated.is_empty() {
+        let mode = if direct.is_empty() { "none" } else { "direct" };
+        return (direct, mode, Vec::new(), ambiguous);
+    }
+    delegated.extend(direct);
     dedup_hazard_sites(&mut delegated, opts.full);
-    let mode = if delegated.is_empty() {
-        "none"
-    } else {
-        "delegated_1hop"
-    };
-    (delegated, mode, sources.into_iter().collect(), ambiguous)
+    (
+        delegated,
+        "delegated_1hop",
+        sources.into_iter().collect(),
+        ambiguous,
+    )
 }
 
 /// `parseltongue hazards <SYMBOL_OR_FILE> [--kind try|drop|guard|vtable|slice]`.

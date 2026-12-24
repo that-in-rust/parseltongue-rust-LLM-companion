@@ -87,6 +87,12 @@ pub fn twice() -> Option<i32> {
 }
 #[cfg(test)]
 pub fn pair(o: Option<i32>) -> i32 { o.unwrap() + o.unwrap() }
+pub trait Decode { fn decode(&self) -> Option<i32>; }
+impl Decode for u32 {
+    fn decode(&self) -> Option<i32> { Some(Some(6)?) }
+}
+pub fn thin_dyn(d: &dyn Decode) -> Option<i32> { d.decode() }
+pub fn own_then_delegate(_owned: String) -> Option<i32> { inner::fallible() }
 "#;
 
 fn query(ws: &Path, args: &[&str]) -> Value {
@@ -133,18 +139,7 @@ fn panic_sites_match_sql() {
     let mut expected = vec![3, 4, 5, 6, 7, 8, 9, 11, 13, 16];
     expected.extend(52..=65);
     expected.extend([68, 70]);
-    let output = query(
-        ws,
-        &[
-            "hazards",
-            "src/lib.rs",
-            "--kind",
-            "panic",
-            "--full",
-            "--limit",
-            "50",
-        ],
-    );
+    let output = query(ws, &["hazards", "src/lib.rs", "--kind", "panic", "--full"]);
     let lines = |rows: &Value| {
         rows.as_array()
             .unwrap()
@@ -158,6 +153,19 @@ fn panic_sites_match_sql() {
         "{output}"
     );
     assert_eq!(output["totals"]["rows"], expected.len());
+    let capped = query(
+        ws,
+        &[
+            "hazards",
+            "src/lib.rs",
+            "--kind",
+            "panic",
+            "--limit",
+            "2",
+            "--full",
+        ],
+    );
+    assert_eq!(capped["returned"], 2);
     let stored = query(
         ws,
         &[
@@ -183,6 +191,30 @@ fn panic_sites_match_sql() {
         query(ws, &["hazards", "safe", "--kind", "panic"])["total"],
         0
     );
+}
+
+#[test]
+fn test_disclose_dynamic_method_candidates() {
+    let ws = fixture(false);
+    let output = query(ws.path(), &["hazards", "thin_dyn", "--kind", "try"]);
+    assert_eq!(output["delegation_ambiguous"], true, "{output}");
+    assert_eq!(output["total"], 1, "{output}");
+}
+
+#[test]
+fn test_follow_wrapper_plain_drops() {
+    let ws = fixture(false);
+    let output = query(
+        ws.path(),
+        &["hazards", "own_then_delegate", "--kind", "try"],
+    );
+    assert_eq!(output["total"], 1, "{output}");
+    assert_eq!(output["mir_hazards"]["implicit_try"][0]["line_start"], 45);
+    let drops = query(
+        ws.path(),
+        &["hazards", "own_then_delegate", "--kind", "drop", "--full"],
+    );
+    assert_eq!(drops["hazard_scope"], "direct", "{drops}");
 }
 
 #[test]

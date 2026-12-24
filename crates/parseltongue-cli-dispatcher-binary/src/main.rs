@@ -1454,10 +1454,8 @@ fn parse_focused_verb_args(
     spec: &FocusedVerbSpec,
     args: &[String],
 ) -> Result<ParsedFocusedQuery, String> {
-    let mut opts = V2QueryOptions {
-        limit: DEFAULT_FOCUSED_VERB_LIMIT,
-        ..V2QueryOptions::default()
-    };
+    let mut opts = V2QueryOptions::default();
+    let mut explicit_limit = None;
     let mut hint_flags = HintFlags::default();
     let mut line_hint: Option<u32> = None;
     let mut positionals: Vec<&str> = Vec::new();
@@ -1486,7 +1484,7 @@ fn parse_focused_verb_args(
                 match valued {
                     "--file" => opts.file_filter = Some(value.to_string()),
                     "--feature" => opts.feature_filter = Some(value.to_string()),
-                    "--limit" => opts.limit = parse_count_flag(value, valued)?,
+                    "--limit" => explicit_limit = Some(parse_count_flag(value, valued)?),
                     "--kind" => {
                         opts.kind_filter =
                             Some(parse_choice_flag(value, valued, &HAZARD_KIND_CHOICES)?);
@@ -1511,6 +1509,11 @@ fn parse_focused_verb_args(
     }
     let hints = hint_flags.resolve()?;
 
+    opts.limit = explicit_limit.unwrap_or(if opts.full {
+        0
+    } else {
+        DEFAULT_FOCUSED_VERB_LIMIT
+    });
     let (query, dir) = match (spec.positional_required, positionals.as_slice()) {
         (true, []) => {
             return Err(format!(
