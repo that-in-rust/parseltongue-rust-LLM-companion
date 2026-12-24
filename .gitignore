@@ -48,3 +48,5 @@ __pycache__/
 
 # Shallow-cloned external Rust repositories for end-to-end indexing and query tests
 /test-fixtures/test-repos/
+# CocoIndex Code (ccc)
+/.cocoindex_code/

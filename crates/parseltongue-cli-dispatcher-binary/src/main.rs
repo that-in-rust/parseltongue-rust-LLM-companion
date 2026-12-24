@@ -1253,7 +1253,7 @@ fn report_query_error(err: &V2StoreQueryError) -> ExitCode {
     map_store_error_exit_code(err)
 }
 
-const HAZARD_KIND_CHOICES: [&str; 5] = ["try", "drop", "guard", "vtable", "slice"];
+const HAZARD_KIND_CHOICES: [&str; 6] = ["try", "drop", "guard", "vtable", "slice", "panic"];
 const DIAG_SEVERITY_CHOICES: [&str; 4] = ["error", "warning", "weak_warning", "hint"];
 const INSPECT_SECTION_CHOICES: [&str; 7] = [
     "defs", "impls", "calls", "hazards", "cfg", "diag", "outline",
@@ -1323,7 +1323,7 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
         positional: "<SYMBOL_OR_FILE>",
         positional_required: true,
         flags: &["--file", "--kind", "--limit", "--full"],
-        summary: "Level-2 MIR hazards: implicit `?`, drops, live guards, vtable unsizing, slice ops",
+        summary: "Level-2 MIR hazards: implicit `?`, drops, live guards, vtables, slice ops, panic/abort (1-hop delegated)",
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Cfg,

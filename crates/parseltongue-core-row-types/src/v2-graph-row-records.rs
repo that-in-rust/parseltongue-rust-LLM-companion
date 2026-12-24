@@ -647,7 +647,32 @@ pub fn classify_drop_significance(ty: &str) -> &'static str {
     ) {
         return "plain";
     }
+    if is_generic_type_parameter_drop(t) {
+        return "plain";
+    }
     "resource"
+}
+
+/// Pure helper (`REQ-RUST-265.1 A`): returns `true` when `ty` is a bare generic type parameter
+/// (`T`, `U`, `Self`, `T::Item`, `&T`, `&mut T`) rather than a concrete resource handle.
+fn is_generic_type_parameter_drop(ty: &str) -> bool {
+    let trimmed = ty
+        .trim()
+        .trim_start_matches("&mut ")
+        .trim_start_matches('&')
+        .trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "Self" {
+        return true;
+    }
+    let head = trimmed.split("::").next().unwrap_or(trimmed);
+    let mut chars = head.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase() && chars.all(|c| c.is_ascii_digit())
 }
 
 /// Strip rustc hex crate disambiguator suffixes (e.g. `hex[fc23]::decode` -> `hex::decode`)
@@ -1351,4 +1376,51 @@ pub fn parse_cfg_inactive_message(message: &str) -> Option<(String, Option<Strin
         return Some(("target".to_string(), None, polarity.to_string()));
     }
     Some(("other".to_string(), None, polarity.to_string()))
+}
+
+/// Pure helper (`REQ-RUST-264.1 A`): resolve a `#[cfg(...)]` gate's effective activity in the
+/// snapshot, overriding to `Some(false)` with the enclosing span label when `enclosing_inactive`
+/// covers the gate's line.
+pub fn resolve_cfg_gate_with_enclosing(
+    site: &CfgGateSite,
+    enabled_features: &std::collections::BTreeSet<String>,
+    enclosing_inactive: Option<(i64, i64)>,
+) -> (Option<bool>, Option<String>) {
+    if let Some((start, end)) = enclosing_inactive {
+        return (Some(false), Some(format!("{start}-{end}")));
+    }
+    (evaluate_cfg_gate_active(site, enabled_features), None)
+}
+
+/// Pure helper (`REQ-RUST-266.1 A`): returns `true` when a MIR call target is a panic, abort,
+/// `unwrap`/`expect`, or slice-bounds-check failure site.
+pub fn is_panic_or_abort_target(target: &str) -> bool {
+    let stripped = strip_crate_disambiguator(target.trim());
+    let cleaned = stripped.trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    const PANIC_PREFIXES: &[&str] = &[
+        "core::panicking::",
+        "std::panicking::",
+        "std::rt::begin_panic",
+        "core::slice::index::slice_index_fail",
+        "core::intrinsics::abort",
+        "std::process::abort",
+        "core::hint::unreachable_unchecked",
+    ];
+    if PANIC_PREFIXES.iter().any(|p| cleaned.starts_with(p)) {
+        return true;
+    }
+    let is_opt_or_res = cleaned.starts_with("core::option::Option")
+        || cleaned.starts_with("std::option::Option")
+        || cleaned.starts_with("core::result::Result")
+        || cleaned.starts_with("std::result::Result");
+    if is_opt_or_res {
+        return cleaned.ends_with("::unwrap")
+            || cleaned.ends_with("::expect")
+            || cleaned.ends_with("::unwrap_err")
+            || cleaned.ends_with("::expect_err");
+    }
+    false
 }

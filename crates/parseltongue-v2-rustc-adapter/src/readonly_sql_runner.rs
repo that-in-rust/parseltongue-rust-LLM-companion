@@ -2507,7 +2507,7 @@ fn collect_call_bucket(
         // build_config shards (e.g. lib + lib-test) into one row with sorted `build_configs`.
         let mut merged: Vec<ScopedEdgeRow> = Vec::with_capacity(edges.len());
         let mut index_by_site: std::collections::HashMap<
-            (String, String, String, String, i64, i64),
+            (String, String, String, String, i64),
             usize,
         > = std::collections::HashMap::new();
         for mut row in edges {
@@ -2521,7 +2521,6 @@ fn collect_call_bucket(
                 canonical_target.clone(),
                 row.file_path.clone(),
                 row.line,
-                row.col,
             );
             if let Some(&idx) = index_by_site.get(&site_key) {
                 if !merged[idx].build_configs.contains(&row.build_config) {
@@ -3019,7 +3018,9 @@ pub fn execute_symbol_callees(
         let filtered = before.saturating_sub(kept.len());
         (kept, filtered)
     } else {
-        (bucket.edges, 0)
+        let mut all = bucket.edges;
+        sort_callees_workspace_first(&mut all, &ctx.indexed_packages);
+        (all, 0)
     };
     let total = edges.len();
     let outgoing = truncate_to_json(&edges, opts.limit, ScopedEdgeRow::to_json);
@@ -3040,6 +3041,26 @@ pub fn execute_symbol_callees(
     out.insert("truncated".into(), json!(outgoing.len() < total));
     out.insert("outgoing".into(), Value::Array(outgoing));
     Ok(Value::Object(out))
+}
+
+/// Rank workspace-internal callees ahead of stdlib/external callees while preserving
+/// deterministic `(file_path, line, col, target)` ordering within each tier (`REQ-RUST-265.1 B`).
+fn sort_callees_workspace_first(
+    edges: &mut [ScopedEdgeRow],
+    indexed_packages: &std::collections::BTreeSet<String>,
+) {
+    edges.sort_by(|a, b| {
+        let a_ext =
+            parseltongue_core_row_types::is_external_or_stdlib_target(&a.target, indexed_packages);
+        let b_ext =
+            parseltongue_core_row_types::is_external_or_stdlib_target(&b.target, indexed_packages);
+        a_ext
+            .cmp(&b_ext)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.col.cmp(&b.col))
+            .then_with(|| a.target.cmp(&b.target))
+    });
 }
 
 // ----- trait impls -----------------------------------------------------------------------------
@@ -3306,12 +3327,13 @@ pub fn execute_symbol_impls(
 
 // ----- MIR hazards -----------------------------------------------------------------------------
 
-const HAZARD_BUCKETS: [&str; 5] = [
+const HAZARD_BUCKETS: [&str; 6] = [
     "implicit_try",
     "drops_and_unwind",
     "lock_guards_held",
     "vtables",
     "slice_unsize",
+    "panic_abort",
 ];
 
 fn hazard_bucket_for_relation(relation: &str) -> Option<usize> {
@@ -3321,6 +3343,7 @@ fn hazard_bucket_for_relation(relation: &str) -> Option<usize> {
         "live_guard_at_call" => Some(2),
         "vtable_unsize" => Some(3),
         "slice_unsize" => Some(4),
+        "panic_abort" => Some(5),
         _ => None,
     }
 }
@@ -3328,18 +3351,19 @@ fn hazard_bucket_for_relation(relation: &str) -> Option<usize> {
 fn resolve_visible_hazard_buckets(opts: &V2QueryOptions) -> Result<Vec<usize>, V2StoreQueryError> {
     match opts.kind_filter.as_deref().map(str::trim) {
         None | Some("") | Some("all") => Ok(if opts.full {
-            vec![0, 1, 2, 3, 4]
+            vec![0, 1, 2, 3, 4, 5]
         } else {
-            vec![0, 1, 2, 3]
+            vec![0, 1, 2, 3, 5]
         }),
         Some("try") => Ok(vec![0]),
         Some("drop") => Ok(vec![1]),
         Some("guard") => Ok(vec![2]),
         Some("vtable") => Ok(vec![3]),
         Some("slice") => Ok(vec![4]),
+        Some("panic") => Ok(vec![5]),
         Some(other) => Err(V2StoreQueryError::ParseFailure {
             detail: format!(
-                "unknown hazard kind `{other}`; expected one of: try, drop, guard, vtable, slice"
+                "unknown hazard kind `{other}`; expected one of: try, drop, guard, vtable, slice, panic"
             ),
         }),
     }
@@ -3375,9 +3399,12 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
         }
         total_rows += 1;
         let (class_rank, drop_class) = if bucket == 1 {
+            let inferred = parseltongue_core_row_types::classify_drop_significance(&row.target);
             let class = match row.detail.as_deref() {
-                Some(label @ ("guard" | "resource" | "plain")) => label,
-                _ => parseltongue_core_row_types::classify_drop_significance(&row.target),
+                Some("guard") => "guard",
+                Some("plain") => "plain",
+                Some("resource") if inferred != "plain" => "resource",
+                _ => inferred,
             };
             let rank = match class {
                 "guard" => 0,
@@ -3493,6 +3520,40 @@ fn collect_hazard_rows(
             rows
         }
     };
+    // REQ-RUST-266.1 B: also surface MIR calls to panic/abort/unwrap/expect/bounds-check targets.
+    let call_predicate = format!("relation IN {CALL_RELATIONS_SQL}");
+    let panic_candidates = match scope {
+        None => fetch_edge_rows(
+            conn,
+            &format!(
+                "{call_predicate} AND {}",
+                sql_file_suffix_predicate("file_path")
+            ),
+            &[normalize_lookup_path(trimmed)],
+        ),
+        Some(scope) => {
+            let like = format!("%{}%", scope.last_segment());
+            let mut calls: Vec<ScopedEdgeRow> = fetch_edge_rows(
+                conn,
+                &format!("{call_predicate} AND owner LIKE ?1"),
+                std::slice::from_ref(&like),
+            )
+            .into_iter()
+            .filter(|r| scope.classify_item_path(&r.owner).is_some())
+            .collect();
+            calls.extend(fetch_impl_span_edges(conn, &call_predicate, impl_spans));
+            calls
+        }
+    };
+    rows.extend(
+        panic_candidates
+            .into_iter()
+            .filter(|r| parseltongue_core_row_types::is_panic_or_abort_target(&r.target))
+            .map(|mut r| {
+                r.relation = "panic_abort".to_string();
+                r
+            }),
+    );
     if let Some(filter) = opts.file_filter.as_deref() {
         rows.retain(|r| file_path_matches_suffix(&r.file_path, filter));
     }
@@ -3942,6 +4003,23 @@ pub fn execute_cfg_status_query(
     let evidence =
         compute_cfg_status_evidence(&ctx, &diagnostics, trimmed, is_file_query, &related, &sites);
     let total = evidence.inactive_regions.len();
+    let inactive_spans: Vec<(String, i64, i64)> = evidence
+        .inactive_regions
+        .iter()
+        .filter_map(|r| {
+            let fp = r.get("file_path").and_then(Value::as_str)?.to_string();
+            let (start, end) = if let Some(lines) = r.get("lines").and_then(Value::as_array) {
+                let s = lines.first().and_then(Value::as_i64)?;
+                let e = lines.get(1).and_then(Value::as_i64).unwrap_or(s);
+                (s, e)
+            } else {
+                let s = r.get("line_start").and_then(Value::as_i64)?;
+                let e = r.get("line_end").and_then(Value::as_i64).unwrap_or(s);
+                (s, e)
+            };
+            Some((fp, start, end))
+        })
+        .collect();
     let regions: Vec<Value> = evidence
         .inactive_regions
         .into_iter()
@@ -3984,8 +4062,10 @@ pub fn execute_cfg_status_query(
         "inactive_code_files".into(),
         json!(evidence.inactive_code_files),
     );
-    // REQ-RUST-262.1 B: surface every `#[cfg(...)]` gate (active AND inactive) in the queried file(s).
+    // REQ-RUST-262.1 B + REQ-RUST-264.1 B: surface every `#[cfg(...)]` gate (active AND inactive)
+    // in the queried file(s), propagating enclosing inactive regions and file-level inactivity.
     let enabled_features = &ctx.enabled_features;
+    let inactive_spans_ref = &inactive_spans;
     let cfg_gates: Vec<Value> = related
         .iter()
         .flat_map(|rel| {
@@ -3996,20 +4076,36 @@ pub fn execute_cfg_status_query(
                 parseltongue_core_row_types::scan_source_for_all_cfgs(&s)
                     .into_iter()
                     .map(move |site| {
-                        let active = parseltongue_core_row_types::evaluate_cfg_gate_active(
-                            &site,
-                            enabled_features,
-                        );
-                        json!({
-                            "file_path": rel_inner,
-                            "line_start": site.line_start,
-                            "attr": site.attr,
-                            "item_preview": site.item_preview,
-                            "gate_kind": site.gate_kind,
-                            "positive_features": site.positive_features,
-                            "negated_features": site.negated_features,
-                            "active_in_snapshot": active,
-                        })
+                        let line_i64 = site.line_start as i64;
+                        let (active, enclosing_label) = if !file_active {
+                            (Some(false), Some("file".to_string()))
+                        } else {
+                            let enclosing = inactive_spans_ref
+                                .iter()
+                                .find(|(fp, start, end)| {
+                                    paths_refer_to_same_file(fp, &rel_inner)
+                                        && (*start..=*end).contains(&line_i64)
+                                })
+                                .map(|(_, start, end)| (*start, *end));
+                            parseltongue_core_row_types::resolve_cfg_gate_with_enclosing(
+                                &site,
+                                enabled_features,
+                                enclosing,
+                            )
+                        };
+                        let mut gate_obj = Map::new();
+                        gate_obj.insert("file_path".into(), json!(rel_inner));
+                        gate_obj.insert("line_start".into(), json!(site.line_start));
+                        gate_obj.insert("attr".into(), json!(site.attr));
+                        gate_obj.insert("item_preview".into(), json!(site.item_preview));
+                        gate_obj.insert("gate_kind".into(), json!(site.gate_kind));
+                        gate_obj.insert("positive_features".into(), json!(site.positive_features));
+                        gate_obj.insert("negated_features".into(), json!(site.negated_features));
+                        gate_obj.insert("active_in_snapshot".into(), json!(active));
+                        if let Some(label) = enclosing_label {
+                            gate_obj.insert("inactive_enclosing_region".into(), json!(label));
+                        }
+                        Value::Object(gate_obj)
                     })
             })
         })
@@ -4287,13 +4383,14 @@ struct InspectSection {
 
 /// Section keys ordered from most to least important; trimming removes from the least important
 /// among the currently largest sections first.
-const INSPECT_SECTION_PRIORITY: [&str; 13] = [
+const INSPECT_SECTION_PRIORITY: [&str; 14] = [
     "definitions",
     "outline.symbols",
     "calls.incoming",
     "calls.outgoing",
     "trait_impls.verified_impls",
     "mir_hazards.lock_guards_held",
+    "mir_hazards.panic_abort",
     "mir_hazards.implicit_try",
     "mir_hazards.drops_and_unwind",
     "mir_hazards.vtables",
@@ -4551,7 +4648,7 @@ pub fn execute_unified_symbol_inspect_with_options(
     }
 
     if wants("calls") {
-        let (outgoing, incoming): (Vec<ScopedEdgeRow>, Vec<ScopedEdgeRow>) = match &scope {
+        let (mut outgoing, incoming): (Vec<ScopedEdgeRow>, Vec<ScopedEdgeRow>) = match &scope {
             Some(scope) => (
                 collect_call_bucket(&conn, scope, opts, false, &impl_spans).edges,
                 collect_call_bucket(&conn, scope, opts, true, &[]).edges,
@@ -4571,6 +4668,7 @@ pub fn execute_unified_symbol_inspect_with_options(
                 (rows, Vec::new())
             }
         };
+        sort_callees_workspace_first(&mut outgoing, &ctx.indexed_packages);
         for (key, edges) in [("calls.outgoing", outgoing), ("calls.incoming", incoming)] {
             let total = edges.len();
             let items: Vec<Value> = edges.iter().take(cap).map(ScopedEdgeRow::to_json).collect();
@@ -4599,6 +4697,7 @@ pub fn execute_unified_symbol_inspect_with_options(
                 "drops_and_unwind" => "mir_hazards.drops_and_unwind",
                 "lock_guards_held" => "mir_hazards.lock_guards_held",
                 "vtables" => "mir_hazards.vtables",
+                "panic_abort" => "mir_hazards.panic_abort",
                 _ => "mir_hazards.slice_unsize",
             };
             sections.push(into_capped_section(key, groups, cap));

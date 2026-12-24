@@ -1,4 +1,4 @@
-# Parseltongue v2.1.0 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
+# Parseltongue v2.1.4 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
 
 Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact workflow to locate the root cause fast, edit accurately, and verify with targeted tests. Install this SOP as an agent skill anytime with `parseltongue sop --install [--repo | --global]`.
 
@@ -6,11 +6,11 @@ Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact wor
 
 ## 1. Strict 6-Table Schema (`.parseltongue/graph.duckdb`)
 
-`parseltongue index` runs `rustc` THIR/MIR + `rust-analyzer` LSIF/diagnostics + `codebase-memory-mcp` (CBM) and writes **exactly 6 tables + 2 views**:
+`parseltongue index` runs `rustc` THIR/MIR + `rust-analyzer` LSIF/diagnostics + `codebase-memory-mcp` (CBM) and writes **exactly 6 tables + 3 views**:
 
 | Table / View | Scope | Key Columns |
 |---|---|---|
-| `v2_edges` *(views: `v2_call_edges`, `v2_mir_control_flow`)* | Per `--features` / `--package` | `build_config`, `crate_name`, `relation`, `owner`, `owner_short`, `target`, `target_short`, `file_path`, `line_start`, `guard_types_json`, `evidence_source` |
+| `v2_edges` *(views: `v2_call_edges`, `v2_mir_control_flow`, `v2_mir_hazard_groups`)* | Per `--features` / `--package` | `build_config`, `crate_name`, `relation`, `owner`, `owner_short`, `target`, `target_short`, `file_path`, `line_start`, `guard_types_json`, `evidence_source` |
 | `v2_trait_impls` | Compiler + RA span-resolved | `trait_name`, `impl_type`, `impl_kind` (`trait`\|`inherent`\|`macro_expanded`), `impl_header`, `file_path`, `line_start`, `line_end`, `overridden_methods_json`, `inherited_default_methods_json`, `default_methods_status`, `evidence_source` |
 | `v2_ra_symbols` | Workspace default features | `symbol_id`, `symbol_short`, `symbol_kind`, `module_path`, `signature`, `def_file`, `def_line` |
 | `v2_ra_references` | Workspace default features | `symbol_id`, `symbol_short`, `ref_kind`, `file_path`, `line_start`, `col_start` |
@@ -41,10 +41,10 @@ Pick the verb that matches the question. Each returns **one section** as JSON wi
 |---|---|
 | Where is it defined? | `parseltongue def <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
 | Who calls it? | `parseltongue callers <SYMBOL> [--file PATH] [--limit N] .` |
-| What does it call? | `parseltongue callees <SYMBOL> [--file PATH] [--limit N] .` |
+| What does it call? | `parseltongue callees <SYMBOL> [--file PATH] [--internal-only] [--limit N] .` |
 | Which impls exist for this trait or type? | `parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [--limit N] [--full] .` |
-| Hidden control flow (`?`, `Drop`, lock guards, `dyn` vtables, slices)? | `parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try\|drop\|guard\|vtable\|slice] [--limit N] [--full] .` |
-| Is this code compiled under the indexed features? | `parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] .` |
+| Hidden control flow (`?`, `Drop`, lock guards, `dyn` vtables, slices, panics)? | `parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try\|drop\|guard\|vtable\|slice\|panic] [--limit N] [--full] .` |
+| Is this code compiled under the indexed features? | `parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] [--feature F] .` |
 | What do `rustc` / rust-analyzer report? | `parseltongue diag [FILE] [--severity error\|warning\|weak_warning\|hint] [--include-inactive] [--limit N] .` |
 | Where is it referenced (non-call uses included)? | `parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
 | What is in this file? | `parseltongue outline <FILE> [--limit N] .` (symbols and line spans only, zero call edges) |
@@ -107,10 +107,10 @@ parseltongue config [--cooldown-secs N] [WORKSPACE]
 
 parseltongue def <SYMBOL> [--file PATH] [--include-deps] [--limit N] [--hints] [WORKSPACE]
 parseltongue callers <SYMBOL> [--file PATH] [--limit N] [--hints] [WORKSPACE]
-parseltongue callees <SYMBOL> [--file PATH] [--limit N] [--hints] [WORKSPACE]
+parseltongue callees <SYMBOL> [--file PATH] [--internal-only] [--limit N] [--hints] [WORKSPACE]
 parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [--limit N] [--full] [--hints] [WORKSPACE]
-parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try|drop|guard|vtable|slice] [--limit N] [--full] [--hints] [WORKSPACE]
-parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] [--hints] [WORKSPACE]
+parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try|drop|guard|vtable|slice|panic] [--limit N] [--full] [--hints] [WORKSPACE]
+parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] [--feature F] [--hints] [WORKSPACE]
 parseltongue diag [FILE] [--severity error|warning|weak_warning|hint] [--include-inactive] [--limit N] [--hints] [WORKSPACE]
 parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] [--hints] [WORKSPACE]
 parseltongue outline <FILE> [--limit N] [--hints] [WORKSPACE]
