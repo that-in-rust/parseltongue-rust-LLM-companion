@@ -2552,12 +2552,15 @@ fn truncate_to_json<T>(items: &[T], limit: usize, to_json: impl Fn(&T) -> Value)
 
 // ----- snapshot context ------------------------------------------------------------------------
 
+mod cfg_snapshot;
+use cfg_snapshot::CfgSnapshot;
+
 struct SnapshotQueryContext {
     meta_rows: Vec<V2IndexMetadataRecord>,
     freshness: SnapshotFreshnessState,
     features_indexed: Vec<String>,
     available_features: Vec<String>,
-    enabled_features: std::collections::BTreeSet<String>,
+
     indexed_packages: std::collections::BTreeSet<String>,
     inactive_code_files: Vec<String>,
     cbm_project_name: Option<String>,
@@ -2568,7 +2571,6 @@ struct SnapshotQueryContext {
 fn expand_cargo_transitive_features(
     workspace_root: &Path,
     enabled: &mut std::collections::BTreeSet<String>,
-    features_indexed: &[String],
 ) {
     let Ok(toml_text) = std::fs::read_to_string(workspace_root.join("Cargo.toml")) else {
         return;
@@ -2611,9 +2613,7 @@ fn expand_cargo_transitive_features(
         return;
     }
     let mut queue: std::collections::VecDeque<String> = enabled.iter().cloned().collect();
-    if features_indexed.is_empty() || features_indexed.iter().any(|f| f == "default") {
-        queue.push_back("default".to_string());
-    }
+    queue.push_back("default".to_string());
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(feat) = queue.pop_front() {
         if !visited.insert(feat.clone()) {
@@ -2654,26 +2654,20 @@ fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> Snapsho
         })
         .collect();
     let parse_list = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
     let available_features = meta_rows
-        .first()
-        .map(|m| parse_list(&m.available_features_json))
-        .unwrap_or_default();
+        .iter()
+        .flat_map(|m| parse_list(&m.available_features_json))
+        .filter(|feature| seen.insert(feature.clone()))
+        .collect();
     let inactive_code_files = meta_rows
-        .first()
+        .iter()
         .map(|m| parse_list(&m.inactive_code_files_json))
+        .reduce(|mut common, files| {
+            common.retain(|file| files.contains(file));
+            common
+        })
         .unwrap_or_default();
-    let mut enabled_features = std::collections::BTreeSet::new();
-    for m in &meta_rows {
-        enabled_features.extend(parse_list(&m.effective_features_json));
-        enabled_features.extend(
-            m.features_csv
-                .split(',')
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-                .map(str::to_string),
-        );
-    }
-    expand_cargo_transitive_features(workspace_root, &mut enabled_features, &features_indexed);
     let indexed_packages: std::collections::BTreeSet<String> = meta_rows
         .iter()
         .flat_map(|m| m.indexed_packages_csv.split(','))
@@ -2687,7 +2681,6 @@ fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> Snapsho
         freshness,
         features_indexed,
         available_features,
-        enabled_features,
         indexed_packages,
         inactive_code_files,
         cbm_project_name,
@@ -3784,6 +3777,7 @@ struct CfgStatusEvidence {
 /// `feature = "x" is disabled` region covers the queried file or definition span, `x` is a real
 /// workspace feature, and `x` is not already enabled in the indexed build.
 fn compute_cfg_status_evidence(
+    snapshot: &CfgSnapshot,
     ctx: &SnapshotQueryContext,
     diagnostic_rows: &[Map<String, Value>],
     trimmed: &str,
@@ -3810,6 +3804,16 @@ fn compute_cfg_status_evidence(
         let (ls, le) = (row_i64(row, "line_start"), row_i64(row, "line_end"));
         let message = row_str(row, "message");
         let parsed = parseltongue_core_row_types::parse_cfg_inactive_message(message);
+        if ctx.meta_rows.len() > 1 || (!snapshot.legacy && !snapshot.matches(file, None)) {
+            continue;
+        }
+        if let Some((kind, Some(name), polarity)) = &parsed
+            && kind == "feature"
+            && !snapshot.legacy
+            && snapshot.feature(Some(file), None, name) != Some(polarity == "needs_disabled")
+        {
+            continue;
+        }
         let mut region = Map::new();
         region.insert("file_path".into(), json!(file));
         region.insert("lines".into(), json!([ls, le]));
@@ -3841,7 +3845,7 @@ fn compute_cfg_status_evidence(
             && polarity == "needs_enabled"
             && let Some(feature) = feature
             && ctx.available_features.contains(&feature)
-            && !ctx.enabled_features.contains(&feature)
+            && snapshot.feature(Some(file), None, &feature) == Some(false)
         {
             if hint_site.is_none() {
                 hint_site = Some(format!("{file}:{ls}-{le}"));
@@ -3860,7 +3864,11 @@ fn compute_cfg_status_evidence(
         .cloned()
         .collect();
 
-    let inactive_feature_hint = if any_parsed {
+    let inactive_feature_hint = if ctx.meta_rows.len() != 1
+        || (!snapshot.legacy && ctx.freshness == SnapshotFreshnessState::Stale)
+    {
+        None
+    } else if any_parsed {
         // Precise evidence: never guess, never hint from a stale snapshot
         match (&hint_site, ctx.freshness) {
             (Some(site), freshness)
@@ -3873,13 +3881,16 @@ fn compute_cfg_status_evidence(
             }
             _ => None,
         }
-    } else if is_file_query && (any_covering || !inactive_code_files.is_empty()) {
+    } else if is_file_query && !snapshot.legacy && !inactive_code_files.is_empty() {
+        snapshot.module_hint(trimmed)
+    } else if snapshot.legacy && is_file_query && (any_covering || !inactive_code_files.is_empty())
+    {
         // Atom-less evidence (pre-v2.1.0 snapshots, or a file excluded from the module tree by a
         // cfg on its `mod` declaration): the whole file is inactive, list not-yet-enabled features
         let candidates: Vec<&str> = ctx
             .available_features
             .iter()
-            .filter(|f| !ctx.enabled_features.contains(*f))
+            .filter(|f| snapshot.feature(Some(trimmed), None, f) == Some(false))
             .map(String::as_str)
             .collect();
         let sample = candidates
@@ -3933,6 +3944,44 @@ fn cfg_related_files(
     (related, sites)
 }
 
+fn append_file_activity(
+    out: &mut Map<String, Value>,
+    root: &Path,
+    query: &str,
+    active: Option<bool>,
+    diagnostics: &[Map<String, Value>],
+) {
+    out.insert("file_active".into(), json!(active));
+    if active.is_none() {
+        let reason = if is_file_like_query(query) && !root.join(query).is_file() {
+            "file not found"
+        } else {
+            "mixed or missing build evidence"
+        };
+        out.insert("file_activity_unknown_reason".into(), json!(reason));
+    }
+    if active == Some(false) {
+        let reason = diagnostics
+            .iter()
+            .find(|row| {
+                is_inactive_code_row(row)
+                    && paths_refer_to_same_file(row_str(row, "file_path"), query)
+            })
+            .map(|row| {
+                format!(
+                    "{}:{} — {}",
+                    row_str(row, "file_path"),
+                    row_i64(row, "line_start"),
+                    row_str(row, "message")
+                )
+            })
+            .unwrap_or_else(|| {
+                format!("{query} is listed in inactive_code_files for the indexed build")
+            });
+        out.insert("file_inactive_reason".into(), json!(reason));
+    }
+}
+
 /// `parseltongue cfg <SYMBOL_OR_FILE>` or `parseltongue cfg --feature <F>`.
 pub fn execute_cfg_status_query(
     db_path: &Path,
@@ -3944,35 +3993,33 @@ pub fn execute_cfg_status_query(
     let ctx = load_snapshot_query_context(db_path, workspace_root);
     let diagnostics = fetch_ordered_diagnostic_rows(&conn);
 
+    let snapshot = CfgSnapshot::load(workspace_root, &ctx.meta_rows);
+    let diagnostics = if ctx.meta_rows.len() > 1 {
+        Vec::new()
+    } else {
+        diagnostics
+    };
     if let Some(feature_raw) = opts.feature_filter.as_deref() {
-        let feature = feature_raw.trim();
-        let feature_enabled = ctx.enabled_features.iter().any(|f| f == feature);
-        let mut all_sites: Vec<Value> = Vec::new();
+        let raw = feature_raw.trim();
+        let (package, feature) = raw
+            .split_once('/')
+            .map_or((None, raw), |(name, f)| (Some(name), f));
+        if !snapshot.legacy && !snapshot.declared(package, feature) {
+            return Err(V2StoreQueryError::InvalidRequest {
+                detail: format!("unknown workspace feature '{raw}'"),
+            });
+        }
+        let positional = is_file_like_query(query).then_some(query);
+        let filter = opts.file_filter.as_deref().or(positional);
+        let feature_enabled = snapshot.feature(filter, package, feature);
+        let mut all_sites = Vec::new();
         for rel_path in collect_workspace_rs_files(workspace_root) {
-            if let Some(filter) = opts.file_filter.as_deref()
-                && !paths_refer_to_same_file(&rel_path, filter)
+            if filter.is_some_and(|f| !paths_refer_to_same_file(&rel_path, f))
+                || !snapshot.matches(&rel_path, package)
             {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(workspace_root.join(&rel_path)) else {
-                continue;
-            };
-            for site in parseltongue_core_row_types::scan_source_for_feature_cfgs(&source, feature)
-            {
-                let active_in_snapshot = if site.polarity == "requires_enabled" {
-                    feature_enabled
-                } else {
-                    !feature_enabled
-                };
-                all_sites.push(json!({
-                    "file_path": rel_path,
-                    "line_start": site.line_start,
-                    "attr": site.attr,
-                    "item_preview": site.item_preview,
-                    "polarity": site.polarity,
-                    "active_in_snapshot": active_in_snapshot,
-                }));
-            }
+            all_sites.extend(snapshot.gates(&rel_path, &diagnostics, Some(feature)));
         }
         let total = all_sites.len();
         let shown: Vec<Value> = all_sites
@@ -3980,7 +4027,7 @@ pub fn execute_cfg_status_query(
             .take(effective_row_limit(opts.limit))
             .collect();
         return Ok(json!({
-            "feature": feature,
+            "feature": raw,
             "feature_enabled_in_snapshot": feature_enabled,
             "freshness": ctx.freshness.as_str(),
             "features_indexed": ctx.features_indexed,
@@ -3999,116 +4046,63 @@ pub fn execute_cfg_status_query(
     let trimmed = query.trim();
     let is_file_query = is_file_like_query(trimmed);
     let scope = (!is_file_query).then(|| resolve_symbol_scope(&conn, trimmed, opts, false));
-    let (related, sites) = cfg_related_files(trimmed, is_file_query, scope.as_ref());
-    let evidence =
-        compute_cfg_status_evidence(&ctx, &diagnostics, trimmed, is_file_query, &related, &sites);
+    let (mut related, sites) = cfg_related_files(trimmed, is_file_query, scope.as_ref());
+    // RA can lack selected-feature definitions. Use exact gated item names as a fallback.
+    let fallback = !is_file_query && related.is_empty() && !trimmed.is_empty();
+    let matches_symbol = |preview: &str| {
+        preview
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == trimmed)
+    };
+    if fallback {
+        for file in collect_workspace_rs_files(workspace_root) {
+            if snapshot.matches(&file, None)
+                && opts
+                    .file_filter
+                    .as_deref()
+                    .is_none_or(|filter| paths_refer_to_same_file(&file, filter))
+                && let Ok(src) = std::fs::read_to_string(workspace_root.join(&file))
+                && parseltongue_core_row_types::scan_source_for_all_cfgs(&src)
+                    .iter()
+                    .any(|gate| matches_symbol(&gate.item_preview))
+            {
+                related.insert(file);
+            }
+        }
+    }
+    let evidence = compute_cfg_status_evidence(
+        &snapshot,
+        &ctx,
+        &diagnostics,
+        trimmed,
+        is_file_query,
+        &related,
+        &sites,
+    );
     let total = evidence.inactive_regions.len();
-    let inactive_spans: Vec<(String, i64, i64)> = evidence
-        .inactive_regions
-        .iter()
-        .filter_map(|r| {
-            let fp = r.get("file_path").and_then(Value::as_str)?.to_string();
-            let (start, end) = if let Some(lines) = r.get("lines").and_then(Value::as_array) {
-                let s = lines.first().and_then(Value::as_i64)?;
-                let e = lines.get(1).and_then(Value::as_i64).unwrap_or(s);
-                (s, e)
-            } else {
-                let s = r.get("line_start").and_then(Value::as_i64)?;
-                let e = r.get("line_end").and_then(Value::as_i64).unwrap_or(s);
-                (s, e)
-            };
-            Some((fp, start, end))
-        })
-        .collect();
     let regions: Vec<Value> = evidence
         .inactive_regions
         .into_iter()
         .take(effective_row_limit(opts.limit))
         .collect();
-    let file_active = !(is_file_query
-        && evidence
-            .inactive_code_files
-            .iter()
-            .any(|f| paths_refer_to_same_file(f, trimmed)));
+    let file_active =
+        cfg_snapshot::consensus(related.iter().map(|file| snapshot.file_active(file)));
     let mut cfg_obj = Map::new();
-    cfg_obj.insert("file_active".into(), json!(file_active));
-    if !file_active {
-        let stem = Path::new(trimmed)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let reason = diagnostics
-            .iter()
-            .filter(|r| is_inactive_code_row(r))
-            .find(|r| {
-                paths_refer_to_same_file(row_str(r, "file_path"), trimmed)
-                    || (!stem.is_empty() && row_str(r, "message").contains(stem))
-            })
-            .map(|r| {
-                format!(
-                    "{}:{} — {}",
-                    row_str(r, "file_path"),
-                    row_i64(r, "line_start"),
-                    row_str(r, "message")
-                )
-            })
-            .unwrap_or_else(|| {
-                "file is listed in inactive_code_files for the currently indexed feature set"
-                    .to_string()
-            });
-        cfg_obj.insert("file_inactive_reason".into(), json!(reason));
-    }
+    append_file_activity(
+        &mut cfg_obj,
+        workspace_root,
+        trimmed,
+        file_active,
+        &diagnostics,
+    );
     cfg_obj.insert(
         "inactive_code_files".into(),
         json!(evidence.inactive_code_files),
     );
-    // REQ-RUST-262.1 B + REQ-RUST-264.1 B: surface every `#[cfg(...)]` gate (active AND inactive)
-    // in the queried file(s), propagating enclosing inactive regions and file-level inactivity.
-    let enabled_features = &ctx.enabled_features;
-    let inactive_spans_ref = &inactive_spans;
-    let cfg_gates: Vec<Value> = related
+    let cfg_gates = related
         .iter()
-        .flat_map(|rel| {
-            let src = std::fs::read_to_string(workspace_root.join(rel)).ok();
-            let rel_path = rel.clone();
-            src.into_iter().flat_map(move |s| {
-                let rel_inner = rel_path.clone();
-                parseltongue_core_row_types::scan_source_for_all_cfgs(&s)
-                    .into_iter()
-                    .map(move |site| {
-                        let line_i64 = site.line_start as i64;
-                        let (active, enclosing_label) = if !file_active {
-                            (Some(false), Some("file".to_string()))
-                        } else {
-                            let enclosing = inactive_spans_ref
-                                .iter()
-                                .find(|(fp, start, end)| {
-                                    paths_refer_to_same_file(fp, &rel_inner)
-                                        && (*start..=*end).contains(&line_i64)
-                                })
-                                .map(|(_, start, end)| (*start, *end));
-                            parseltongue_core_row_types::resolve_cfg_gate_with_enclosing(
-                                &site,
-                                enabled_features,
-                                enclosing,
-                            )
-                        };
-                        let mut gate_obj = Map::new();
-                        gate_obj.insert("file_path".into(), json!(rel_inner));
-                        gate_obj.insert("line_start".into(), json!(site.line_start));
-                        gate_obj.insert("attr".into(), json!(site.attr));
-                        gate_obj.insert("item_preview".into(), json!(site.item_preview));
-                        gate_obj.insert("gate_kind".into(), json!(site.gate_kind));
-                        gate_obj.insert("positive_features".into(), json!(site.positive_features));
-                        gate_obj.insert("negated_features".into(), json!(site.negated_features));
-                        gate_obj.insert("active_in_snapshot".into(), json!(active));
-                        if let Some(label) = enclosing_label {
-                            gate_obj.insert("inactive_enclosing_region".into(), json!(label));
-                        }
-                        Value::Object(gate_obj)
-                    })
-            })
-        })
+        .flat_map(|path| snapshot.gates(path, &diagnostics, None))
+        .filter(|gate| !fallback || gate["item_preview"].as_str().is_some_and(matches_symbol))
         .collect();
     cfg_obj.insert("cfg_gates".into(), Value::Array(cfg_gates));
     cfg_obj.insert(
@@ -4178,6 +4172,19 @@ pub fn execute_diagnostics_query(
     let diagnostics = truncate_to_json(&matching, opts.limit, |r| Value::Object(r.clone()));
     let mut out = Map::new();
     out.insert("file".into(), json!(file_scope));
+    let metadata = read_snapshot_index_metadata(db_path).unwrap_or_default();
+    let status = metadata
+        .iter()
+        .max_by_key(|row| row.indexed_at_epoch_ms)
+        .map(|row| row.ra_diagnostics_status.as_str())
+        .unwrap_or("unavailable");
+    out.insert("ra_diagnostics_status".into(), json!(status));
+    if metadata.len() > 1 {
+        out.insert(
+            "diagnostic_scope".into(),
+            json!("latest index only, multiple feature sets indexed"),
+        );
+    }
     out.insert("include_inactive".into(), json!(opts.include_inactive));
     out.insert("hidden_inactive_count".into(), json!(hidden_inactive_count));
     if hidden_inactive_count > 0 {
@@ -4324,10 +4331,7 @@ pub fn execute_file_outline(
             json!(hidden_inactive_diagnostics),
         );
     }
-    let file_active = !ctx
-        .inactive_code_files
-        .iter()
-        .any(|f| paths_refer_to_same_file(f, trimmed));
+    let file_active = CfgSnapshot::load(workspace_root, &ctx.meta_rows).file_active(trimmed);
     let total = outline.symbols.len();
     let symbols: Vec<Value> = outline
         .symbols
@@ -4336,33 +4340,19 @@ pub fn execute_file_outline(
         .collect();
     let mut out = Map::new();
     out.insert("file".into(), json!(trimmed));
-    out.insert("file_active".into(), json!(file_active));
-    if !file_active {
-        let diagnostics = fetch_ordered_diagnostic_rows(&conn);
-        let stem = Path::new(trimmed)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let reason = diagnostics
-            .iter()
-            .filter(|r| is_inactive_code_row(r))
-            .find(|r| {
-                paths_refer_to_same_file(row_str(r, "file_path"), trimmed)
-                    || (!stem.is_empty() && row_str(r, "message").contains(stem))
-            })
-            .map(|r| {
-                format!(
-                    "{}:{} — {}",
-                    row_str(r, "file_path"),
-                    row_i64(r, "line_start"),
-                    row_str(r, "message")
-                )
-            })
-            .unwrap_or_else(|| {
-                "file is listed in inactive_code_files for the currently indexed feature set"
-                    .to_string()
-            });
-        out.insert("file_inactive_reason".into(), json!(reason));
+    let diagnostics = if file_active == Some(false) {
+        fetch_ordered_diagnostic_rows(&conn)
+    } else {
+        Vec::new()
+    };
+    append_file_activity(&mut out, workspace_root, trimmed, file_active, &diagnostics);
+    if let Some(latest) = ctx
+        .meta_rows
+        .iter()
+        .max_by_key(|row| row.indexed_at_epoch_ms)
+        && latest.ra_lsif_status != "ok"
+    {
+        out.insert("ra_lsif_status".into(), json!(latest.ra_lsif_status));
     }
     out.insert("total".into(), json!(total));
     out.insert("returned".into(), json!(symbols.len()));
@@ -4709,6 +4699,7 @@ pub fn execute_unified_symbol_inspect_with_options(
 
     if wants("cfg") {
         let evidence = compute_cfg_status_evidence(
+            &CfgSnapshot::load(workspace_root, &ctx.meta_rows),
             &ctx,
             &diagnostic_rows,
             trimmed,

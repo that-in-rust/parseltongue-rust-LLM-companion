@@ -255,6 +255,7 @@ pub struct RustcThirMirCollector {
     pub workspace_root: PathBuf,
     pub cargo_target_dir: PathBuf,
     dump_cache: Arc<Mutex<DumpCacheMap>>,
+    compiled_sources: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
     metadata_cache: Arc<OnceLock<Result<serde_json::Value, V2StoreQueryError>>>,
     metadata_calls: Arc<AtomicUsize>,
     source_lines_cache: Arc<CachedSourceLines>,
@@ -266,6 +267,7 @@ impl RustcThirMirCollector {
             workspace_root: workspace_root.as_ref().to_path_buf(),
             cargo_target_dir: cargo_target_dir.as_ref().to_path_buf(),
             dump_cache: Arc::new(Mutex::new(HashMap::new())),
+            compiled_sources: Arc::default(),
             metadata_cache: Arc::new(OnceLock::new()),
             metadata_calls: Arc::new(AtomicUsize::new(0)),
             source_lines_cache: Arc::new(OnceLock::new()),
@@ -312,8 +314,26 @@ impl RustcThirMirCollector {
             return Ok(cached.clone());
         }
 
-        let thir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=thir-flat"])?;
+        // rustc dep-info includes zero-call modules, even if no THIR edge mentions them.
+        let depfile = tempfile::NamedTempFile::new().map_err(|e| {
+            V2StoreQueryError::ProducerCommandFailure {
+                detail: format!("cannot create rustc dependency file: {e}"),
+            }
+        })?;
+        let dep_flag = format!("--emit=dep-info={}", depfile.path().display());
+        let thir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=thir-flat", &dep_flag])?;
         let mir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=mir", "-Zmir-include-spans"])?;
+        if let Ok(contents) = std::fs::read_to_string(depfile.path())
+            && let Ok(mut cache) = self.compiled_sources.lock()
+        {
+            let files = contents
+                .lines()
+                .filter_map(|line| line.strip_suffix(':'))
+                .filter(|path| path.ends_with(".rs"))
+                .map(|path| path.replace("\\ ", " ").replace('\\', "/"))
+                .collect();
+            cache.insert(spec.build_config_label.clone(), files);
+        }
         if let Ok(mut guard) = self.dump_cache.lock() {
             guard.insert(key, (thir.clone(), mir.clone()));
         }
@@ -402,7 +422,7 @@ impl RustcThirMirCollector {
         })
     }
 
-    fn load_workspace_metadata(&self) -> Result<serde_json::Value, V2StoreQueryError> {
+    pub(crate) fn load_workspace_metadata(&self) -> Result<serde_json::Value, V2StoreQueryError> {
         self.metadata_cache
             .get_or_init(|| {
                 self.metadata_calls.fetch_add(1, Ordering::Relaxed);
@@ -515,6 +535,64 @@ impl RustcThirMirCollector {
             }
         }
         pkg_name.to_string()
+    }
+
+    pub fn validate_workspace_features(
+        &self,
+        features: &[String],
+        packages: &[String],
+    ) -> Result<(), V2StoreQueryError> {
+        if features.is_empty() {
+            return Ok(());
+        }
+        let meta = self.load_workspace_metadata()?;
+        let members: Vec<_> = meta["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pkg| Some((pkg["name"].as_str()?, pkg["features"].as_object()?)))
+            .filter(|(name, _)| packages.is_empty() || packages.iter().any(|pkg| pkg == name))
+            .collect();
+        for feature in features {
+            if !members.iter().any(|(name, declared)| {
+                local_feature_name(name, feature).is_some_and(|f| declared.contains_key(f))
+            }) {
+                return Err(V2StoreQueryError::InvalidRequest {
+                    detail: format!("unknown feature '{feature}' for selected workspace packages"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Save the per-target closure and rustc file evidence alongside existing coverage
+    /// so two shards of a package are never conflated when querying the snapshot.
+    pub fn feature_coverage_json(
+        &self,
+        coverage: &[V2TargetCoverageEntry],
+        targets: &[RustcDiscoveredTarget],
+    ) -> String {
+        let Ok(cache) = self.compiled_sources.lock() else {
+            return target_coverage_entries_to_json(coverage);
+        };
+        let mut rows = Vec::new();
+        for entry in coverage {
+            let mut row = entry.to_json_value();
+            if let Some(target) = targets
+                .iter()
+                .find(|t| t.spec.build_config_label == entry.build_config_key)
+            {
+                row["enabled_features"] = serde_json::json!(target.enabled_features);
+            }
+            if let Some(files) = cache
+                .get(&entry.build_config_key)
+                .filter(|files| !files.is_empty())
+            {
+                row["compiled_files"] = serde_json::json!(files);
+            }
+            rows.push(row);
+        }
+        serde_json::Value::Array(rows).to_string()
     }
 
     /// Discover all non-default optional Cargo features across workspace packages.
@@ -701,11 +779,7 @@ impl RustcThirMirCollector {
                     continue;
                 };
                 let declared_features = extract_package_feature_map(pkg);
-                let pkg_features: Vec<String> = features
-                    .iter()
-                    .filter(|f| declared_features.contains_key(f.as_str()))
-                    .cloned()
-                    .collect();
+                let pkg_features = package_features(pkg_name, &declared_features, features);
                 let effective_enabled =
                     expand_effective_features(&declared_features, &pkg_features);
                 let feat_prefix = if pkg_features.is_empty() {
@@ -784,6 +858,58 @@ impl RustcThirMirCollector {
         Ok(WorkspaceTargetDiscovery { targets, skipped })
     }
 
+    // A feature on one workspace member may enable a dependency's feature.
+    // Resolve once across the selection before compiling targets one at a time.
+    fn resolved_member_features(
+        &self,
+        features: &[String],
+        packages: &[String],
+    ) -> HashMap<String, BTreeSet<String>> {
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "tree",
+            "--offline",
+            "--depth",
+            "0",
+            "--edges",
+            "normal",
+            "--format",
+            "{p}|{f}",
+            "--manifest-path",
+        ])
+        .arg(self.workspace_root.join("Cargo.toml"));
+        if packages.is_empty() {
+            cmd.arg("--workspace");
+        } else {
+            for package in packages {
+                cmd.arg("-p").arg(package);
+            }
+        }
+        if !features.is_empty() {
+            cmd.arg("--features").arg(features.join(","));
+        }
+        let Ok(output) = cmd.output() else {
+            return HashMap::new();
+        };
+        if !output.status.success() {
+            return HashMap::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (package, list) = line.rsplit_once('|')?;
+                let name = package.split_whitespace().next()?;
+                Some((
+                    name.to_string(),
+                    list.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
     /// Discover EVERY Cargo target (`Lib`, `ProcMacro`, `Bin`, `LibTest`, `Test`,
     /// `Bench`, `Example`) for the workspace root this collector was built with
     /// (`REQ-RUST-254.1 A`). Nothing is filtered by `required-features` here;
@@ -799,6 +925,14 @@ impl RustcThirMirCollector {
     ) -> Result<Vec<RustcDiscoveredTarget>, V2StoreQueryError> {
         let meta = self.load_workspace_metadata()?;
         let mut out = Vec::new();
+        let resolved = if meta["packages"]
+            .as_array()
+            .is_some_and(|pkgs| pkgs.len() > 1)
+        {
+            self.resolved_member_features(features, package_filter)
+        } else {
+            HashMap::new()
+        };
         let packages = meta
             .get("packages")
             .and_then(serde_json::Value::as_array)
@@ -812,11 +946,17 @@ impl RustcThirMirCollector {
                 continue;
             }
             let declared_features = extract_package_feature_map(pkg);
-            let pkg_features: Vec<String> = features
-                .iter()
-                .filter(|f| declared_features.contains_key(f.as_str()))
-                .cloned()
-                .collect();
+            let mut pkg_features = package_features(pkg_name, &declared_features, features);
+            if let Some(unified) = resolved.get(pkg_name) {
+                let local = expand_effective_features(&declared_features, &pkg_features);
+                pkg_features.extend(
+                    unified
+                        .difference(&local)
+                        .filter(|name| declared_features.contains_key(*name))
+                        .cloned(),
+                );
+                pkg_features.sort();
+            }
             let enabled_features: Vec<String> =
                 expand_effective_features(&declared_features, &pkg_features)
                     .into_iter()
@@ -972,7 +1112,29 @@ impl RustcThirMirCollector {
     }
 }
 
-fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<String>> {
+fn local_feature_name<'a>(package: &str, requested: &'a str) -> Option<&'a str> {
+    match requested.split_once('/') {
+        Some((name, feature)) => (name == package).then_some(feature),
+        None => Some(requested),
+    }
+}
+
+pub(crate) fn package_features(
+    package: &str,
+    declared: &HashMap<String, Vec<String>>,
+    requested: &[String],
+) -> Vec<String> {
+    requested
+        .iter()
+        .filter_map(|s| local_feature_name(package, s))
+        .filter(|s| declared.contains_key(*s))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<String>> {
     pkg.get("features")
         .and_then(serde_json::Value::as_object)
         .map(|obj| {
@@ -992,7 +1154,7 @@ fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<S
         .unwrap_or_default()
 }
 
-fn expand_effective_features(
+pub(crate) fn expand_effective_features(
     declared: &HashMap<String, Vec<String>>,
     requested: &[String],
 ) -> BTreeSet<String> {

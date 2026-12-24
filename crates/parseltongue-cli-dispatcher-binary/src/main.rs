@@ -20,12 +20,12 @@ use parseltongue_v2_rustc_adapter::{
     execute_file_outline, execute_ranked_symbol_lookup, execute_readonly_sql_json_bounded,
     execute_symbol_callees, execute_symbol_callers, execute_symbol_defs, execute_symbol_hazards,
     execute_symbol_impls, execute_symbol_refs, execute_unified_symbol_inspect_with_options,
-    extract_workspace_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
-    inspect_database_schema_summary, is_pure_reexport_barrel_file,
-    materialize_workspace_trait_impls, merge_zero_call_macro_impls, read_current_rustc_version,
-    read_optional_git_revision, read_snapshot_index_metadata, read_workspace_index_config,
-    resolve_effective_cooldown_secs, resolve_vendor_binary, resolve_vendor_binary_detailed,
-    third_party_licenses_text, validate_cbm_tool_name, write_workspace_index_config,
+    extract_build_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
+    inspect_database_schema_summary, materialize_workspace_trait_impls,
+    merge_zero_call_macro_impls, read_current_rustc_version, read_optional_git_revision,
+    read_snapshot_index_metadata, read_workspace_index_config, resolve_effective_cooldown_secs,
+    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
+    validate_cbm_tool_name, write_workspace_index_config,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -430,10 +430,12 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
                 let Some(val) = args.get(i + 1) else {
                     return Err("missing value for --features".to_string());
                 };
+                if val.trim().is_empty() || val.split(',').any(|part| part.trim().is_empty()) {
+                    return Err("empty feature name for --features".into());
+                }
                 features.extend(
                     val.split(',')
-                        .map(str::trim)
-                        .filter(|f| !f.is_empty())
+                        .flat_map(str::split_whitespace)
                         .map(String::from),
                 );
                 i += 2;
@@ -556,6 +558,10 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let target_dir = isolated_cargo_target_dir(&workspace_root);
     let start = Instant::now();
     let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
+    if let Err(err) = collector.validate_workspace_features(&features, &packages) {
+        let _ = writeln!(io::stderr(), "{err}");
+        return ExitCode::from(2);
+    }
     let available_features = collector.discover_workspace_features().unwrap_or_default();
     let effective_features = if all_features {
         available_features.clone()
@@ -737,9 +743,10 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             }
             res
         });
+        let selected_features = &effective_features;
         let ra_diag_handle = scope.spawn(move || {
             let _ = writeln!(io::stderr(), "[ra-diag] extracting workspace diagnostics");
-            let res = extract_workspace_ra_diagnostics(ws_ref, ra_timeout);
+            let res = extract_build_ra_diagnostics(ws_ref, ra_timeout, selected_features);
             if let Ok(ref ok) = res {
                 let _ = writeln!(
                     io::stderr(),
@@ -878,6 +885,11 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
 
     let mut ra_symbols_indexed = 0usize;
     let mut ra_references_indexed = 0usize;
+    let ra_coverage = if effective_features.is_empty() {
+        "ok"
+    } else {
+        "default_features_only"
+    };
     let ra_lsif_status = if let Some(enriched) = ra_enrichment_res {
         if ra_version.is_none() && !enriched.rust_analyzer_version.is_empty() {
             ra_version = Some(enriched.rust_analyzer_version);
@@ -885,7 +897,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         ra_symbols_indexed = enriched.symbols.len();
         ra_references_indexed = enriched.references.len();
         store.set_ra_semantic_enrichment(enriched.symbols, enriched.references);
-        "ok".to_string()
+        ra_coverage.to_string()
     } else {
         "unavailable".to_string()
     };
@@ -899,7 +911,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         if ra_diagnostics_timed_out {
             "timed_out".to_string()
         } else {
-            "ok".to_string()
+            ra_coverage.to_string()
         }
     } else {
         "unavailable".to_string()
@@ -926,27 +938,14 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         Vec::new()
     };
 
-    // Compute truthful inactive_code_files (exclude active shards and tests/benches/examples/build.rs)
+    let feature_coverage = collector.feature_coverage_json(&target_coverage, &all_discovered);
     let rs_files = collect_workspace_rs_files(&workspace_root).unwrap_or_default();
-    let mut edge_counts_by_file: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
-    for edge in store.all_edges() {
-        *edge_counts_by_file
-            .entry(edge.span.relative_file_path.clone())
-            .or_insert(0) += 1;
-    }
-    let mut inactive_code_files: Vec<String> = rs_files
-        .into_iter()
-        .filter(|file_path| {
-            !is_non_target_source_path(file_path)
-                && edge_counts_by_file.get(file_path).copied().unwrap_or(0) == 0
-                && !std::fs::read_to_string(workspace_root.join(file_path))
-                    .map(|src| is_pure_reexport_barrel_file(&src))
-                    .unwrap_or(false)
-        })
-        .collect();
-    inactive_code_files.sort();
-    inactive_code_files.dedup();
+    let inactive_code_files = collector.inactive_member_files(
+        rs_files
+            .into_iter()
+            .filter(|path| !is_non_target_source_path(path)),
+        &feature_coverage,
+    );
     let inactive_code_files_json =
         serde_json::to_string(&inactive_code_files).unwrap_or_else(|_| "[]".to_string());
 
@@ -1016,10 +1015,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 ra_diagnostics_status: ra_diagnostics_status.clone(),
                 manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
                 inactive_code_files_json: inactive_code_files_json.clone(),
-                target_coverage_json:
-                    parseltongue_v2_rustc_adapter::target_coverage_entries_to_json(
-                        &target_coverage,
-                    ),
+                target_coverage_json: feature_coverage,
                 effective_features_json: serde_json::to_string(&effective_features)
                     .unwrap_or_else(|_| "[]".to_string()),
                 include_tests,

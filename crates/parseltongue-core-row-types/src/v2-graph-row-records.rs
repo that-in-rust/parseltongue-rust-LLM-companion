@@ -927,12 +927,14 @@ fn collect_attr_blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
                 if !combined.is_empty() {
                     combined.push(' ');
                 }
-                combined.push_str(line);
                 let mut chars = line.chars().peekable();
                 while let Some(c) = chars.next() {
+                    combined.push(c);
                     if in_str {
                         if c == '\\' {
-                            let _ = chars.next();
+                            if let Some(escaped) = chars.next() {
+                                combined.push(escaped);
+                            }
                         } else if c == '"' {
                             in_str = false;
                         }
@@ -941,7 +943,12 @@ fn collect_attr_blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
                     match c {
                         '"' => in_str = true,
                         '[' => depth += 1,
-                        ']' => depth -= 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1146,10 +1153,12 @@ pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
                 "other"
             };
             let is_any_combinator = inner_trimmed.starts_with("any(");
-            let item_preview = lines
-                .iter()
-                .skip(end_line)
-                .map(|l| l.trim())
+            let inline = lines[end_line - 1]
+                .split_once(']')
+                .map(|(_, item)| item.trim());
+            let item_preview = inline
+                .into_iter()
+                .chain(lines.iter().skip(end_line).map(|l| l.trim()))
                 .find(|t| {
                     !t.is_empty()
                         && !t.starts_with("//")
@@ -1171,29 +1180,107 @@ pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
         .collect()
 }
 
+/// Determine the source extent of the gated item for nested gates in the same file.
+/// The first line is the item line after stacked attributes, the last includes its closing brace.
+pub fn cfg_item_line_range(source: &str, site: &CfgGateSite) -> (usize, usize) {
+    let mut start = site.line_start;
+    let mut depth = 0_u32;
+    let mut quoted = false;
+    let mut found = false;
+    for (index, line) in source
+        .lines()
+        .enumerate()
+        .skip(site.line_start.saturating_sub(1))
+    {
+        let line = line.trim();
+        let line = if index + 1 == site.line_start {
+            line.split_once(']').map_or("", |(_, item)| item.trim())
+        } else {
+            line
+        };
+        if !found {
+            if !line.starts_with(&site.item_preview) || site.item_preview.is_empty() {
+                continue;
+            }
+            start = index + 1;
+            found = true;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' if quoted => {
+                    chars.next();
+                }
+                '"' => quoted = !quoted,
+                '/' if !quoted && chars.peek() == Some(&'/') => break,
+                '{' if !quoted => depth += 1,
+                '}' if !quoted => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return (start, index + 1);
+                    }
+                }
+                ';' if !quoted && depth == 0 => return (start, index + 1),
+                _ => {}
+            }
+        }
+    }
+    (start, start)
+}
+
 /// Evaluate whether a `CfgGateSite` is active given the set of enabled Cargo features (`REQ-RUST-262.1 B`).
 /// Returns `None` for non-feature predicates (`test`, `target_*`, `other`) rather than guessing.
 pub fn evaluate_cfg_gate_active(
     site: &CfgGateSite,
     enabled_features: &std::collections::BTreeSet<String>,
 ) -> Option<bool> {
-    if site.gate_kind != "feature" {
+    evaluate_cfg_expression(extract_cfg_attr_inner(&site.attr)?, enabled_features, 0)
+}
+
+// REQ-RUST-269.1. Preserve nesting and use three-valued logic for predicates
+// outside the Cargo feature set, e.g. any(unix, feature = "portable").
+fn evaluate_cfg_expression(
+    expr: &str,
+    enabled: &std::collections::BTreeSet<String>,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 128 {
         return None;
     }
-    let pos_ok = site
-        .positive_features
-        .iter()
-        .map(|f| enabled_features.contains(f));
-    let neg_ok = site
-        .negated_features
-        .iter()
-        .map(|f| !enabled_features.contains(f));
-    let mut results = pos_ok.chain(neg_ok);
-    if site.is_any_combinator {
-        Some(results.any(|b| b))
-    } else {
-        Some(results.all(|b| b))
+    let expr = expr.trim();
+    if let Some(feature) = expr.strip_prefix("feature") {
+        let value = feature.trim().strip_prefix('=')?.trim();
+        return Some(enabled.contains(value.strip_prefix('"')?.strip_suffix('"')?));
     }
+    let (op, body) = expr.split_once('(')?;
+    let body = body.strip_suffix(')')?.trim().trim_end_matches(',');
+    let any = match op.trim() {
+        "not" => return evaluate_cfg_expression(body, enabled, depth + 1).map(|b| !b),
+        "all" => false,
+        "any" => true,
+        _ => return None,
+    };
+    let mut nesting = 0_u32;
+    let mut quoted = false;
+    let mut result = Some(!any);
+    let terms = body.split_terminator(|ch| {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' if !quoted => nesting += 1,
+            ')' if !quoted => nesting = nesting.saturating_sub(1),
+            ',' if !quoted && nesting == 0 => return true,
+            _ => {}
+        }
+        false
+    });
+    for term in terms {
+        match evaluate_cfg_expression(term, enabled, depth + 1) {
+            Some(value) if value == any => return Some(value),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result
 }
 
 /// Return `true` when a MIR callee target belongs to Rust stdlib (`core`/`alloc`/`std`/`proc_macro`/`test`)

@@ -1755,6 +1755,22 @@ pub fn parse_ra_diagnostics_output(
     records
 }
 
+/// The standalone diagnostics command always loads Cargo defaults. Its inactive
+/// ranges are inapplicable to a selected build (REQ-RUST-269.1).
+pub fn extract_build_ra_diagnostics(
+    workspace_root: &Path,
+    timeout: std::time::Duration,
+    selected_features: &[String],
+) -> Result<V2RaDiagnosticsExtraction, V2StoreQueryError> {
+    let mut result = extract_workspace_ra_diagnostics(workspace_root, timeout)?;
+    if !selected_features.is_empty() {
+        result
+            .diagnostics
+            .retain(|row| !row.code.contains("inactive_code"));
+    }
+    Ok(result)
+}
+
 /// Extract workspace diagnostics via bounded rust-analyzer diagnostics (REQ-RUST-027.2).
 pub fn extract_workspace_ra_diagnostics(
     workspace_root: &Path,
