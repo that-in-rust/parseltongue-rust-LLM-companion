@@ -170,7 +170,18 @@ fn test_query_indexed_adjacency_latency() {
         .filter(|row| row.relation == SemanticRelationKind::PanicAbort)
         .count();
     // REQ-RUST-267 adds panic edges independently of the guard and permit counts.
-    assert_eq!(panic_sites, 12);
+    let mut frame_macros: Vec<_> = combined
+        .iter()
+        .filter(|row| {
+            row.relation == SemanticRelationKind::PanicAbort
+                && row.span.relative_file_path == "src/frame.rs"
+                && row.target == "std::rt::begin_panic"
+        })
+        .map(|row| row.span.line_columns)
+        .collect();
+    frame_macros.sort_unstable();
+    assert_eq!(frame_macros, [[47, 18, 47, 24], [61, 18, 61, 24]]);
+    assert_eq!(panic_sites, 14);
     assert_eq!(total - panic_sites, 3402);
 
     store

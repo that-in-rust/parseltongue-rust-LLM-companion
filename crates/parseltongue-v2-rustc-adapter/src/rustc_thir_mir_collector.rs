@@ -1718,19 +1718,21 @@ fn parse_mir_implicit_try(
     rows
 }
 
-// rustc places panic_fmt itself in library/core/src/panic.rs. Its message
-// operand retains the workspace span. Empty panic!() only has the return place.
+// rustc places the panic call in the sysroot. begin_panic's literal operand
+// follows the terminator, while panic_fmt builds its arguments before it.
 fn panic_macro_invocation_span(
     preceding: &[&str],
+    following: &[&str],
     src_lines: &HashMap<String, Vec<String>>,
 ) -> Option<V2SourceSpanRange> {
     let (file, start, _) = preceding
         .iter()
         .find_map(|line| parse_span_coords(line.split_once("// return place in scope 0 at ")?.1))?;
     let source = src_lines.get(&file)?;
-    let operand = preceding
+    let operand = following
         .iter()
-        .rev()
+        .take_while(|line| line.trim_start().starts_with("//"))
+        .chain(preceding.iter().rev())
         .find_map(|line| {
             let raw = line
                 .split_once("// + span: ")
@@ -1791,19 +1793,13 @@ fn parse_mir_panic_facts(
             let Some((file, coords)) = extract_mir_span_comment(line) else {
                 continue;
             };
-            let span = if is_workspace_source_path(&file, src_lines) {
-                normalize_span(&file, coords, src_lines)
-            } else if is_sysroot_macro_path(&file) {
-                let Some(span) = panic_macro_invocation_span(&body[..index], src_lines) else {
-                    continue;
-                };
-                span
-            } else {
-                continue;
-            };
-            // Short MIR paths can name a local struct called Option or Result.
-            // Confirm only those identities against the compiler DefId at this span.
-            let target = if target.starts_with("Option::<") || target.starts_with("Result::<") {
+            let original = normalize_span(&file, coords, src_lines);
+            // Short MIR paths may refer to user definitions. Match the THIR
+            // DefId at the original compiler span, before macro relocation.
+            let target = if !target.contains("::")
+                || target.starts_with("Option::<")
+                || target.starts_with("Result::<")
+            {
                 if identities.is_none() {
                     identities = Some(
                         parse_thir_calls(thir, build_config, src_lines)?
@@ -1818,13 +1814,27 @@ fn parse_mir_panic_facts(
                             .collect::<HashMap<_, _>>(),
                     );
                 }
-                let Some(name) = identities.as_ref().and_then(|map| map.get(&(file, coords)))
+                let Some(name) = identities
+                    .as_ref()
+                    .and_then(|map| map.get(&(original.relative_file_path.clone(), coords)))
                 else {
                     continue;
                 };
                 name.clone()
             } else {
                 target.to_string()
+            };
+            let span = if is_workspace_source_path(&file, src_lines) {
+                original
+            } else if is_sysroot_macro_path(&file) && file.ends_with("/panic.rs") {
+                let Some(span) =
+                    panic_macro_invocation_span(&body[..index], &body[index + 1..], src_lines)
+                else {
+                    continue;
+                };
+                span
+            } else {
+                continue;
             };
             rows.push(V2SemanticEdgeRecord {
                 build_config: BuildConfigIdentityKey(build_config.to_string()),
