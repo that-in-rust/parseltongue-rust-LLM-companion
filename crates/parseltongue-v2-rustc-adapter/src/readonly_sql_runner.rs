@@ -2293,6 +2293,7 @@ struct ScopedEdgeRow {
     col: i64,
     end: (i64, i64),
     evidence: String,
+    evidence_sources: Vec<String>,
     detail: Option<String>,
     guard_types: Vec<String>,
     basic_block: Option<String>,
@@ -2316,10 +2317,30 @@ impl ScopedEdgeRow {
             col: row_i64(row, "col_start"),
             end: (row_i64(row, "line_end"), row_i64(row, "col_end")),
             evidence: row_str(row, "evidence_source").to_string(),
+            evidence_sources: Vec::new(),
             detail: opt("detail_label").filter(|s| !s.is_empty()),
             guard_types: serde_json::from_str(row_str(row, "guard_types_json")).unwrap_or_default(),
             basic_block: opt("basic_block"),
             local_slot: opt("local_slot"),
+        }
+    }
+
+    fn merge_call_evidence(&mut self, mut other: Self) {
+        if !self.build_configs.contains(&other.build_config) {
+            self.build_configs.push(other.build_config.clone());
+            self.build_configs.sort();
+        }
+        if self.evidence != other.evidence {
+            self.evidence_sources
+                .extend([self.evidence.clone(), other.evidence.clone()]);
+            self.evidence_sources.sort();
+            self.evidence_sources.dedup();
+            // Prefer a current compiler fact, then live LSIF, then the retained snapshot.
+            if self.evidence == "prior-build" || other.evidence == "rustc_thir" {
+                other.build_configs = std::mem::take(&mut self.build_configs);
+                other.evidence_sources = std::mem::take(&mut self.evidence_sources);
+                *self = other;
+            }
         }
     }
 
@@ -2336,6 +2357,9 @@ impl ScopedEdgeRow {
         obj.insert("file_path".into(), json!(self.file_path));
         obj.insert("line_start".into(), json!(self.line));
         obj.insert("evidence_source".into(), json!(self.evidence));
+        if !self.evidence_sources.is_empty() {
+            obj.insert("evidence_sources".into(), json!(self.evidence_sources));
+        }
         if let Some(detail) = &self.detail {
             obj.insert("detail_label".into(), json!(detail));
         }
@@ -2538,25 +2562,30 @@ fn collect_call_bucket(
             usize,
         > = std::collections::HashMap::new();
         for mut row in edges {
-            let canonical_owner =
-                parseltongue_core_row_types::strip_crate_disambiguator(&row.owner);
-            let canonical_target =
-                parseltongue_core_row_types::strip_crate_disambiguator(&row.target);
+            row.owner = parseltongue_core_row_types::strip_crate_disambiguator(&row.owner);
+            row.target = parseltongue_core_row_types::strip_crate_disambiguator(&row.target);
+            // Only the overlay's library target segment differs from the
+            // compiler path. Keep the original identity in the emitted row.
+            let site_path = |path: &str| {
+                if incoming
+                    && row.evidence == "ra-hir"
+                    && let Some((krate, rest)) = path.split_once("::lib::")
+                    && !krate.contains("::")
+                {
+                    return format!("{krate}::{rest}");
+                }
+                path.to_owned()
+            };
             let site_key = (
                 row.relation.clone(),
-                canonical_owner.clone(),
-                canonical_target.clone(),
+                site_path(&row.owner),
+                site_path(&row.target),
                 row.file_path.clone(),
                 row.line,
             );
             if let Some(&idx) = index_by_site.get(&site_key) {
-                if !merged[idx].build_configs.contains(&row.build_config) {
-                    merged[idx].build_configs.push(row.build_config);
-                    merged[idx].build_configs.sort();
-                }
+                merged[idx].merge_call_evidence(row);
             } else {
-                row.owner = canonical_owner;
-                row.target = canonical_target;
                 index_by_site.insert(site_key, merged.len());
                 merged.push(row);
             }
