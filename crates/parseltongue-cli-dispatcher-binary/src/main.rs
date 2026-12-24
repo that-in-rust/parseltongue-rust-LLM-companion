@@ -519,6 +519,43 @@ fn is_non_target_source_path(file_path: &str) -> bool {
         || norm.contains("/examples/")
 }
 
+fn analyzer_coverage(features: &[String]) -> &'static str {
+    if features.is_empty() {
+        "ok"
+    } else {
+        "default_features_only"
+    }
+}
+
+// Compiler shards coexist, but v2_diagnostics belongs to just one attempt.
+// Switch the shared rows and their provenance together, retaining compiler edges.
+fn refresh_cached_diagnostics(
+    output_path: &Path,
+    workspace_root: &Path,
+    timeout: std::time::Duration,
+    features: &[String],
+    cached: &V2IndexMetadataRecord,
+) -> Result<&'static str, V2StoreQueryError> {
+    let extracted = extract_build_ra_diagnostics(workspace_root, timeout, features)?;
+    let status = if extracted.timed_out {
+        "timed_out"
+    } else {
+        analyzer_coverage(features)
+    };
+    let mut store = V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(output_path)?;
+    let now_ms = current_epoch_ms();
+    store.set_ra_diagnostics(extracted.diagnostics);
+    store.upsert_index_metadata_record(V2IndexMetadataRecord {
+        indexed_at_epoch_ms: now_ms,
+        index_attempt_id: format!("attempt-{now_ms}"),
+        ra_diagnostics_status: status.into(),
+        ra_lsif_status: analyzer_coverage(features).into(),
+        ..cached.clone()
+    });
+    store.persist_indexed_dataset_snapshot(output_path)?;
+    Ok(status)
+}
+
 fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let parsed = match parse_index_args(args, clean_reindex) {
         Ok(parsed) => parsed,
@@ -611,11 +648,13 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         .iter()
         .filter(|e| e.status.starts_with("skipped"))
         .count();
+    let ra_timeout = std::time::Duration::from_secs(ra_timeout_secs);
 
     if !force
         && output_path.exists()
         && let Some(ref stamp) = live_stamp
         && let Ok(meta_rows) = read_snapshot_index_metadata(&output_path)
+        && let Some(latest) = meta_rows.iter().max_by_key(|m| m.indexed_at_epoch_ms)
         && let Some(existing_meta) = meta_rows.iter().find(|m| {
             m.features_csv == features_csv
                 && m.indexed_packages_csv == indexed_packages_csv
@@ -636,9 +675,30 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             force,
             Vec::new(),
         );
+        // Cooldown skips retain the last attempt's diagnostics. Do not mix a
+        // fresh extraction with stale compiler or analyzer facts.
+        let refresh = unchanged && latest.features_csv != features_csv;
         if existing_meta.freshness == SnapshotFreshnessState::Current
             && (unchanged || matches!(cooldown, V2CooldownEvaluationResult::SkipCooldown { .. }))
+            && (!refresh || (latest.file_stamp == *stamp && latest.ra_lsif_status != "unavailable"))
         {
+            let (diagnostics_status, lsif_status) = if refresh {
+                match refresh_cached_diagnostics(
+                    &output_path,
+                    &workspace_root,
+                    ra_timeout,
+                    &effective_features,
+                    existing_meta,
+                ) {
+                    Ok(status) => (status, analyzer_coverage(&effective_features)),
+                    Err(err) => return report_query_error(&err),
+                }
+            } else {
+                (
+                    latest.ra_diagnostics_status.as_str(),
+                    latest.ra_lsif_status.as_str(),
+                )
+            };
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let inactive: Vec<String> =
                 serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
@@ -654,8 +714,11 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 "targets_discovered": targets.len(),
                 "targets_skipped": targets_skipped,
                 "rustc_status": if unchanged { "ok" } else { "stale" },
-                "ra_diagnostics_status": existing_meta.ra_diagnostics_status,
-                "ra_diagnostics_timed_out": existing_meta.ra_diagnostics_status == "timed_out",
+                "ra_lsif_status": lsif_status,
+                "ra_diagnostics_refreshed": refresh,
+                "diagnostic_features_csv": if refresh { &features_csv } else { &latest.features_csv },
+                "ra_diagnostics_status": diagnostics_status,
+                "ra_diagnostics_timed_out": diagnostics_status == "timed_out",
                 "cooldown_skipped": !unchanged,
                 "freshness": evaluate_workspace_metadata_freshness(&meta_rows, stamp).as_str(),
                 "cbm_indexed": existing_meta.cbm_indexed,
@@ -733,7 +796,6 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let mut ra_version: Option<String> = None;
     let mut ra_fallback_error: Option<String> = None;
 
-    let ra_timeout = std::time::Duration::from_secs(ra_timeout_secs);
     let ((cbm_indexed, cbm_error), ra_enrichment_res, ra_diag_res) = std::thread::scope(|scope| {
         let ws_ref = &workspace_root;
         let cbm_handle = scope.spawn(move || {
@@ -868,11 +930,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
 
     let mut ra_symbols_indexed = 0usize;
     let mut ra_references_indexed = 0usize;
-    let ra_coverage = if effective_features.is_empty() {
-        "ok"
-    } else {
-        "default_features_only"
-    };
+    let ra_coverage = analyzer_coverage(&effective_features);
     let ra_lsif_status = if let Some(enriched) = ra_enrichment_res {
         if ra_version.is_none() && !enriched.rust_analyzer_version.is_empty() {
             ra_version = Some(enriched.rust_analyzer_version);

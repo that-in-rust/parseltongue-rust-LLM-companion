@@ -23,6 +23,112 @@ fn query(root: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
+fn fixture_two() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-fixtures/fixture-2");
+    for file in [
+        "Cargo.toml",
+        "codec-core/Cargo.toml",
+        "codec-core/src/lib.rs",
+        "codec-core/src/serde_bridge.rs",
+        "codec-core/tests/smoke.rs",
+        "codec-macro/Cargo.toml",
+        "codec-macro/src/lib.rs",
+    ] {
+        let dest = dir.path().join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(fixture.join(file), dest).unwrap();
+    }
+    dir
+}
+
+// REQ-RUST-269.1 / 272.1: compiler shards are reusable, diagnostics are shared.
+#[test]
+fn cached_diagnostics_follow_the_requested_feature_build() {
+    let dir = fixture_two();
+    let root = dir.path();
+    let mut initial = Vec::new();
+    for (step, selected) in [false, true, false, true].into_iter().enumerate() {
+        let args: &[&str] = if selected {
+            &["index", ".", "--features", "audit"]
+        } else {
+            &["index", "."]
+        };
+        let index = query(root, args);
+        assert_eq!(index["reused"], step >= 2, "step {step}: {index}");
+        let diag = query(root, &["diag", "--include-inactive", "."]);
+        if step > 0 {
+            assert_eq!(diag["diagnostic_features_csv"], index["features"]);
+        }
+        assert_eq!(
+            diag["ra_diagnostics_status"], index["ra_diagnostics_status"],
+            "step {step}"
+        );
+        assert_eq!(diag["ra_diagnostics_timed_out"], false);
+        if step < 2 {
+            assert_eq!(diag["total"], if selected { 0 } else { 4 });
+            initial.push(diag["diagnostics"].clone());
+        } else {
+            assert_eq!(diag["diagnostics"], initial[step - 2], "step {step}");
+        }
+        let hidden = query(root, &["diag", "."]);
+        assert_eq!(hidden["hidden_inactive_count"], diag["total"]);
+        let def = query(root, &["def", "audit_log"]);
+        if step == 0 {
+            assert!(def.get("ra_lsif_status").is_none());
+        } else {
+            assert_eq!(def["ra_lsif_status"], "default_features_only");
+        }
+    }
+
+    // A cooldown skip must disclose the actual diagnostic build and leave it
+    // intact, since extracting live rows would mix two source revisions.
+    let lib = root.join("codec-core/src/lib.rs");
+    fs::write(
+        &lib,
+        format!("{}\n// changed\n", fs::read_to_string(&lib).unwrap()),
+    )
+    .unwrap();
+    let skipped = query(root, &["index", "."]);
+    assert_eq!(skipped["cooldown_skipped"], true);
+    assert_eq!(skipped["ra_diagnostics_refreshed"], false);
+    let diag = query(root, &["diag", "--include-inactive", "."]);
+    assert_eq!(skipped["diagnostic_features_csv"], "audit");
+    assert_eq!(
+        diag["diagnostic_features_csv"],
+        skipped["diagnostic_features_csv"]
+    );
+    assert_eq!(
+        diag["ra_diagnostics_status"],
+        skipped["ra_diagnostics_status"]
+    );
+    assert_eq!(diag["diagnostics"], initial[1]);
+}
+
+#[test]
+fn selected_feature_symbol_queries_disclose_default_only_coverage() {
+    let dir = fixture_two();
+    let root = dir.path();
+    let selected = ["index", ".", "--features", "audit"];
+    query(root, &selected);
+    for verb in ["def", "refs", "inspect"] {
+        let answer = query(root, &[verb, "audit_log", "--no-hints", "."]);
+        assert_eq!(
+            answer["ra_lsif_status"], "default_features_only",
+            "{verb}: {answer}"
+        );
+    }
+    query(root, &["index", "."]);
+    let cached = query(root, &selected);
+    assert_eq!(cached["reused"], true);
+    let diag = query(root, &["diag", "--include-inactive", "."]);
+    assert_eq!(diag["ra_diagnostics_status"], "default_features_only");
+    assert_eq!(diag["total"], 0);
+    let repeated = query(root, &selected);
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["ra_diagnostics_refreshed"], false);
+}
+
 fn workspace() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

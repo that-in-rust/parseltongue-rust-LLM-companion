@@ -380,13 +380,18 @@ pub fn execute_ranked_symbol_lookup(
 pub fn read_snapshot_index_metadata(
     db_path: &Path,
 ) -> Result<Vec<V2IndexMetadataRecord>, V2StoreQueryError> {
+    snapshot_metadata_from_connection(&open_readonly_connection(db_path)?)
+}
+
+fn snapshot_metadata_from_connection(
+    conn: &Connection,
+) -> Result<Vec<V2IndexMetadataRecord>, V2StoreQueryError> {
     const LEGACY_COLUMNS: &str =
         "features_csv, file_count, max_mtime_ns, total_bytes, rustc_version,
                 git_rev, index_attempt_id, indexed_at_epoch_ms, cbm_indexed, freshness,
                 available_features_json, indexed_packages_csv, cbm_project_name,
                 ra_lsif_status, ra_diagnostics_status, manifest_mtime_ns,
                 inactive_code_files_json";
-    let conn = open_readonly_connection(db_path)?;
     // v2.1.0 snapshots carry target coverage + effective features; older ones fall back to
     // neutral defaults so they stay readable.
     let (mut stmt, has_v210_columns) = match conn.prepare(&format!(
@@ -2593,6 +2598,20 @@ struct SnapshotQueryContext {
     cbm_project_name: Option<String>,
 }
 
+// LSIF always sees Cargo defaults, including when the newest shard is default
+// but queries still span retained compiler shards with additional features.
+fn append_symbol_coverage(out: &mut Map<String, Value>, rows: &[V2IndexMetadataRecord]) {
+    let Some(latest) = rows.iter().max_by_key(|row| row.indexed_at_epoch_ms) else {
+        return;
+    };
+    let status = match latest.ra_lsif_status.as_str() {
+        "ok" if rows.iter().any(|row| !row.features_csv.is_empty()) => "default_features_only",
+        "ok" => return,
+        status => status,
+    };
+    out.insert("ra_lsif_status".into(), json!(status));
+}
+
 /// Expand enabled Cargo features transitively using `[features]` from `workspace_root/Cargo.toml`
 /// so indexing with `"default"` reflects transitive features like `default -> std -> alloc`.
 fn expand_cargo_transitive_features(
@@ -2965,6 +2984,7 @@ pub fn execute_symbol_defs(
         out.insert("aliases".into(), Value::Array(aliases_json));
     }
     out.insert("definitions".into(), Value::Array(definitions));
+    append_symbol_coverage(&mut out, &snapshot_metadata_from_connection(&conn)?);
     Ok(Value::Object(out))
 }
 
@@ -4282,19 +4302,22 @@ pub fn execute_diagnostics_query(
     let diagnostics = truncate_to_json(&matching, opts.limit, |r| Value::Object(r.clone()));
     let mut out = Map::new();
     out.insert("file".into(), json!(file_scope));
-    if ctx.meta_rows.len() > 1 {
+    // Diagnostics are replaced per attempt, even for a retained snapshot.
+    let latest = ctx
+        .meta_rows
+        .iter()
+        .max_by_key(|meta| meta.indexed_at_epoch_ms);
+    if ctx.meta_rows.len() > 1
+        && let Some(meta) = latest
+    {
+        out.insert("diagnostic_features_csv".into(), json!(meta.features_csv));
         out.insert(
             "diagnostic_scope".into(),
             json!("latest index only, multiple feature sets indexed"),
         );
     }
     out.insert("include_inactive".into(), json!(opts.include_inactive));
-    // Diagnostics are replaced per attempt, even for a retained snapshot.
-    let status = ctx
-        .meta_rows
-        .iter()
-        .max_by_key(|meta| meta.indexed_at_epoch_ms)
-        .map_or("unavailable", |meta| meta.ra_diagnostics_status.as_str());
+    let status = latest.map_or("unavailable", |meta| meta.ra_diagnostics_status.as_str());
     out.insert("freshness".into(), json!(ctx.freshness.as_str()));
     out.insert("ra_diagnostics_status".into(), json!(status));
     out.insert(
@@ -4380,6 +4403,7 @@ pub fn execute_symbol_refs(
         json!(scope.dependency_collisions),
     );
     out.insert("references".into(), Value::Array(references));
+    append_symbol_coverage(&mut out, &snapshot_metadata_from_connection(&conn)?);
     Ok(Value::Object(out))
 }
 
@@ -4460,14 +4484,7 @@ pub fn execute_file_outline(
         Vec::new()
     };
     append_file_activity(&mut out, workspace_root, trimmed, file_active, &diagnostics);
-    if let Some(latest) = ctx
-        .meta_rows
-        .iter()
-        .max_by_key(|row| row.indexed_at_epoch_ms)
-        && latest.ra_lsif_status != "ok"
-    {
-        out.insert("ra_lsif_status".into(), json!(latest.ra_lsif_status));
-    }
+    append_symbol_coverage(&mut out, &ctx.meta_rows);
     out.insert("total".into(), json!(total));
     out.insert("returned".into(), json!(symbols.len()));
     out.insert("truncated".into(), json!(symbols.len() < total));
@@ -4687,6 +4704,7 @@ pub fn execute_unified_symbol_inspect_with_options(
     );
     header.insert("freshness".into(), json!(ctx.freshness.as_str()));
     header.insert("features_indexed".into(), json!(ctx.features_indexed));
+    append_symbol_coverage(&mut header, &ctx.meta_rows);
     header.insert(
         "available_feature_count".into(),
         json!(ctx.available_features.len()),
