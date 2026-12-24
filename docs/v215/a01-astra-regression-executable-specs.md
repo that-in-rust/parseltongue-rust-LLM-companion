@@ -26,6 +26,7 @@ L1 owns pure identity, predicate and MIR classification. L2 uses the existing st
 | 267 | panic | compiler + CLI | real sites and negative controls | 26/26 synthetic sites, zero fallback matches |
 | 267 | panic payloads | compiler + fixture 3 | Rust 2018 macro locations survive MIR lowering | 14 panic rows including frame lines 47 and 61, 3,402 other rows |
 | 268 | delegation | compiler + adapter | Vec receiver and safe sibling | zero unrelated methods, counts match stored sites |
+| 268 | delegated closure | compiler + CLI | nested closure retains the selected method identity | one try site per build for bare and qualified queries |
 | 268 | dynamic dispatch | compiler + CLI | dyn receiver discloses ambiguity, plain drops allow delegation | one try site for each wrapper |
 | 273 | full hazards | CLI | only explicit limits cap full results | 26/26 panic sites, 2 with explicit limit |
 | 269 | features | Cargo + CLI | all(a,not(b)), any(a,c) | eight combinations, zero contradictions |

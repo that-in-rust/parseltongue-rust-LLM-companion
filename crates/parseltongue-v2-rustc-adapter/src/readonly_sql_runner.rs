@@ -4007,14 +4007,15 @@ fn collect_hazard_rows_with_delegation(
                 .or(call.secondary_type.as_deref());
             let (spans, uncertain) = delegated_method_spans(conn, &name, receiver, &callee_opts);
             ambiguous |= uncertain;
-            let method = target.rsplit("::").next();
+            let method = extract_short_symbol_name(&target);
             fetch_impl_span_edges(
                 conn,
                 &format!("relation NOT IN {CALL_RELATIONS_SQL}"),
                 &spans,
             )
             .into_iter()
-            .filter(|r| r.owner.rsplit("::").next() == method)
+            // MIR closure owners can end in `method::` after span extraction.
+            .filter(|r| extract_short_symbol_name(&r.owner) == method)
             .collect()
         } else {
             let callee_scope = resolve_symbol_scope(conn, &target, &callee_opts, true);

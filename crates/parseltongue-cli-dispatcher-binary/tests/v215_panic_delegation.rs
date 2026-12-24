@@ -114,6 +114,11 @@ impl Decode for u32 {
 }
 pub fn thin_dyn(d: &dyn Decode) -> Option<i32> { d.decode() }
 pub fn own_then_delegate(_owned: String) -> Option<i32> { inner::fallible() }
+pub trait Parse { fn parse() -> Option<i32>; }
+impl Parse for u16 {
+    fn parse() -> Option<i32> { (|| Some(Some(7)?))() }
+}
+pub fn via_closure() -> Option<i32> { u16::parse() }
 "#;
 
 fn query(ws: &Path, args: &[&str]) -> Value {
@@ -212,6 +217,15 @@ fn panic_sites_match_sql() {
         query(ws, &["hazards", "safe", "--kind", "panic"])["total"],
         0
     );
+}
+
+#[test]
+fn test_delegate_nested_closure_hazards() {
+    let ws = fixture(true);
+    for symbol in ["via_closure", "probe::via_closure", "Parse::parse"] {
+        let result = query(ws.path(), &["hazards", symbol, "--kind", "try", "--full"]);
+        assert_eq!(result["totals"]["rows"], 2, "{result}");
+    }
 }
 
 #[test]
