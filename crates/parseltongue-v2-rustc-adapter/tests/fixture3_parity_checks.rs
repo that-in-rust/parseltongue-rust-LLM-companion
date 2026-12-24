@@ -165,7 +165,13 @@ fn test_query_indexed_adjacency_latency() {
     combined.extend(l2_try);
     combined.extend(l2_mir);
     let total = combined.len();
-    assert_eq!(total, 3407);
+    let panic_sites = combined
+        .iter()
+        .filter(|row| row.relation == SemanticRelationKind::PanicAbort)
+        .count();
+    // REQ-RUST-267 adds panic edges independently of the guard and permit counts.
+    assert_eq!(panic_sites, 12);
+    assert_eq!(total - panic_sites, 3402);
 
     store
         .replace_build_config_edges(
@@ -315,10 +321,39 @@ fn test_match_fixture3_drop_unsize() {
         .expect("l2 mir collection must succeed");
     let frozen = load_jsonl(&fixture3_dir().join("expected-dataset/l2-drop-guards-vtables.jsonl"));
 
-    let filter_rel =
-        |rel: &str| matches!(rel, "implicit_drop" | "unwind_cleanup" | "vtable_unsize");
+    let filter_rel = |rel: &str| {
+        matches!(
+            rel,
+            "implicit_drop" | "unwind_cleanup" | "vtable_unsize" | "slice_unsize"
+        )
+    };
+    // The frozen oracle predates drops of projected coroutine fields.
+    let projected = |row: &V2SemanticEdgeRecord| {
+        row.local_slot
+            .as_deref()
+            .is_some_and(|place| place.starts_with('('))
+    };
+    let mut permits: Vec<_> = actual
+        .iter()
+        .filter(|row| projected(row))
+        .map(|row| {
+            assert_eq!(row.target, "tokio::sync::OwnedSemaphorePermit");
+            assert_eq!(row.span.relative_file_path, "src/server.rs");
+            (row.relation.as_str(), row.span.line_columns[0])
+        })
+        .collect();
+    permits.sort_unstable();
+    assert_eq!(
+        permits,
+        [
+            ("implicit_drop", 268),
+            ("unwind_cleanup", 267),
+            ("unwind_cleanup", 268)
+        ]
+    );
     let actual_keys: BTreeSet<_> = actual
         .iter()
+        .filter(|r| !projected(r))
         .filter(|r| filter_rel(r.relation.as_str()))
         .map(|r| {
             (
@@ -374,8 +409,26 @@ fn test_exclude_released_guard_calls() {
         .iter()
         .filter(|r| r.relation == SemanticRelationKind::NegativeGuardReleasedBeforeCall)
         .collect();
-    assert_eq!(live_guards.len(), 55);
-    assert_eq!(released_guards.len(), 5);
+    // Count the actual mutex sites independently of Tokio permit calls.
+    let db_count = |rows: &[&V2SemanticEdgeRecord]| {
+        rows.iter()
+            .filter(|row| row.span.relative_file_path == "src/db.rs")
+            .count()
+    };
+    assert_eq!(db_count(&live_guards), 33);
+    assert_eq!(db_count(&released_guards), 4);
+    assert!(
+        live_guards
+            .iter()
+            .all(|row| row.guard_types.iter().all(|ty| !ty.contains("DbDropGuard")))
+    );
+    assert!(live_guards.iter().any(|row| {
+        row.target == "Handler::run"
+            && row
+                .guard_types
+                .iter()
+                .any(|ty| ty.contains("OwnedSemaphorePermit"))
+    }));
 
     let false_notify = live_guards
         .iter()

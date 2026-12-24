@@ -42,6 +42,7 @@ pub enum SemanticRelationKind {
     NegativeGuardReleasedBeforeCall,
     VtableUnsize,
     SliceUnsize,
+    PanicAbort,
 }
 
 impl SemanticRelationKind {
@@ -57,6 +58,7 @@ impl SemanticRelationKind {
             Self::NegativeGuardReleasedBeforeCall => "negative_guard_released_before_call",
             Self::VtableUnsize => "vtable_unsize",
             Self::SliceUnsize => "slice_unsize",
+            Self::PanicAbort => "panic_abort",
         }
     }
 }
@@ -537,31 +539,34 @@ pub fn parse_ra_diagnostic_code(raw: &str) -> (String, String) {
 
 /// Return true if a MIR type string represents a lock or borrow guard (`REQ-RUST-256.1 B`).
 pub fn is_guard_type_name(ty: &str) -> bool {
-    let t = ty.trim();
-    if t.is_empty() {
+    // Only the outer, owned type establishes liveness. A reference or a
+    // Result<MutexGuard, PoisonError<MutexGuard>> isn't an acquired lock.
+    let outer = ty.trim().split('<').next().unwrap_or_default().trim();
+    if !outer
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
+    {
         return false;
     }
-    const GUARD_TOKENS: &[&str] = &[
-        "MutexGuard",
-        "RwLockReadGuard",
-        "RwLockWriteGuard",
-        "MappedMutexGuard",
-        "MappedRwLockReadGuard",
-        "MappedRwLockWriteGuard",
-        "OwnedMutexGuard",
-        "OwnedRwLockReadGuard",
-        "OwnedRwLockWriteGuard",
-        "ReentrantMutexGuard",
-        "Ref<",
-        "RefMut<",
-        "SemaphorePermit",
-        "OwnedSemaphorePermit",
-    ];
-    if GUARD_TOKENS.iter().any(|tok| t.contains(tok)) {
-        return true;
-    }
-    t.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|ident| ident.ends_with("Guard") && ident.len() > "Guard".len())
+    matches!(
+        outer.rsplit("::").next(),
+        Some(
+            "MutexGuard"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+                | "MappedMutexGuard"
+                | "MappedRwLockReadGuard"
+                | "MappedRwLockWriteGuard"
+                | "OwnedMutexGuard"
+                | "OwnedRwLockReadGuard"
+                | "OwnedRwLockWriteGuard"
+                | "ReentrantMutexGuard"
+                | "Ref"
+                | "RefMut"
+                | "SemaphorePermit"
+                | "OwnedSemaphorePermit"
+        )
+    )
 }
 
 /// Classify a MIR drop target type into `"guard"`, `"resource"`, or `"plain"` (`REQ-RUST-256.1 B`).
@@ -927,12 +932,14 @@ fn collect_attr_blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
                 if !combined.is_empty() {
                     combined.push(' ');
                 }
-                combined.push_str(line);
                 let mut chars = line.chars().peekable();
                 while let Some(c) = chars.next() {
+                    combined.push(c);
                     if in_str {
                         if c == '\\' {
-                            let _ = chars.next();
+                            if let Some(escaped) = chars.next() {
+                                combined.push(escaped);
+                            }
                         } else if c == '"' {
                             in_str = false;
                         }
@@ -941,7 +948,12 @@ fn collect_attr_blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
                     match c {
                         '"' => in_str = true,
                         '[' => depth += 1,
-                        ']' => depth -= 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1146,10 +1158,12 @@ pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
                 "other"
             };
             let is_any_combinator = inner_trimmed.starts_with("any(");
-            let item_preview = lines
-                .iter()
-                .skip(end_line)
-                .map(|l| l.trim())
+            let inline = lines[end_line - 1]
+                .split_once(']')
+                .map(|(_, item)| item.trim());
+            let item_preview = inline
+                .into_iter()
+                .chain(lines.iter().skip(end_line).map(|l| l.trim()))
                 .find(|t| {
                     !t.is_empty()
                         && !t.starts_with("//")
@@ -1171,29 +1185,107 @@ pub fn scan_source_for_all_cfgs(source: &str) -> Vec<CfgGateSite> {
         .collect()
 }
 
+/// Determine the source extent of the gated item for nested gates in the same file.
+/// The first line is the item line after stacked attributes, the last includes its closing brace.
+pub fn cfg_item_line_range(source: &str, site: &CfgGateSite) -> (usize, usize) {
+    let mut start = site.line_start;
+    let mut depth = 0_u32;
+    let mut quoted = false;
+    let mut found = false;
+    for (index, line) in source
+        .lines()
+        .enumerate()
+        .skip(site.line_start.saturating_sub(1))
+    {
+        let line = line.trim();
+        let line = if index + 1 == site.line_start {
+            line.split_once(']').map_or("", |(_, item)| item.trim())
+        } else {
+            line
+        };
+        if !found {
+            if !line.starts_with(&site.item_preview) || site.item_preview.is_empty() {
+                continue;
+            }
+            start = index + 1;
+            found = true;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' if quoted => {
+                    chars.next();
+                }
+                '"' => quoted = !quoted,
+                '/' if !quoted && chars.peek() == Some(&'/') => break,
+                '{' if !quoted => depth += 1,
+                '}' if !quoted => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return (start, index + 1);
+                    }
+                }
+                ';' if !quoted && depth == 0 => return (start, index + 1),
+                _ => {}
+            }
+        }
+    }
+    (start, start)
+}
+
 /// Evaluate whether a `CfgGateSite` is active given the set of enabled Cargo features (`REQ-RUST-262.1 B`).
 /// Returns `None` for non-feature predicates (`test`, `target_*`, `other`) rather than guessing.
 pub fn evaluate_cfg_gate_active(
     site: &CfgGateSite,
     enabled_features: &std::collections::BTreeSet<String>,
 ) -> Option<bool> {
-    if site.gate_kind != "feature" {
+    evaluate_cfg_expression(extract_cfg_attr_inner(&site.attr)?, enabled_features, 0)
+}
+
+// REQ-RUST-269.1. Preserve nesting and use three-valued logic for predicates
+// outside the Cargo feature set, e.g. any(unix, feature = "portable").
+fn evaluate_cfg_expression(
+    expr: &str,
+    enabled: &std::collections::BTreeSet<String>,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 128 {
         return None;
     }
-    let pos_ok = site
-        .positive_features
-        .iter()
-        .map(|f| enabled_features.contains(f));
-    let neg_ok = site
-        .negated_features
-        .iter()
-        .map(|f| !enabled_features.contains(f));
-    let mut results = pos_ok.chain(neg_ok);
-    if site.is_any_combinator {
-        Some(results.any(|b| b))
-    } else {
-        Some(results.all(|b| b))
+    let expr = expr.trim();
+    if let Some(feature) = expr.strip_prefix("feature") {
+        let value = feature.trim().strip_prefix('=')?.trim();
+        return Some(enabled.contains(value.strip_prefix('"')?.strip_suffix('"')?));
     }
+    let (op, body) = expr.split_once('(')?;
+    let body = body.strip_suffix(')')?.trim().trim_end_matches(',');
+    let any = match op.trim() {
+        "not" => return evaluate_cfg_expression(body, enabled, depth + 1).map(|b| !b),
+        "all" => false,
+        "any" => true,
+        _ => return None,
+    };
+    let mut nesting = 0_u32;
+    let mut quoted = false;
+    let mut result = Some(!any);
+    let terms = body.split_terminator(|ch| {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' if !quoted => nesting += 1,
+            ')' if !quoted => nesting = nesting.saturating_sub(1),
+            ',' if !quoted && nesting == 0 => return true,
+            _ => {}
+        }
+        false
+    });
+    for term in terms {
+        match evaluate_cfg_expression(term, enabled, depth + 1) {
+            Some(value) if value == any => return Some(value),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result
 }
 
 /// Return `true` when a MIR callee target belongs to Rust stdlib (`core`/`alloc`/`std`/`proc_macro`/`test`)
@@ -1253,12 +1345,36 @@ pub struct SourceAliasRecord {
 pub fn extract_source_reexport_aliases(source: &str) -> Vec<SourceAliasRecord> {
     let is_ident =
         |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    source
-        .lines()
-        .enumerate()
-        .flat_map(|(idx, raw_line)| {
-            let line_start = idx + 1;
-            let trimmed = raw_line.split("//").next().unwrap_or_default().trim();
+    let mut declarations = Vec::new();
+    let mut pending = String::new();
+    let mut start = 0;
+    for (idx, line) in source.lines().enumerate() {
+        let part = line.split("//").next().unwrap_or_default().trim();
+        if pending.is_empty() {
+            if ![
+                "pub use ",
+                "pub(crate) use ",
+                "pub type ",
+                "pub(crate) type ",
+            ]
+            .iter()
+            .any(|prefix| part.starts_with(prefix))
+            {
+                continue;
+            }
+            start = idx + 1;
+        } else {
+            pending.push(' ');
+        }
+        pending.push_str(part);
+        if pending.ends_with(';') {
+            declarations.push((start, std::mem::take(&mut pending)));
+        }
+    }
+    declarations
+        .into_iter()
+        .flat_map(|(line_start, declaration)| {
+            let trimmed = declaration.trim();
             let mut found = Vec::new();
             // `pub use foo::Bar as Baz;` or `pub use foo::{A as B, C as D};`
             if let Some(rest) = trimmed
@@ -1396,31 +1512,67 @@ pub fn resolve_cfg_gate_with_enclosing(
 /// `unwrap`/`expect`, or slice-bounds-check failure site.
 pub fn is_panic_or_abort_target(target: &str) -> bool {
     let stripped = strip_crate_disambiguator(target.trim());
-    let cleaned = stripped.trim();
-    if cleaned.is_empty() {
-        return false;
-    }
-    const PANIC_PREFIXES: &[&str] = &[
-        "core::panicking::",
-        "std::panicking::",
-        "std::rt::begin_panic",
-        "core::slice::index::slice_index_fail",
-        "core::intrinsics::abort",
-        "std::process::abort",
-        "core::hint::unreachable_unchecked",
-    ];
-    if PANIC_PREFIXES.iter().any(|p| cleaned.starts_with(p)) {
+    if matches!(
+        stripped.as_str(),
+        "std::rt::begin_panic"
+            | "std::rt::panic_fmt"
+            | "std::panic::panic_any"
+            | "core::slice::index::slice_index_fail"
+            | "core::intrinsics::abort"
+            | "std::process::abort"
+    ) {
         return true;
     }
-    let is_opt_or_res = cleaned.starts_with("core::option::Option")
-        || cleaned.starts_with("std::option::Option")
-        || cleaned.starts_with("core::result::Result")
-        || cleaned.starts_with("std::result::Result");
-    if is_opt_or_res {
-        return cleaned.ends_with("::unwrap")
-            || cleaned.ends_with("::expect")
-            || cleaned.ends_with("::unwrap_err")
-            || cleaned.ends_with("::expect_err");
+    let Some((owner, method)) = stripped.rsplit_once("::") else {
+        return false;
+    };
+    if matches!(owner, "core::panicking" | "std::panicking") {
+        return method == "panic"
+            || method.starts_with("panic_")
+            || matches!(method, "begin_panic" | "assert_failed");
     }
-    false
+    let owner = owner.split_once("::<").map_or(owner, |(ty, _)| ty);
+    let mut path = owner.split("::");
+    let (Some("core" | "std"), Some(module), Some(ty), None) =
+        (path.next(), path.next(), path.next(), path.next())
+    else {
+        return false;
+    };
+    let is_impl = ty
+        .strip_prefix("{impl#")
+        .and_then(|n| n.strip_suffix('}'))
+        .is_some_and(|n| n.parse::<u32>().is_ok());
+    match module {
+        "option" if is_impl || ty == "Option" => matches!(method, "unwrap" | "expect"),
+        "result" if is_impl || ty == "Result" => {
+            matches!(method, "unwrap" | "expect" | "unwrap_err" | "expect_err")
+        }
+        _ => false,
+    }
+}
+
+/// Classify MIR terminators only. Arithmetic and other assertions are distinct from bounds checks.
+pub fn mir_panic_target(line: &str) -> Option<&str> {
+    let (statement, _) = line.trim().split_once(" -> ")?;
+    if statement.starts_with("assert(") && statement.contains("\"index out of bounds:") {
+        return Some("core::panicking::panic_bounds_check");
+    }
+    let (_, call) = statement.split_once(" = ")?;
+    // A generic argument can itself be a tuple or a function type.
+    let mut depth = 0usize;
+    let args = call.find(|ch| {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        ch == '(' && depth == 0
+    })?;
+    let target = &call[..args];
+    if target.starts_with("Option::<") || target.starts_with("Result::<") {
+        let (_, method) = target.rsplit_once("::")?;
+        return matches!(method, "unwrap" | "expect" | "unwrap_err" | "expect_err")
+            .then_some(target);
+    }
+    is_panic_or_abort_target(target).then_some(target)
 }

@@ -5,12 +5,12 @@
 )]
 
 use parseltongue_core_row_types::{
-    BuildConfigIdentityKey, DEFAULT_INDEX_COOLDOWN_SECS, SnapshotFreshnessState,
-    V2CooldownEvaluationResult, V2IndexMetadataRecord, V2RaOverlayExtractionResult,
+    BuildConfigIdentityKey, DEFAULT_INDEX_COOLDOWN_SECS, EvidenceProvenanceKind,
+    SnapshotFreshnessState, V2CooldownEvaluationResult, V2IndexMetadataRecord,
     V2SymbolLookupRequest, V2WorkspaceIndexConfig,
 };
 use parseltongue_table_store_traits::{
-    V2AdjacencyQueryPort, V2AdjacencyWritePort, V2OverlayDiagnosticPort, V2StoreQueryError,
+    V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
 };
 use parseltongue_v2_rustc_adapter::{
     RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, V2QueryOptions,
@@ -20,12 +20,12 @@ use parseltongue_v2_rustc_adapter::{
     execute_file_outline, execute_ranked_symbol_lookup, execute_readonly_sql_json_bounded,
     execute_symbol_callees, execute_symbol_callers, execute_symbol_defs, execute_symbol_hazards,
     execute_symbol_impls, execute_symbol_refs, execute_unified_symbol_inspect_with_options,
-    extract_workspace_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
-    inspect_database_schema_summary, is_pure_reexport_barrel_file,
-    materialize_workspace_trait_impls, merge_zero_call_macro_impls, read_current_rustc_version,
-    read_optional_git_revision, read_snapshot_index_metadata, read_workspace_index_config,
-    resolve_effective_cooldown_secs, resolve_vendor_binary, resolve_vendor_binary_detailed,
-    third_party_licenses_text, validate_cbm_tool_name, write_workspace_index_config,
+    extract_build_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
+    inspect_database_schema_summary, materialize_workspace_trait_impls,
+    merge_zero_call_macro_impls, read_current_rustc_version, read_optional_git_revision,
+    read_snapshot_index_metadata, read_workspace_index_config, resolve_effective_cooldown_secs,
+    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
+    validate_cbm_tool_name, write_workspace_index_config,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -430,10 +430,12 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
                 let Some(val) = args.get(i + 1) else {
                     return Err("missing value for --features".to_string());
                 };
+                if val.trim().is_empty() || val.split(',').any(|part| part.trim().is_empty()) {
+                    return Err("empty feature name for --features".into());
+                }
                 features.extend(
                     val.split(',')
-                        .map(str::trim)
-                        .filter(|f| !f.is_empty())
+                        .flat_map(str::split_whitespace)
                         .map(String::from),
                 );
                 i += 2;
@@ -556,6 +558,10 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let target_dir = isolated_cargo_target_dir(&workspace_root);
     let start = Instant::now();
     let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
+    if let Err(err) = collector.validate_workspace_features(&features, &packages) {
+        let _ = writeln!(io::stderr(), "{err}");
+        return ExitCode::from(2);
+    }
     let available_features = collector.discover_workspace_features().unwrap_or_default();
     let effective_features = if all_features {
         available_features.clone()
@@ -572,91 +578,6 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let live_stamp = compute_workspace_file_stamp(&workspace_root).ok();
     let live_manifest_mtime_ns = compute_manifest_max_mtime_ns(&workspace_root);
     let rustc_version = read_current_rustc_version();
-
-    if !force
-        && output_path.exists()
-        && let Some(ref stamp) = live_stamp
-        && let Ok(meta_rows) = read_snapshot_index_metadata(&output_path)
-        && let Some(existing_meta) = meta_rows.iter().find(|m| {
-            m.features_csv == features_csv && m.indexed_packages_csv == indexed_packages_csv
-        })
-    {
-        if existing_meta.freshness == SnapshotFreshnessState::Current
-            && &existing_meta.file_stamp == stamp
-            && existing_meta.rustc_version == rustc_version
-        {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let inactive: Vec<String> =
-                serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
-            let mut payload = json!({
-                "workspace_root": workspace_root.display().to_string(),
-                "output_db_path": output_path.display().to_string(),
-                "features": features_csv,
-                "available_features": available_features,
-                "reused": true,
-                "cooldown_skipped": false,
-                "freshness": SnapshotFreshnessState::Current.as_str(),
-                "cbm_indexed": existing_meta.cbm_indexed,
-                "cbm_project_name": existing_meta.cbm_project_name,
-                "elapsed_ms": elapsed_ms,
-            });
-            attach_cli_guidance(
-                &mut payload,
-                no_hints,
-                &output_path,
-                &available_features,
-                &inactive,
-                None,
-                inactive.first().map(String::as_str),
-            );
-            write_json_response(payload);
-            return ExitCode::SUCCESS;
-        }
-        if let V2CooldownEvaluationResult::SkipCooldown {
-            age_secs,
-            next_reindex_in_secs,
-            modified_files,
-        } = evaluate_reindex_cooldown_gate(
-            Some(existing_meta),
-            stamp,
-            live_manifest_mtime_ns,
-            current_epoch_ms(),
-            cooldown_secs,
-            force,
-            Vec::new(),
-        ) {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let inactive: Vec<String> =
-                serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
-            let mut payload = json!({
-                "workspace_root": workspace_root.display().to_string(),
-                "output_db_path": output_path.display().to_string(),
-                "features": features_csv,
-                "available_features": available_features,
-                "reused": true,
-                "cooldown_skipped": true,
-                "freshness": SnapshotFreshnessState::Stale.as_str(),
-                "age_secs": age_secs,
-                "next_reindex_in_secs": next_reindex_in_secs,
-                "modified_files": modified_files,
-                "hint": "Run parseltongue reindex (or index --force) to bypass the 3-minute cooldown immediately.",
-                "cbm_indexed": existing_meta.cbm_indexed,
-                "cbm_project_name": existing_meta.cbm_project_name,
-                "elapsed_ms": elapsed_ms,
-            });
-            attach_cli_guidance(
-                &mut payload,
-                no_hints,
-                &output_path,
-                &available_features,
-                &inactive,
-                None,
-                inactive.first().map(String::as_str),
-            );
-            write_json_response(payload);
-            return ExitCode::SUCCESS;
-        }
-    }
 
     let all_discovered =
         match collector.discover_all_workspace_targets(&effective_features, &packages) {
@@ -691,6 +612,101 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         .filter(|e| e.status.starts_with("skipped"))
         .count();
 
+    if !force
+        && output_path.exists()
+        && let Some(ref stamp) = live_stamp
+        && let Ok(meta_rows) = read_snapshot_index_metadata(&output_path)
+        && let Some(existing_meta) = meta_rows.iter().find(|m| {
+            m.features_csv == features_csv
+                && m.indexed_packages_csv == indexed_packages_csv
+                && m.include_tests == include_tests
+                && m.rustc_version == rustc_version
+                && parseltongue_v2_rustc_adapter::target_coverage_entries_from_json(
+                    &m.target_coverage_json,
+                ) == target_coverage
+        })
+    {
+        let unchanged = &existing_meta.file_stamp == stamp;
+        let cooldown = evaluate_reindex_cooldown_gate(
+            Some(existing_meta),
+            stamp,
+            live_manifest_mtime_ns,
+            current_epoch_ms(),
+            cooldown_secs,
+            force,
+            Vec::new(),
+        );
+        if existing_meta.freshness == SnapshotFreshnessState::Current
+            && (unchanged || matches!(cooldown, V2CooldownEvaluationResult::SkipCooldown { .. }))
+        {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let inactive: Vec<String> =
+                serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
+            let mut payload = json!({
+                "workspace_root": workspace_root.display().to_string(),
+                "output_db_path": output_path.display().to_string(),
+                "features": features_csv,
+                "available_features": available_features,
+                "reused": true,
+                "indexed_packages": packages,
+                "include_tests": include_tests,
+                "all_targets": all_targets,
+                "targets_discovered": targets.len(),
+                "targets_skipped": targets_skipped,
+                "rustc_status": if unchanged { "ok" } else { "stale" },
+                "ra_diagnostics_status": existing_meta.ra_diagnostics_status,
+                "ra_diagnostics_timed_out": existing_meta.ra_diagnostics_status == "timed_out",
+                "cooldown_skipped": !unchanged,
+                "freshness": evaluate_workspace_metadata_freshness(&meta_rows, stamp).as_str(),
+                "cbm_indexed": existing_meta.cbm_indexed,
+                "cbm_project_name": existing_meta.cbm_project_name,
+                "elapsed_ms": elapsed_ms,
+            });
+            if let V2CooldownEvaluationResult::SkipCooldown {
+                age_secs,
+                next_reindex_in_secs,
+                ..
+            } = cooldown
+            {
+                let modified_files: Vec<_> = collect_workspace_rs_files(&workspace_root)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|file| {
+                        workspace_root
+                            .join(file)
+                            .metadata()
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+                            .is_some_and(|mtime| {
+                                mtime.as_nanos() > existing_meta.file_stamp.max_mtime_ns
+                            })
+                    })
+                    .collect();
+
+                payload["age_secs"] = json!(age_secs);
+                payload["next_reindex_in_secs"] = json!(next_reindex_in_secs);
+                payload["modified_files"] = json!(modified_files);
+                if !no_hints {
+                    payload["hint"] = json!(
+                        "Run parseltongue reindex (or index --force) to bypass the cooldown immediately."
+                    );
+                }
+            }
+            attach_cli_guidance(
+                &mut payload,
+                no_hints,
+                &output_path,
+                &available_features,
+                &inactive,
+                None,
+                inactive.first().map(String::as_str),
+            );
+            write_json_response(payload);
+            return ExitCode::SUCCESS;
+        }
+    }
+
     let had_existing_snapshot = output_path.exists();
     let mut store = if !clean_reindex && had_existing_snapshot {
         V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&output_path)
@@ -699,21 +715,23 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         V2IndexedAdjacencyStore::new()
     };
 
+    store.prepare_target_snapshot_update(
+        &features_csv,
+        &target_coverage,
+        include_tests,
+        live_stamp.as_ref(),
+    );
     let mut targets_succeeded = 0usize;
     let mut targets_ra_overlay = 0usize;
-    let mut targets_prior_preserved = 0usize;
     let mut targets_failed = Vec::new();
     let mut level1_calls = 0usize;
     let mut level1_ra_overlay_edges = 0usize;
     let mut level2_implicit_try = 0usize;
     let mut level2_mir_lifecycle = 0usize;
 
-    let mut cached_ra_overlay: Option<Result<V2RaOverlayExtractionResult, String>> = None;
-    let mut ra_diagnostics_count = 0usize;
     let mut ra_sample_diagnostics: Vec<String> = Vec::new();
     let mut ra_version: Option<String> = None;
     let mut ra_fallback_error: Option<String> = None;
-    let mut ra_overlaid_packages = std::collections::BTreeSet::new();
 
     let ra_timeout = std::time::Duration::from_secs(ra_timeout_secs);
     let ((cbm_indexed, cbm_error), ra_enrichment_res, ra_diag_res) = std::thread::scope(|scope| {
@@ -737,9 +755,10 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             }
             res
         });
+        let selected_features = &effective_features;
         let ra_diag_handle = scope.spawn(move || {
             let _ = writeln!(io::stderr(), "[ra-diag] extracting workspace diagnostics");
-            let res = extract_workspace_ra_diagnostics(ws_ref, ra_timeout);
+            let res = extract_build_ra_diagnostics(ws_ref, ra_timeout, selected_features);
             if let Ok(ref ok) = res {
                 let _ = writeln!(
                     io::stderr(),
@@ -785,83 +804,54 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| "unknown rustc collection error".to_string());
 
-                    let ra_result = cached_ra_overlay.get_or_insert_with(|| {
-                        let overlay = RustAnalyzerExternalOverlay::new();
-                        overlay
-                            .collect_broken_workspace_overlay_edges(
-                                &workspace_root,
-                                &BuildConfigIdentityKey("ra-overlay".to_string()),
-                            )
-                            .map_err(|e| e.to_string())
-                    });
+                    // An overlay supplies partial evidence, never a successful compiler build.
+                    parseltongue_v2_rustc_adapter::mark_target_coverage_failed(
+                        &mut target_coverage,
+                        &spec.build_config_label,
+                        &err_detail,
+                    );
+                    targets_failed.push(format!("{}: {err_detail}", spec.build_config_label));
+                    store.mark_shard_as_prior_build(&build_cfg, crate_name);
+                }
+            }
+        }
 
-                    match ra_result {
-                        Ok(extracted) if !extracted.edges.is_empty() => {
-                            ra_version = Some(extracted.rust_analyzer_version.clone());
-                            ra_diagnostics_count = extracted.diagnostic_count;
-                            ra_sample_diagnostics = extracted.sample_diagnostics.clone();
-                            let pkg_edges: Vec<_> = extracted
-                                .edges
-                                .iter()
-                                .filter(|e| {
-                                    e.owner.starts_with(&format!("{crate_name}::"))
-                                        || e.span
-                                            .relative_file_path
-                                            .contains(&format!("{crate_name}/"))
-                                        || targets.len() == 1
-                                })
-                                .cloned()
-                                .collect();
-                            let to_store = if pkg_edges.is_empty() {
-                                extracted.edges.clone()
-                            } else {
-                                pkg_edges
-                            };
-                            if ra_overlaid_packages.insert(crate_name.to_string()) {
+        if !targets_failed.is_empty() {
+            let overlay = RustAnalyzerExternalOverlay::new()
+                .collect_workspace_overlay_calls(
+                    &workspace_root,
+                    &BuildConfigIdentityKey("ra-overlay".into()),
+                )
+                .and_then(|extracted| {
+                    ra_version = Some(extracted.rust_analyzer_version);
+                    collector.group_failed_overlay_calls(extracted.edges, &target_coverage)
+                });
+            match overlay {
+                Ok(mut grouped) => {
+                    // One workspace LSIF pass, at most one shard per failed package.
+                    for failed in target_coverage.iter().filter(|entry| {
+                        entry.status == parseltongue_v2_rustc_adapter::TARGET_STATUS_FAILED
+                    }) {
+                        let Some(mut edges) = grouped.remove(&failed.package) else {
+                            continue;
+                        };
+                        let cfg = BuildConfigIdentityKey(format!(
+                            "ra-overlay:{}",
+                            failed.build_config_key
+                        ));
+                        for edge in &mut edges {
+                            edge.build_config = cfg.clone();
+                        }
+                        match store.replace_build_config_edges(&cfg, &failed.package, edges) {
+                            Ok(count) => {
                                 targets_ra_overlay += 1;
-                                level1_ra_overlay_edges += to_store.len();
-                                let ra_cfg = BuildConfigIdentityKey(format!(
-                                    "ra-overlay:{}",
-                                    spec.build_config_label
-                                ));
-                                let mut aligned = to_store;
-                                for edge in &mut aligned {
-                                    edge.build_config = ra_cfg.clone();
-                                }
-                                let _ =
-                                    store.replace_build_config_edges(&ra_cfg, crate_name, aligned);
+                                level1_ra_overlay_edges += count;
                             }
-                        }
-                        Ok(_) => {
-                            let msg = "rust-analyzer overlay produced 0 edges for broken target"
-                                .to_string();
-                            ra_fallback_error = Some(msg);
-                            if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
-                                targets_prior_preserved += 1;
-                            }
-                            parseltongue_v2_rustc_adapter::mark_target_coverage_failed(
-                                &mut target_coverage,
-                                &spec.build_config_label,
-                                &err_detail,
-                            );
-                            targets_failed
-                                .push(format!("{}: {err_detail}", spec.build_config_label));
-                        }
-                        Err(ra_err) => {
-                            ra_fallback_error = Some(ra_err.clone());
-                            if store.mark_shard_as_prior_build(&build_cfg, crate_name) {
-                                targets_prior_preserved += 1;
-                            }
-                            parseltongue_v2_rustc_adapter::mark_target_coverage_failed(
-                                &mut target_coverage,
-                                &spec.build_config_label,
-                                &err_detail,
-                            );
-                            targets_failed
-                                .push(format!("{}: {err_detail}", spec.build_config_label));
+                            Err(err) => ra_fallback_error = Some(err.to_string()),
                         }
                     }
                 }
+                Err(err) => ra_fallback_error = Some(err.to_string()),
             }
         }
 
@@ -878,6 +868,11 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
 
     let mut ra_symbols_indexed = 0usize;
     let mut ra_references_indexed = 0usize;
+    let ra_coverage = if effective_features.is_empty() {
+        "ok"
+    } else {
+        "default_features_only"
+    };
     let ra_lsif_status = if let Some(enriched) = ra_enrichment_res {
         if ra_version.is_none() && !enriched.rust_analyzer_version.is_empty() {
             ra_version = Some(enriched.rust_analyzer_version);
@@ -885,7 +880,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         ra_symbols_indexed = enriched.symbols.len();
         ra_references_indexed = enriched.references.len();
         store.set_ra_semantic_enrichment(enriched.symbols, enriched.references);
-        "ok".to_string()
+        ra_coverage.to_string()
     } else {
         "unavailable".to_string()
     };
@@ -895,17 +890,23 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let ra_diagnostics_status = if let Some(diag_ext) = ra_diag_res {
         ra_diagnostics_timed_out = diag_ext.timed_out;
         ra_diagnostics_indexed = diag_ext.diagnostics.len();
+        if !targets_failed.is_empty() {
+            ra_sample_diagnostics =
+                parseltongue_v2_rustc_adapter::sample_workspace_diagnostic_messages(
+                    &diag_ext.diagnostics,
+                );
+        }
         store.set_ra_diagnostics(diag_ext.diagnostics);
         if ra_diagnostics_timed_out {
             "timed_out".to_string()
         } else {
-            "ok".to_string()
+            ra_coverage.to_string()
         }
     } else {
         "unavailable".to_string()
     };
 
-    let rustc_diagnostics_indexed = if !targets_failed.is_empty() || targets_ra_overlay > 0 {
+    let rustc_diagnostics_indexed = if !targets_failed.is_empty() {
         let rustc_diags =
             collector.collect_rustc_json_diagnostics(&effective_features, &packages, all_features);
         let count = rustc_diags.len();
@@ -926,27 +927,14 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         Vec::new()
     };
 
-    // Compute truthful inactive_code_files (exclude active shards and tests/benches/examples/build.rs)
+    let feature_coverage = collector.feature_coverage_json(&target_coverage, &all_discovered);
     let rs_files = collect_workspace_rs_files(&workspace_root).unwrap_or_default();
-    let mut edge_counts_by_file: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
-    for edge in store.all_edges() {
-        *edge_counts_by_file
-            .entry(edge.span.relative_file_path.clone())
-            .or_insert(0) += 1;
-    }
-    let mut inactive_code_files: Vec<String> = rs_files
-        .into_iter()
-        .filter(|file_path| {
-            !is_non_target_source_path(file_path)
-                && edge_counts_by_file.get(file_path).copied().unwrap_or(0) == 0
-                && !std::fs::read_to_string(workspace_root.join(file_path))
-                    .map(|src| is_pure_reexport_barrel_file(&src))
-                    .unwrap_or(false)
-        })
-        .collect();
-    inactive_code_files.sort();
-    inactive_code_files.dedup();
+    let inactive_code_files = collector.inactive_member_files(
+        rs_files
+            .into_iter()
+            .filter(|path| !is_non_target_source_path(path)),
+        &feature_coverage,
+    );
     let inactive_code_files_json =
         serde_json::to_string(&inactive_code_files).unwrap_or_else(|_| "[]".to_string());
 
@@ -975,13 +963,25 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     }
 
     let now_ms = current_epoch_ms();
-    let snapshot_freshness = if targets_succeeded > 0 || targets_ra_overlay > 0 {
-        SnapshotFreshnessState::Current
-    } else if targets_prior_preserved > 0 {
-        SnapshotFreshnessState::Stale
-    } else {
-        SnapshotFreshnessState::Unavailable
+    let coverage = store.query_build_coverage_summary().unwrap_or_default();
+    let targets_prior_preserved = coverage
+        .iter()
+        .filter(|row| row.evidence_source == EvidenceProvenanceKind::PriorBuildSnapshot)
+        .count();
+    let rustc_status = match (targets_succeeded, targets_failed.is_empty()) {
+        (0, false) => "failed",
+        (0, true) => "unavailable",
+        (_, false) => "partial",
+        (_, true) => "ok",
     };
+    let snapshot_freshness =
+        if targets_succeeded > 0 && targets_failed.is_empty() && targets_prior_preserved == 0 {
+            SnapshotFreshnessState::Current
+        } else if targets_prior_preserved > 0 || targets_succeeded > 0 || targets_ra_overlay > 0 {
+            SnapshotFreshnessState::Stale
+        } else {
+            SnapshotFreshnessState::Unavailable
+        };
     let should_persist = targets_succeeded > 0
         || targets_ra_overlay > 0
         || targets_prior_preserved > 0
@@ -991,42 +991,33 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         .ok()
         .or(live_stamp);
     let post_manifest_mtime_ns = compute_manifest_max_mtime_ns(&workspace_root);
-    if let Some(stamp) = post_stamp {
-        if snapshot_freshness == SnapshotFreshnessState::Current
-            || (should_persist && targets_prior_preserved == 0)
-        {
-            store.upsert_index_metadata_record(V2IndexMetadataRecord {
-                features_csv: features_csv.clone(),
-                file_stamp: stamp,
-                rustc_version,
-                git_rev: read_optional_git_revision(&workspace_root),
-                index_attempt_id: format!("attempt-{now_ms}"),
-                indexed_at_epoch_ms: now_ms,
-                cbm_indexed,
-                freshness: snapshot_freshness,
-                available_features_json: serde_json::to_string(&available_features)
-                    .unwrap_or_else(|_| "[]".to_string()),
-                indexed_packages_csv: indexed_packages_csv.clone(),
-                cbm_project_name: if cbm_indexed {
-                    Some(derive_cbm_project_name(&workspace_root))
-                } else {
-                    None
-                },
-                ra_lsif_status: ra_lsif_status.clone(),
-                ra_diagnostics_status: ra_diagnostics_status.clone(),
-                manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
-                inactive_code_files_json: inactive_code_files_json.clone(),
-                target_coverage_json:
-                    parseltongue_v2_rustc_adapter::target_coverage_entries_to_json(
-                        &target_coverage,
-                    ),
-                effective_features_json: serde_json::to_string(&effective_features)
-                    .unwrap_or_else(|_| "[]".to_string()),
-                include_tests,
-            });
-        } else if targets_prior_preserved > 0 {
-            store.mark_index_metadata_stale(&features_csv);
-        }
+    if should_persist && let Some(stamp) = post_stamp {
+        store.upsert_index_metadata_record(V2IndexMetadataRecord {
+            features_csv: features_csv.clone(),
+            file_stamp: stamp,
+            rustc_version,
+            git_rev: read_optional_git_revision(&workspace_root),
+            index_attempt_id: format!("attempt-{now_ms}"),
+            indexed_at_epoch_ms: now_ms,
+            cbm_indexed,
+            freshness: snapshot_freshness,
+            available_features_json: serde_json::to_string(&available_features)
+                .unwrap_or_else(|_| "[]".to_string()),
+            indexed_packages_csv: indexed_packages_csv.clone(),
+            cbm_project_name: if cbm_indexed {
+                Some(derive_cbm_project_name(&workspace_root))
+            } else {
+                None
+            },
+            ra_lsif_status: ra_lsif_status.clone(),
+            ra_diagnostics_status: ra_diagnostics_status.clone(),
+            manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
+            inactive_code_files_json: inactive_code_files_json.clone(),
+            target_coverage_json: feature_coverage,
+            effective_features_json: serde_json::to_string(&effective_features)
+                .unwrap_or_else(|_| "[]".to_string()),
+            include_tests,
+        });
     }
 
     if should_persist && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path) {
@@ -1042,7 +1033,6 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     } else {
         "unavailable"
     };
-    let coverage = store.query_build_coverage_summary().unwrap_or_default();
     let build_coverage_json: Vec<Value> = coverage
         .iter()
         .map(|c| {
@@ -1075,6 +1065,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         "cbm_error": cbm_error,
         "targets_discovered": targets.len(),
         "targets_skipped": targets_skipped,
+        "rustc_status": rustc_status,
         "targets_succeeded": targets_succeeded,
         "targets_ra_overlay": targets_ra_overlay,
         "targets_prior_preserved": targets_prior_preserved,
@@ -1091,7 +1082,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         "ra_diagnostics_indexed": ra_diagnostics_indexed,
         "ra_diagnostics_timed_out": ra_diagnostics_timed_out,
         "ra_fallback_error": ra_fallback_error,
-        "ra_diagnostics_count": ra_diagnostics_count,
+        "ra_diagnostics_count": ra_diagnostics_indexed,
         "ra_sample_diagnostics": ra_sample_diagnostics,
         "build_coverage": build_coverage_json,
         "elapsed_ms": elapsed_ms,
@@ -1195,7 +1186,20 @@ impl HintFlags {
 fn take_flag_value<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
     args.get(idx + 1)
         .map(String::as_str)
+        .filter(|value| !value.starts_with("--"))
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn normalize_workspace_file_filter(opts: &mut V2QueryOptions, dir: &Path) {
+    let Some(file) = opts.file_filter.as_deref().map(Path::new) else {
+        return;
+    };
+    if file.is_absolute()
+        && let Ok(root) = dir.canonicalize()
+        && let Ok(relative) = file.strip_prefix(root)
+    {
+        opts.file_filter = Some(relative.to_string_lossy().into_owned());
+    }
 }
 
 fn parse_count_flag(value: &str, flag: &str) -> Result<usize, String> {
@@ -1219,6 +1223,31 @@ fn is_file_like_query(query: &str) -> bool {
     query.ends_with(".rs") || query.contains('/')
 }
 
+/// Reserve the newline and prefer query evidence over optional guidance.
+fn fit_final_inspect_response(payload: &mut Value) {
+    let Some(limit) = payload
+        .pointer("/byte_budget/max_bytes")
+        .and_then(Value::as_u64)
+    else {
+        return;
+    };
+    if limit == 0 || payload.to_string().len() < limit as usize {
+        return;
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        for key in ["example_queries", "agent_sop", "sop_reminder"] {
+            obj.remove(key);
+        }
+    }
+    payload["byte_budget"]["trimmed"] = json!(true);
+    if payload.to_string().len() >= limit as usize {
+        *payload = json!({"byte_budget":{"max_bytes":limit,"trimmed":true}});
+        if payload.to_string().len() >= limit as usize {
+            *payload = json!({});
+        }
+    }
+}
+
 /// Attach guidance when the hints policy asks for it, add live freshness, and print the response.
 fn emit_query_response(
     mut payload: Value,
@@ -1233,7 +1262,12 @@ fn emit_query_response(
         payload["freshness"] = Value::from(compute_live_freshness_label(dir, db_path));
     }
     if payload.is_object() && should_emit_query_guidance(hints, result_is_empty) {
-        let (avail, inactive) = load_snapshot_guidance_context(db_path);
+        // Workspace feature names alone are not evidence about a missing symbol.
+        let (avail, inactive) = if result_is_empty {
+            (Vec::new(), Vec::new())
+        } else {
+            load_snapshot_guidance_context(db_path)
+        };
         attach_cli_guidance(
             &mut payload,
             false,
@@ -1244,6 +1278,7 @@ fn emit_query_response(
             file_hint,
         );
     }
+    fit_final_inspect_response(&mut payload);
     write_json_response(payload);
     ExitCode::SUCCESS
 }
@@ -1499,9 +1534,11 @@ fn parse_focused_verb_args(
     if spec.verb == FocusedVerb::Cfg && query.is_none() && opts.feature_filter.is_none() {
         return Err("missing SYMBOL_OR_FILE or --feature NAME for cfg".to_string());
     }
+    let dir = PathBuf::from(dir.unwrap_or("."));
+    normalize_workspace_file_filter(&mut opts, &dir);
     Ok(ParsedFocusedQuery {
         query: query.map(str::to_string),
-        dir: PathBuf::from(dir.unwrap_or(".")),
+        dir,
         opts,
         hints,
         line_hint,
@@ -1694,6 +1731,7 @@ const INSPECT_USAGE: &str = "parseltongue inspect <SYMBOL_OR_FILE> [--file PATH]
 
 fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
     let mut opts = V2QueryOptions::default();
+    let mut explicit_limit = None;
     let mut hint_flags = HintFlags::default();
     let mut workspace_only_flag = false;
     let mut positionals: Vec<&str> = Vec::new();
@@ -1713,7 +1751,7 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
                 match arg {
                     "--file" => opts.file_filter = Some(value.to_string()),
                     "--sections" => opts.sections = Some(parse_inspect_sections(value)?),
-                    "--limit" => opts.limit = parse_count_flag(value, arg)?,
+                    "--limit" => explicit_limit = Some(parse_count_flag(value, arg)?),
                     _ => opts.max_bytes = parse_count_flag(value, arg)?,
                 }
                 i += 1;
@@ -1729,6 +1767,13 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
         return Err("--workspace-only and --include-deps are mutually exclusive".to_string());
     }
     let hints = hint_flags.resolve()?;
+    opts.limit = explicit_limit.unwrap_or(if opts.full { 0 } else { opts.limit });
+    if matches!(opts.max_bytes, 1 | 2) {
+        return Err(
+            "--max-bytes must allow at least 3 bytes for JSON and newline, or 0 for unlimited"
+                .into(),
+        );
+    }
     let (query, dir) = match positionals.as_slice() {
         [] => return Err("missing symbol or file for inspect".to_string()),
         [query] => (*query, "."),
@@ -1737,6 +1782,7 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
             return Err(format!("unexpected extra argument for inspect: {extra}"));
         }
     };
+    normalize_workspace_file_filter(&mut opts, Path::new(dir));
     Ok(ParsedFocusedQuery {
         query: Some(query.to_string()),
         dir: PathBuf::from(dir),
@@ -1758,6 +1804,11 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
     let db_path = default_db_path(dir);
     let query = parsed.query.as_deref().unwrap_or_default();
     match execute_unified_symbol_inspect_with_options(&db_path, dir, query, &parsed.opts) {
+        // The adapter emits {} when even the budget marker would exceed the cap.
+        Ok(card) if card.as_object().is_some_and(|obj| obj.is_empty()) => {
+            write_json_response(card);
+            ExitCode::SUCCESS
+        }
         Ok(card) => {
             let result_is_empty = !INSPECT_SECTION_KEYS
                 .iter()

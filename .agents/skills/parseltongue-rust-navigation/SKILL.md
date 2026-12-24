@@ -3,7 +3,7 @@ name: parseltongue-rust-navigation
 description: Use Parseltongue v2 with rustc THIR/MIR, rust-analyzer, and Codebase Memory to investigate Rust callers, trait impls, feature-gated modules, and Level-2 MIR hazards.
 ---
 
-# Parseltongue v2.1.4 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
+# Parseltongue v2.1.5 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
 
 Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact workflow to locate the root cause fast, edit accurately, and verify with targeted tests. Install this SOP as an agent skill anytime with `parseltongue sop --install [--repo | --global]`.
 
@@ -23,7 +23,7 @@ Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact wor
 | `v2_index_metadata` | Per `features_csv` (`""` for default) | `features_csv`, `available_features_json`, `inactive_code_files_json`, `cbm_project_name`, `freshness` |
 
 **Boundary rule:** CBM data lives in CBM's own store (`cbm_project_name`), not DuckDB. Query DuckDB with the focused verbs, `inspect`, or `sql`, and CBM with `cbm`.
-**Schema rule:** never guess columns — `parseltongue schema --json .` returns tables, views, columns, and enum values as JSON (`parseltongue schema .` prints the same as a text card).
+Use `parseltongue schema --json .` for tables, views, columns, and enum values. The text card summarizes tables.
 **Hybrid rule:** Parseltongue **augments** literal `grep` / `ripgrep` rather than replacing it — use `grep` for exact literal strings/error messages, and use Parseltongue for compiler-resolved calls, trait dispatch, inherited default methods, macro-expanded impls, `#[cfg]` feature shards, and Level-2 MIR hazards (`Drop`, `MutexGuard`, `?`, `dyn` vtables).
 
 ---
@@ -49,7 +49,7 @@ Pick the verb that matches the question. Each returns **one section** as JSON wi
 | What does it call? | `parseltongue callees <SYMBOL> [--file PATH] [--internal-only] [--limit N] .` |
 | Which impls exist for this trait or type? | `parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [--limit N] [--full] .` |
 | Hidden control flow (`?`, `Drop`, lock guards, `dyn` vtables, slices, panics)? | `parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try\|drop\|guard\|vtable\|slice\|panic] [--limit N] [--full] .` |
-| Is this code compiled under the indexed features? | `parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] [--feature F] .` |
+| Is this code compiled under the indexed features? | `parseltongue cfg [SYMBOL_OR_FILE] [--file PATH] [--feature F] [--limit N] .` |
 | What do `rustc` / rust-analyzer report? | `parseltongue diag [FILE] [--severity error\|warning\|weak_warning\|hint] [--include-inactive] [--limit N] .` |
 | Where is it referenced (non-call uses included)? | `parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
 | What is in this file? | `parseltongue outline <FILE> [--limit N] .` (symbols and line spans only, zero call edges) |
@@ -61,8 +61,10 @@ Pick the verb that matches the question. Each returns **one section** as JSON wi
 Use the bounded summary card when you need several sections at once:
 
 `parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag] [--limit N] [--max-bytes N] [--include-deps] [--full] .`
-- `--limit` is per section (default `5`, `0` = unbounded); `--max-bytes` caps the whole card (default `8192`) by trimming whole low-priority sections, so stdout is always valid JSON.
-- `--workspace-only` is the default; `--include-deps` adds dependency rows; `--full` lifts the per-section caps.
+- `--limit` applies per section (default `5`, `0` = unbounded). `--full` lifts the implicit limit. Explicit row and byte limits still apply.
+- `--max-bytes` caps final UTF-8 JSON including guidance and newline (default `8192`, `0` = unbounded). Small budgets may return only a trim marker or `{}`. Budgets of 1 or 2 bytes produce a usage error.
+- `--workspace-only` is the default. `--include-deps` adds dependency rows. For scoped callers, `--file` selects a definition and allows callers in other files. Check `file_scope.mode` for fallback to edge location.
+- A live guard at a control-flow join means at least one incoming path can hold it. The analysis includes owned arguments and suspended coroutine fields. Array-to-slice coercions are `slice_unsize` even when elements contain trait objects.
 - A file query (`*.rs` or a path containing `/`) returns the outline plus counts and diagnostics; add `--sections calls` to see its call edges.
 - The card covers definitions, span-resolved `trait` / `inherent` / `macro_expanded` impls (including zero-call derives) + `inherited_default_methods`, incoming/outgoing calls resolved by narrowest impl span, Level-2 MIR hazards (`implicit_try`, `implicit_drop`, `unwind_cleanup`, `live_guard_at_call`, `vtable_unsize`), `#[cfg]` status, and unified `rustc` + `rust_analyzer` diagnostics.
 
@@ -115,7 +117,7 @@ parseltongue callers <SYMBOL> [--file PATH] [--limit N] [--hints] [WORKSPACE]
 parseltongue callees <SYMBOL> [--file PATH] [--internal-only] [--limit N] [--hints] [WORKSPACE]
 parseltongue impls <TRAIT_OR_TYPE> [--file PATH] [--limit N] [--full] [--hints] [WORKSPACE]
 parseltongue hazards <SYMBOL_OR_FILE> [--file PATH] [--kind try|drop|guard|vtable|slice|panic] [--limit N] [--full] [--hints] [WORKSPACE]
-parseltongue cfg <SYMBOL_OR_FILE> [--file PATH] [--feature F] [--hints] [WORKSPACE]
+parseltongue cfg [SYMBOL_OR_FILE] [--file PATH] [--feature F] [--limit N] [--hints] [WORKSPACE]
 parseltongue diag [FILE] [--severity error|warning|weak_warning|hint] [--include-inactive] [--limit N] [--hints] [WORKSPACE]
 parseltongue refs <SYMBOL> [--file PATH] [--include-deps] [--limit N] [--hints] [WORKSPACE]
 parseltongue outline <FILE> [--limit N] [--hints] [WORKSPACE]

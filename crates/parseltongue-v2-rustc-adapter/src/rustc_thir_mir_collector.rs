@@ -1,7 +1,7 @@
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, EvidenceProvenanceKind, RustcTargetKind, SemanticRelationKind,
     V2RaDiagnosticRecord, V2RaDiagnosticSeverity, V2SemanticEdgeRecord, V2SourceSpanRange,
-    classify_drop_significance, is_guard_type_name,
+    classify_drop_significance,
 };
 use parseltongue_table_store_traits::V2StoreQueryError;
 use std::collections::{BTreeSet, HashMap};
@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod guard_flow;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RustcBuildTargetSpec {
@@ -255,6 +257,7 @@ pub struct RustcThirMirCollector {
     pub workspace_root: PathBuf,
     pub cargo_target_dir: PathBuf,
     dump_cache: Arc<Mutex<DumpCacheMap>>,
+    compiled_sources: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
     metadata_cache: Arc<OnceLock<Result<serde_json::Value, V2StoreQueryError>>>,
     metadata_calls: Arc<AtomicUsize>,
     source_lines_cache: Arc<CachedSourceLines>,
@@ -266,6 +269,7 @@ impl RustcThirMirCollector {
             workspace_root: workspace_root.as_ref().to_path_buf(),
             cargo_target_dir: cargo_target_dir.as_ref().to_path_buf(),
             dump_cache: Arc::new(Mutex::new(HashMap::new())),
+            compiled_sources: Arc::default(),
             metadata_cache: Arc::new(OnceLock::new()),
             metadata_calls: Arc::new(AtomicUsize::new(0)),
             source_lines_cache: Arc::new(OnceLock::new()),
@@ -312,8 +316,26 @@ impl RustcThirMirCollector {
             return Ok(cached.clone());
         }
 
-        let thir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=thir-flat"])?;
+        // rustc dep-info includes zero-call modules, even if no THIR edge mentions them.
+        let depfile = tempfile::NamedTempFile::new().map_err(|e| {
+            V2StoreQueryError::ProducerCommandFailure {
+                detail: format!("cannot create rustc dependency file: {e}"),
+            }
+        })?;
+        let dep_flag = format!("--emit=dep-info={}", depfile.path().display());
+        let thir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=thir-flat", &dep_flag])?;
         let mir = self.run_cargo_rustc_dump(spec, &["-Zunpretty=mir", "-Zmir-include-spans"])?;
+        if let Ok(contents) = std::fs::read_to_string(depfile.path())
+            && let Ok(mut cache) = self.compiled_sources.lock()
+        {
+            let files = contents
+                .lines()
+                .filter_map(|line| line.strip_suffix(':'))
+                .filter(|path| path.ends_with(".rs"))
+                .map(|path| path.replace("\\ ", " ").replace('\\', "/"))
+                .collect();
+            cache.insert(spec.build_config_label.clone(), files);
+        }
         if let Ok(mut guard) = self.dump_cache.lock() {
             guard.insert(key, (thir.clone(), mir.clone()));
         }
@@ -402,7 +424,7 @@ impl RustcThirMirCollector {
         })
     }
 
-    fn load_workspace_metadata(&self) -> Result<serde_json::Value, V2StoreQueryError> {
+    pub(crate) fn load_workspace_metadata(&self) -> Result<serde_json::Value, V2StoreQueryError> {
         self.metadata_cache
             .get_or_init(|| {
                 self.metadata_calls.fetch_add(1, Ordering::Relaxed);
@@ -515,6 +537,64 @@ impl RustcThirMirCollector {
             }
         }
         pkg_name.to_string()
+    }
+
+    pub fn validate_workspace_features(
+        &self,
+        features: &[String],
+        packages: &[String],
+    ) -> Result<(), V2StoreQueryError> {
+        if features.is_empty() {
+            return Ok(());
+        }
+        let meta = self.load_workspace_metadata()?;
+        let members: Vec<_> = meta["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pkg| Some((pkg["name"].as_str()?, pkg["features"].as_object()?)))
+            .filter(|(name, _)| packages.is_empty() || packages.iter().any(|pkg| pkg == name))
+            .collect();
+        for feature in features {
+            if !members.iter().any(|(name, declared)| {
+                local_feature_name(name, feature).is_some_and(|f| declared.contains_key(f))
+            }) {
+                return Err(V2StoreQueryError::InvalidRequest {
+                    detail: format!("unknown feature '{feature}' for selected workspace packages"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Save the per-target closure and rustc file evidence alongside existing coverage
+    /// so two shards of a package are never conflated when querying the snapshot.
+    pub fn feature_coverage_json(
+        &self,
+        coverage: &[V2TargetCoverageEntry],
+        targets: &[RustcDiscoveredTarget],
+    ) -> String {
+        let Ok(cache) = self.compiled_sources.lock() else {
+            return target_coverage_entries_to_json(coverage);
+        };
+        let mut rows = Vec::new();
+        for entry in coverage {
+            let mut row = entry.to_json_value();
+            if let Some(target) = targets
+                .iter()
+                .find(|t| t.spec.build_config_label == entry.build_config_key)
+            {
+                row["enabled_features"] = serde_json::json!(target.enabled_features);
+            }
+            if let Some(files) = cache
+                .get(&entry.build_config_key)
+                .filter(|files| !files.is_empty())
+            {
+                row["compiled_files"] = serde_json::json!(files);
+            }
+            rows.push(row);
+        }
+        serde_json::Value::Array(rows).to_string()
     }
 
     /// Discover all non-default optional Cargo features across workspace packages.
@@ -701,11 +781,7 @@ impl RustcThirMirCollector {
                     continue;
                 };
                 let declared_features = extract_package_feature_map(pkg);
-                let pkg_features: Vec<String> = features
-                    .iter()
-                    .filter(|f| declared_features.contains_key(f.as_str()))
-                    .cloned()
-                    .collect();
+                let pkg_features = package_features(pkg_name, &declared_features, features);
                 let effective_enabled =
                     expand_effective_features(&declared_features, &pkg_features);
                 let feat_prefix = if pkg_features.is_empty() {
@@ -784,6 +860,58 @@ impl RustcThirMirCollector {
         Ok(WorkspaceTargetDiscovery { targets, skipped })
     }
 
+    // A feature on one workspace member may enable a dependency's feature.
+    // Resolve once across the selection before compiling targets one at a time.
+    fn resolved_member_features(
+        &self,
+        features: &[String],
+        packages: &[String],
+    ) -> HashMap<String, BTreeSet<String>> {
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "tree",
+            "--offline",
+            "--depth",
+            "0",
+            "--edges",
+            "normal",
+            "--format",
+            "{p}|{f}",
+            "--manifest-path",
+        ])
+        .arg(self.workspace_root.join("Cargo.toml"));
+        if packages.is_empty() {
+            cmd.arg("--workspace");
+        } else {
+            for package in packages {
+                cmd.arg("-p").arg(package);
+            }
+        }
+        if !features.is_empty() {
+            cmd.arg("--features").arg(features.join(","));
+        }
+        let Ok(output) = cmd.output() else {
+            return HashMap::new();
+        };
+        if !output.status.success() {
+            return HashMap::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (package, list) = line.rsplit_once('|')?;
+                let name = package.split_whitespace().next()?;
+                Some((
+                    name.to_string(),
+                    list.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
     /// Discover EVERY Cargo target (`Lib`, `ProcMacro`, `Bin`, `LibTest`, `Test`,
     /// `Bench`, `Example`) for the workspace root this collector was built with
     /// (`REQ-RUST-254.1 A`). Nothing is filtered by `required-features` here;
@@ -799,6 +927,14 @@ impl RustcThirMirCollector {
     ) -> Result<Vec<RustcDiscoveredTarget>, V2StoreQueryError> {
         let meta = self.load_workspace_metadata()?;
         let mut out = Vec::new();
+        let resolved = if meta["packages"]
+            .as_array()
+            .is_some_and(|pkgs| pkgs.len() > 1)
+        {
+            self.resolved_member_features(features, package_filter)
+        } else {
+            HashMap::new()
+        };
         let packages = meta
             .get("packages")
             .and_then(serde_json::Value::as_array)
@@ -812,11 +948,17 @@ impl RustcThirMirCollector {
                 continue;
             }
             let declared_features = extract_package_feature_map(pkg);
-            let pkg_features: Vec<String> = features
-                .iter()
-                .filter(|f| declared_features.contains_key(f.as_str()))
-                .cloned()
-                .collect();
+            let mut pkg_features = package_features(pkg_name, &declared_features, features);
+            if let Some(unified) = resolved.get(pkg_name) {
+                let local = expand_effective_features(&declared_features, &pkg_features);
+                pkg_features.extend(
+                    unified
+                        .difference(&local)
+                        .filter(|name| declared_features.contains_key(*name))
+                        .cloned(),
+                );
+                pkg_features.sort();
+            }
             let enabled_features: Vec<String> =
                 expand_effective_features(&declared_features, &pkg_features)
                     .into_iter()
@@ -916,6 +1058,64 @@ impl RustcThirMirCollector {
             .map_or(0, Vec::len))
     }
 
+    /// LSIF covers the whole workspace. Attribute each call to the nearest
+    /// Cargo package and skip entry points outside the failed target set.
+    pub fn group_failed_overlay_calls(
+        &self,
+        edges: Vec<V2SemanticEdgeRecord>,
+        coverage: &[V2TargetCoverageEntry],
+    ) -> Result<HashMap<String, Vec<V2SemanticEdgeRecord>>, V2StoreQueryError> {
+        let meta = self.load_workspace_metadata()?;
+        let root = self
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let mut packages = HashMap::new();
+        let mut entry_points = HashMap::new();
+        for pkg in meta["packages"].as_array().into_iter().flatten() {
+            let (Some(name), Some(manifest)) =
+                (pkg["name"].as_str(), pkg["manifest_path"].as_str())
+            else {
+                continue;
+            };
+            if let Some(dir) = Path::new(manifest).parent() {
+                packages.insert(dir, name);
+            }
+            for target in pkg["targets"].as_array().into_iter().flatten() {
+                let (Some(path), Some(kind), Some(target_name)) = (
+                    target["src_path"].as_str(),
+                    target["kind"][0].as_str(),
+                    target["name"].as_str(),
+                ) else {
+                    continue;
+                };
+                let failed = coverage.iter().any(|entry| {
+                    entry.package == name
+                        && entry.status == TARGET_STATUS_FAILED
+                        && match kind {
+                            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" => {
+                                matches!(entry.kind.as_str(), "lib" | "lib-test")
+                            }
+                            "proc-macro" => entry.kind == kind,
+                            _ => entry.kind == kind && entry.name == target_name,
+                        }
+                });
+                entry_points.insert(Path::new(path), failed);
+            }
+        }
+        let mut grouped = HashMap::<String, Vec<_>>::new();
+        for edge in edges {
+            let path = root.join(&edge.span.relative_file_path);
+            if entry_points.get(path.as_path()) == Some(&false) {
+                continue;
+            }
+            if let Some(pkg) = path.ancestors().find_map(|dir| packages.get(dir)) {
+                grouped.entry((*pkg).to_owned()).or_default().push(edge);
+            }
+        }
+        Ok(grouped)
+    }
+
     pub fn discover_workspace_targets(
         &self,
         features: &[String],
@@ -961,7 +1161,13 @@ impl RustcThirMirCollector {
         let src_lines = self.load_source_lines()?;
         let mut rows = Vec::new();
         for spec in targets {
-            let (_, mir) = self.collect_thir_and_mir(spec)?;
+            let (thir, mir) = self.collect_thir_and_mir(spec)?;
+            rows.extend(parse_mir_panic_facts(
+                &mir,
+                &thir,
+                &spec.build_config_label,
+                &src_lines,
+            )?);
             rows.extend(parse_mir_lifecycle_facts(
                 &mir,
                 &spec.build_config_label,
@@ -972,7 +1178,29 @@ impl RustcThirMirCollector {
     }
 }
 
-fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<String>> {
+fn local_feature_name<'a>(package: &str, requested: &'a str) -> Option<&'a str> {
+    match requested.split_once('/') {
+        Some((name, feature)) => (name == package).then_some(feature),
+        None => Some(requested),
+    }
+}
+
+pub(crate) fn package_features(
+    package: &str,
+    declared: &HashMap<String, Vec<String>>,
+    requested: &[String],
+) -> Vec<String> {
+    requested
+        .iter()
+        .filter_map(|s| local_feature_name(package, s))
+        .filter(|s| declared.contains_key(*s))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<String>> {
     pkg.get("features")
         .and_then(serde_json::Value::as_object)
         .map(|obj| {
@@ -992,7 +1220,7 @@ fn extract_package_feature_map(pkg: &serde_json::Value) -> HashMap<String, Vec<S
         .unwrap_or_default()
 }
 
-fn expand_effective_features(
+pub(crate) fn expand_effective_features(
     declared: &HashMap<String, Vec<String>>,
     requested: &[String],
 ) -> BTreeSet<String> {
@@ -1155,6 +1383,17 @@ fn parse_span_coords(raw: &str) -> Option<(String, [u32; 4], Option<u32>)> {
     ))
 }
 
+// FnDef's first substitution is Self for trait methods. Keep it separate
+// from the DefId so call identity and ranking still use the declared path.
+fn trait_self_substitution(block: &[&str], target: &str) -> Option<String> {
+    if block.get(2)?.trim() != "Binder {" || block.get(3)?.trim() != "value: [" {
+        return None;
+    }
+    parseltongue_core_row_types::extract_trait_from_callee_target(target)?;
+    let ty = block.get(4)?.trim().strip_suffix(',')?;
+    (!ty.is_empty() && ty != "]").then(|| ty.to_string())
+}
+
 fn parse_thir_calls(
     raw_thir: &str,
     build_config: &str,
@@ -1243,6 +1482,7 @@ fn parse_thir_calls(
 
             let detail_label = is_sysroot_macro_path(&span.relative_file_path)
                 .then(|| "sysroot_macro".to_string());
+            let secondary_type = trait_self_substitution(block, &target);
             rows.push(V2SemanticEdgeRecord {
                 build_config: BuildConfigIdentityKey(build_config.to_string()),
                 relation,
@@ -1253,7 +1493,7 @@ fn parse_thir_calls(
                 from_hir_call: Some(hir),
                 syntax_context: syntax_ctx,
                 detail_label,
-                secondary_type: None,
+                secondary_type,
                 basic_block: None,
                 local_slot: None,
                 guard_types: Vec::new(),
@@ -1368,6 +1608,8 @@ fn collect_mir_local_types(body_lines: &[&str]) -> HashMap<String, String> {
 /// True only for a real trait-object coercion target (`&dyn Trait`,
 /// `Box<dyn Trait + Send>`, `dyn(...)`), which is what installs a vtable.
 fn is_trait_object_unsize_target(target_type: &str) -> bool {
+    // A dyn inside a slice element does not supply the outer pointer metadata.
+    let target_type = target_type.split('[').next().unwrap_or_default();
     ["dyn ", "dyn+", "dyn("].iter().any(|marker| {
         target_type.match_indices(marker).any(|(pos, _)| {
             target_type[..pos]
@@ -1476,6 +1718,134 @@ fn parse_mir_implicit_try(
     rows
 }
 
+// rustc places panic_fmt itself in library/core/src/panic.rs. Its message
+// operand retains the workspace span. Empty panic!() only has the return place.
+fn panic_macro_invocation_span(
+    preceding: &[&str],
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Option<V2SourceSpanRange> {
+    let (file, start, _) = preceding
+        .iter()
+        .find_map(|line| parse_span_coords(line.split_once("// return place in scope 0 at ")?.1))?;
+    let source = src_lines.get(&file)?;
+    let operand = preceding
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let raw = line
+                .split_once("// + span: ")
+                .or_else(|| line.split_once(" at "))?
+                .1;
+            let (path, coords, _) = parse_span_coords(raw)?;
+            (path == file && coords[0] >= start[0]).then_some(coords)
+        })
+        .unwrap_or(start);
+    let (first, last) = (start[0] as usize, operand[0] as usize);
+    let find = |line: usize| {
+        let text = source.get(line.checked_sub(1)?)?;
+        let prefix = text.split("//").next()?;
+        let offset = prefix
+            .rmatch_indices("panic!")
+            .find(|(offset, _)| {
+                let col = prefix[..*offset].chars().count() as u32 + 1;
+                (line != last || operand == start || col <= operand[1])
+                    && (line != first || col >= start[1])
+            })?
+            .0;
+        let col = prefix[..offset].chars().count() as u32 + 1;
+        Some(normalize_span(
+            &file,
+            [line as u32, col, line as u32, col + 6],
+            src_lines,
+        ))
+    };
+    if let Some(span) = (first..=last).rev().find_map(find) {
+        return Some(span);
+    }
+    // No message operand (panic!()). Stop at the end of the function.
+    for line in last + 1..=source.len() {
+        if let Some(span) = find(line) {
+            return Some(span);
+        }
+        if source[line - 1].trim_start().starts_with('}') {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_mir_panic_facts(
+    mir: &str,
+    thir: &str,
+    build_config: &str,
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+    use parseltongue_core_row_types::{is_panic_or_abort_target, mir_panic_target};
+    let mut rows = Vec::new();
+    let mut identities = None;
+    for (owner, body) in split_mir_bodies(mir) {
+        for (index, line) in body.iter().enumerate() {
+            let Some(target) = mir_panic_target(line) else {
+                continue;
+            };
+            let Some((file, coords)) = extract_mir_span_comment(line) else {
+                continue;
+            };
+            let span = if is_workspace_source_path(&file, src_lines) {
+                normalize_span(&file, coords, src_lines)
+            } else if is_sysroot_macro_path(&file) {
+                let Some(span) = panic_macro_invocation_span(&body[..index], src_lines) else {
+                    continue;
+                };
+                span
+            } else {
+                continue;
+            };
+            // Short MIR paths can name a local struct called Option or Result.
+            // Confirm only those identities against the compiler DefId at this span.
+            let target = if target.starts_with("Option::<") || target.starts_with("Result::<") {
+                if identities.is_none() {
+                    identities = Some(
+                        parse_thir_calls(thir, build_config, src_lines)?
+                            .into_iter()
+                            .filter(|row| is_panic_or_abort_target(&row.target))
+                            .map(|row| {
+                                (
+                                    (row.span.relative_file_path, row.span.line_columns),
+                                    row.target,
+                                )
+                            })
+                            .collect::<HashMap<_, _>>(),
+                    );
+                }
+                let Some(name) = identities.as_ref().and_then(|map| map.get(&(file, coords)))
+                else {
+                    continue;
+                };
+                name.clone()
+            } else {
+                target.to_string()
+            };
+            rows.push(V2SemanticEdgeRecord {
+                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                relation: SemanticRelationKind::PanicAbort,
+                owner: owner.clone(),
+                target,
+                span,
+                evidence_source: EvidenceProvenanceKind::RustcMir,
+                from_hir_call: None,
+                syntax_context: None,
+                detail_label: None,
+                secondary_type: None,
+                basic_block: None,
+                local_slot: None,
+                guard_types: Vec::new(),
+            });
+        }
+    }
+    Ok(rows)
+}
+
 pub fn parse_mir_lifecycle_facts(
     mir: &str,
     build_config: &str,
@@ -1485,20 +1855,7 @@ pub fn parse_mir_lifecycle_facts(
     for (owner, body_lines) in split_mir_bodies(mir) {
         let locals_map = collect_mir_local_types(&body_lines);
 
-        let guard_locals: BTreeSet<String> = locals_map
-            .iter()
-            .filter(|(_, ty)| is_guard_type_name(ty))
-            .map(|(loc, _)| loc.clone())
-            .collect();
-        let sorted_guard_types: Vec<String> = guard_locals
-            .iter()
-            .filter_map(|g| locals_map.get(g).cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        let mut guard_live = false;
-        let mut guard_released = false;
+        let guard_calls = guard_flow::analyze(&body_lines, &locals_map);
         let mut i = 0usize;
 
         while i < body_lines.len() {
@@ -1518,21 +1875,24 @@ pub fn parse_mir_lifecycle_facts(
                     end += 1;
                 }
 
-                for &raw_line in &body_lines[start..end] {
+                for (offset, &raw_line) in body_lines[start..end].iter().enumerate() {
                     let trimmed = raw_line.trim();
                     let span_pair = extract_mir_span_comment(trimmed);
 
-                    if let Some(after_drop) = trimmed.strip_prefix("drop(_")
-                        && let Some((digits, _)) = after_drop.split_once(')')
-                        && digits.chars().all(|c| c.is_ascii_digit())
+                    if let Some(place) = guard_flow::drop_place(trimmed)
+                        && (place.starts_with('_')
+                            || guard_flow::projected_guard_type(place).is_some())
                         && let Some((ref file_raw, lc)) = span_pair
                     {
                         let span = normalize_span(file_raw, lc, src_lines);
                         if is_workspace_source_path(&span.relative_file_path, src_lines) {
-                            let loc = format!("_{digits}");
+                            let loc = place.to_string();
                             let target_type = locals_map
                                 .get(&loc)
                                 .cloned()
+                                .or_else(|| {
+                                    guard_flow::projected_guard_type(place).map(str::to_string)
+                                })
                                 .unwrap_or_else(|| "unresolved_local".to_string());
                             let significance = classify_drop_significance(&target_type);
                             rows.push(V2SemanticEdgeRecord {
@@ -1563,9 +1923,9 @@ pub fn parse_mir_lifecycle_facts(
                         let span = normalize_span(file_raw, lc, src_lines);
                         if is_workspace_source_path(&span.relative_file_path, src_lines) {
                             let target_type = trimmed
-                                .split_once(" as ")
-                                .and_then(|(_, r)| r.split_once(" (PointerCoercion(Unsize"))
-                                .map_or("unknown", |(ty, _)| ty.trim())
+                                .split_once(" (PointerCoercion(Unsize")
+                                .and_then(|(cast, _)| cast.rsplit_once(" as "))
+                                .map_or("unknown", |(_, ty)| ty.trim())
                                 .to_string();
                             rows.push(V2SemanticEdgeRecord {
                                 build_config: BuildConfigIdentityKey(build_config.to_string()),
@@ -1589,64 +1949,30 @@ pub fn parse_mir_lifecycle_facts(
                         }
                     }
 
-                    if !guard_locals.is_empty()
-                        && !is_cleanup
-                        && trimmed.starts_with('_')
-                        && let Some((lhs, rest)) = trimmed.split_once(" = ")
-                        && let Some((rhs, _)) = rest.split_once(" -> [return:")
+                    if let Some(call) = guard_calls.get(&(start + offset))
+                        && let Some((ref file_raw, lc)) = span_pair
                     {
-                        let callee = rhs.split('(').next().unwrap_or_default().trim();
-                        if guard_locals.contains(lhs) {
-                            guard_live = true;
-                            continue;
-                        }
-                        if callee.contains("std::mem::drop") && is_guard_type_name(callee) {
-                            guard_live = false;
-                            guard_released = true;
-                            continue;
-                        }
-                        if let Some((ref file_raw, lc)) = span_pair {
-                            let span = normalize_span(file_raw, lc, src_lines);
-                            if is_workspace_source_path(&span.relative_file_path, src_lines) {
-                                if guard_live {
-                                    rows.push(V2SemanticEdgeRecord {
-                                        build_config: BuildConfigIdentityKey(
-                                            build_config.to_string(),
-                                        ),
-                                        relation: SemanticRelationKind::LiveGuardAtCall,
-                                        owner: owner.clone(),
-                                        target: callee.to_string(),
-                                        span,
-                                        evidence_source: EvidenceProvenanceKind::RustcMir,
-                                        from_hir_call: None,
-                                        syntax_context: None,
-                                        detail_label: None,
-                                        secondary_type: None,
-                                        basic_block: Some(bb_name.clone()),
-                                        local_slot: None,
-                                        guard_types: sorted_guard_types.clone(),
-                                    });
-                                } else if guard_released {
-                                    rows.push(V2SemanticEdgeRecord {
-                                        build_config: BuildConfigIdentityKey(
-                                            build_config.to_string(),
-                                        ),
-                                        relation:
-                                            SemanticRelationKind::NegativeGuardReleasedBeforeCall,
-                                        owner: owner.clone(),
-                                        target: callee.to_string(),
-                                        span,
-                                        evidence_source: EvidenceProvenanceKind::RustcMir,
-                                        from_hir_call: None,
-                                        syntax_context: None,
-                                        detail_label: None,
-                                        secondary_type: None,
-                                        basic_block: Some(bb_name.clone()),
-                                        local_slot: None,
-                                        guard_types: Vec::new(),
-                                    });
-                                }
-                            }
+                        let span = normalize_span(file_raw, lc, src_lines);
+                        if is_workspace_source_path(&span.relative_file_path, src_lines) {
+                            rows.push(V2SemanticEdgeRecord {
+                                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                                relation: if call.types.is_empty() {
+                                    SemanticRelationKind::NegativeGuardReleasedBeforeCall
+                                } else {
+                                    SemanticRelationKind::LiveGuardAtCall
+                                },
+                                owner: owner.clone(),
+                                target: call.callee.to_string(),
+                                span,
+                                evidence_source: EvidenceProvenanceKind::RustcMir,
+                                from_hir_call: None,
+                                syntax_context: None,
+                                detail_label: None,
+                                secondary_type: None,
+                                basic_block: Some(bb_name.clone()),
+                                local_slot: None,
+                                guard_types: call.types.iter().map(|ty| ty.to_string()).collect(),
+                            });
                         }
                     }
                 }
