@@ -4,7 +4,21 @@
 
 AI coding agents work better when they have a map of the code. Codebase Memory builds that map. Parseltongue adds what only the Rust compiler knows, and ships with Codebase Memory inside, in one binary.
 
-> **Note.** Version v2.0.3, with v2.0.4 work in progress on `main`. Built during my AI residency at Lossfunk. You do not need to know Rust to read this page.
+**v2.1.5** · [Download binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.5) · [CLI reference](#6-cli-reference) · [Build verification and limits](#8-build-verification-and-limits)
+
+Built during my AI residency at Lossfunk. You do not need to know Rust to read this page.
+
+Download the binary for Linux x86-64, macOS Apple Silicon or macOS Intel. Make it executable with `chmod +x`, rename it to `parseltongue` and put it on your `PATH`. The release bundles Codebase Memory and rust-analyzer. Indexing also needs Cargo, rustc and the build dependencies of the workspace.
+
+From a Rust workspace, try these commands with a function name from your project.
+
+```sh
+parseltongue --version
+parseltongue index .
+parseltongue inspect main
+parseltongue callees main --internal-only
+parseltongue hazards main --kind panic
+```
 
 **The story in four lines**
 
@@ -232,7 +246,7 @@ live      main     alert      src/main.rs  1      rustc_thir
 live      alert    page       src/main.rs  5      rustc_thir
 ```
 
-Read it as: "in the `live` build, `alert` calls `page` on line 5, and the Rust compiler is the witness". These are all four rows in the database. Column names are shortened here; the real ones are `build_config`, `owner_short`, `target_short`, `file_path`, `line_start`, `evidence_source`.
+In the `live` build, `alert` calls `page` on line 5. These four calls come from the two production builds. The full column names are `build_config`, `owner_short`, `target_short`, `file_path`, `line_start` and `evidence_source`.
 
 > **Notes.**
 > - The two extra columns are the whole idea: **build** (which program is this true for) and **proof** (who says so).
@@ -296,15 +310,15 @@ flowchart LR
 
 ## 5. Demo
 
-Two demos on tiny programs in this repository. Each takes about a minute. The output is what v2.0.3 printed, trimmed to the relevant columns.
+Both examples start from the repository root. The tables show selected columns from v2.1.5. Use `--no-tests` to keep the examples scoped to production targets.
 
 ### Demo A: same function, different build, different call
 
 ```sh
 cd docs/fixtures/pager
 
-parseltongue index .                    # the default build
-parseltongue index . --features live    # the build with the switch on
+parseltongue index . --no-tests
+parseltongue index . --no-tests --features live
 
 # Ask Codebase Memory
 parseltongue cbm trace_path --project <cbm-project-name> \
@@ -312,7 +326,7 @@ parseltongue cbm trace_path --project <cbm-project-name> \
 
 # Ask Parseltongue
 parseltongue sql "SELECT build_config, owner_short, target_short, evidence_source
-                  FROM v2_edges WHERE owner_short = 'alert' ORDER BY build_config" .
+                  FROM v2_call_edges WHERE owner_short = 'alert' ORDER BY build_config" .
 ```
 
 Codebase Memory:
@@ -374,7 +388,7 @@ Parseltongue             relation         owner     target       line
 
 ```sh
 cd docs/fixtures/one-slot
-parseltongue index .
+parseltongue index . --no-tests
 parseltongue sql "SELECT relation, owner_short, target_short, line_start
                   FROM v2_edges
                   WHERE relation IN ('implicit_drop','unwind_cleanup')
@@ -388,25 +402,44 @@ parseltongue sql "SELECT relation, owner_short, target_short, line_start
 
 ---
 
-## 6. Commands
+## 6. CLI reference
 
-```sh
-parseltongue index [DIR] [--features F1,F2]   # build the database
-parseltongue reindex [DIR]                    # rebuild it now, after an edit
-parseltongue inspect <SYMBOL_OR_FILE> [DIR]   # one summary of a symbol or file (--file PATH to narrow)
-parseltongue sql "<QUERY>" [DIR]              # read-only SQL on the database
-parseltongue schema [DIR]                     # tables, columns and allowed values
-parseltongue cbm <ARGS...>                    # pass a command straight to Codebase Memory
-parseltongue sop                              # the built-in guide for coding agents
-```
+Run `parseltongue --help` for the full syntax. The workspace defaults to the current directory. Append a workspace path to a query to read its `.parseltongue/graph.duckdb`. Use `--hints` to include example queries or `--no-hints` to suppress them.
 
-Build from source:
+### Choose a build
 
-```sh
-cargo build --release --bin parseltongue
-```
+| Command | What it does |
+|---|---|
+| `index [DIR]` | Index the workspace or reuse an existing snapshot. Select a member with `--package PKG`, features with `--features a,b` or `--features package/feature`, or all features with `--all-features`. |
+| `reindex [DIR]` | Rebuild immediately with the same selection flags as `index`. |
+| `config [--cooldown-secs N] [DIR]` | Read or set the workspace cooldown. The default is 300 seconds. |
 
-> **Note.** A source build uses the `codebase-memory-mcp` and `rust-analyzer` found on your `PATH`. The release binaries carry both inside.
+Single-package workspaces and `--package` include tests by default. Multi-package workspaces default to library and binary targets. Choose `--tests`, `--no-tests` or `--all-targets` explicitly to control coverage. The last option adds benches.
+
+### Query the snapshot
+
+| Command after `parseltongue` | Answer |
+|---|---|
+| `def SYMBOL` or `lookup SYMBOL` | Definitions, including supported aliases. |
+| `refs SYMBOL` | Reference sites, including uses outside calls. Use `--include-deps` with `def` or `refs` for dependencies. |
+| `callers SYMBOL --file PATH` | Calls to definitions in that file, including callers elsewhere. Omit `--file` to search across definitions. |
+| `callees SYMBOL --internal-only` | Workspace calls and the count of external calls filtered out. Omit the flag to include external calls. |
+| `impls TRAIT_OR_TYPE --full` | Implementations with method lists and evidence sources. |
+| `hazards SYMBOL_OR_FILE` | MIR sites. Select one category with `--kind try`, `drop`, `guard`, `vtable`, `slice` or `panic`. Use `--full` to include slices and lift implicit limits. |
+| `cfg SYMBOL_OR_FILE` or `cfg --feature NAME` | Feature gates and their status. File and symbol totals count gates. Inactive diagnostics have a separate `cfg_status.inactive_region_count`. |
+| `diag [FILE]` | Diagnostics. Use `--severity error` to narrow results or `--include-inactive` for inactive code. |
+| `outline FILE` | Symbols and source spans in one file. |
+| `inspect SYMBOL_OR_FILE` | A summary card. Select sections with `--sections defs,impls,calls,hazards,cfg,diag,outline`. |
+| `schema --json` | Six DuckDB tables, three views, columns and enum values. |
+| `sql "SELECT * FROM v2_call_edges"` | Read-only SQL. Choose JSON or `--format tsv`. The default limit is 50 rows. |
+| `cbm list_projects` | List projects in Codebase Memory's separate graph store. |
+| `sop` | Read the embedded guide. Use `sop --install --repo .` to install the agent skill. |
+
+Focused queries default to 20 results and report `total`, `returned` and `truncated`. Hazard limits apply per category. Use `--limit 0` for all rows. For two sites on the same line, query `v2_mir_control_flow` with `col_start` to distinguish them.
+
+`inspect` defaults to five rows per section and 8,192 bytes. `--full` lifts the implicit row cap. Explicit limits still apply. `--max-bytes` covers the entire UTF-8 response including hints and the newline. Zero disables the byte cap. The smallest valid budget is three bytes for `{}` and a newline.
+
+Exit codes are `0` for success, `1` for an unrecovered build or tool failure, `2` for invalid input, `3` for a missing resource and `4` for a database or I/O failure. A successful index can contain fallback evidence. Check `rustc_status`, `targets_failed`, `freshness` and `evidence_source` before relying on a result.
 
 ---
 
@@ -420,13 +453,37 @@ The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a sepa
 | `parseltongue cbm` passes commands through, and the database records the CBM project name | One answer that merges both stores |
 | Agents learn when to use which tool from `parseltongue sop` | Compiler rows that CBM itself can read |
 
-Plan: [v2.0.4 backlog](docs/v204/backlog.md) · Agent guide: [SOP](docs/parseltongue-sop/SOP.md)
+[v2.1.5 executable requirements](docs/v215/a01-astra-regression-executable-specs.md) · [Agent guide](docs/parseltongue-sop/SOP.md)
 
 ---
 
-## 8. Benchmarks
+## 8. Build verification and limits
 
-_To be added._
+The v2.1.5 source build passed on Linux x86-64 with Rust 1.100.0. A source build uses `codebase-memory-mcp` and `rust-analyzer` from your `PATH`. Building the bundled DuckDB library requires a C++ toolchain.
+
+```sh
+cargo build --locked --release -p parseltongue-cli-dispatcher-binary
+./target/release/parseltongue --version
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets -- --test-threads=2
+python3 test-fixtures/fixture-3/check.py
+```
+
+| Check | v2.1.5 result |
+|---|---|
+| Formatting, Clippy and release build | Passed |
+| Workspace tests | 209 passed, zero ignored. A subset of 57 tests also passed in release mode. |
+| Independent fixture checks | 9 passed against the frozen mini-redis data. |
+| Live indexing | `hex`, `itoa`, the multi-package feature fixture, mini-redis and Parseltongue's four crates all reported `rustc_status: ok` and `level2_status: complete`. |
+| Recovery | A failed build excluded same-line test callers under `--no-tests`. Repair restored compiler evidence and removed stale overlay rows. |
+
+**Where to check the evidence**
+
+- With `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by selected features. In the feature fixture, `cfg --feature audit` found both active gates while `def audit_log` returned zero rows.
+- Macro-generated implementations can retain a template. For example, `impls Integer --full` on `itoa` shows `impl Integer for $t` and `impls u8` returns zero rows.
+- Hazards can follow a wrapper one call deep. Check `delegation_ambiguous` for generic or dynamic receivers. At a branch join, a guard can appear if it remains live on any incoming path.
+- A test function and its harness can share a name. Check the owner and source span when interpreting `callees`. Failed builds can retain rows marked `prior-build` until the next successful index.
 
 ---
 
