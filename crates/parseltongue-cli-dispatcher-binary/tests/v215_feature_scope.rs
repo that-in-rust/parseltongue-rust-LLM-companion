@@ -106,6 +106,27 @@ fn cached_diagnostics_follow_the_requested_feature_build() {
 }
 
 #[test]
+fn test_count_active_file_gates() {
+    let dir = fixture_two();
+    let root = dir.path();
+    query(root, &["index", ".", "--features", "audit,serde_mode"]);
+    let file = "codec-core/src/lib.rs";
+    let all = query(root, &["cfg", file]);
+    assert_eq!(all["total"], 3, "{all}");
+    assert_eq!(all["returned"], 3);
+    assert_eq!(all["truncated"], false);
+    let limited = query(root, &["cfg", file, "--limit", "1"]);
+    assert_eq!(limited["total"], 3);
+    assert_eq!(limited["returned"], 1);
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(
+        limited["cfg_status"]["cfg_gates"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(limited["cfg_status"]["inactive_region_count"], 0);
+}
+
+#[test]
 fn selected_feature_symbol_queries_disclose_default_only_coverage() {
     let dir = fixture_two();
     let root = dir.path();

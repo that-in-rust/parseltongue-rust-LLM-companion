@@ -4436,7 +4436,7 @@ pub fn execute_cfg_status_query(
         &related,
         &sites,
     );
-    let total = evidence.inactive_regions.len();
+    let inactive_region_count = evidence.inactive_regions.len();
     let regions: Vec<Value> = evidence
         .inactive_regions
         .into_iter()
@@ -4456,12 +4456,20 @@ pub fn execute_cfg_status_query(
         "inactive_code_files".into(),
         json!(evidence.inactive_code_files),
     );
-    let cfg_gates = related
+    let mut cfg_gates: Vec<Value> = related
         .iter()
         .flat_map(|path| snapshot.gates(path, &diagnostics, None))
         .filter(|gate| !fallback || gate["item_preview"].as_str().is_some_and(matches_symbol))
         .collect();
+    let total = cfg_gates.len();
+    cfg_gates.truncate(effective_row_limit(opts.limit));
+    let returned = cfg_gates.len();
     cfg_obj.insert("cfg_gates".into(), Value::Array(cfg_gates));
+    cfg_obj.insert("inactive_region_count".into(), json!(inactive_region_count));
+    cfg_obj.insert(
+        "inactive_regions_truncated".into(),
+        json!(regions.len() < inactive_region_count),
+    );
     cfg_obj.insert(
         "workspace_inactive_file_count".into(),
         json!(evidence.workspace_inactive_file_count),
@@ -4476,8 +4484,8 @@ pub fn execute_cfg_status_query(
         "freshness": ctx.freshness.as_str(),
         "features_indexed": ctx.features_indexed,
         "total": total,
-        "returned": cfg_obj["inactive_regions"].as_array().map_or(0, Vec::len),
-        "truncated": cfg_obj["inactive_regions"].as_array().map_or(0, Vec::len) < total,
+        "returned": returned,
+        "truncated": returned < total,
         "cfg_status": Value::Object(cfg_obj),
     }))
 }

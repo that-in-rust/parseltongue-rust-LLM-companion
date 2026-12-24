@@ -30,6 +30,7 @@ L1 owns pure identity, predicate and MIR classification. L2 uses the existing st
 | 268 | dynamic dispatch | compiler + CLI | dyn receiver discloses ambiguity, plain drops allow delegation | one try site for each wrapper |
 | 273 | full hazards | CLI | only explicit limits cap full results | 26/26 panic sites, 2 with explicit limit |
 | 269 | features | Cargo + CLI | all(a,not(b)), any(a,c) | eight combinations, zero contradictions |
+| 269 | file gate counts | CLI | report matching gates even with no inactive diagnostics | three gates, one returned with limit one |
 | 270 | identity | compiler + CLI | scoped callers, defs, aliases, dependencies | 1→1→1→2, 2→2→3, zero external leaks |
 | 270 | internal targets | CLI | custom library and binary names survive filtering | one internal callee each, zero external |
 | 271 | guards | compiler + adapter | nested locks, release, await, dyn elements | no post-release or slice vtable false positives |

@@ -51,6 +51,8 @@ Pick the verb that matches the question. Each returns **one section** as JSON wi
 | What is in this file? | `parseltongue outline <FILE> [--limit N] .` (symbols and line spans only, zero call edges) |
 
 - Focused verbs default to 20 rows. `--limit 0` removes the cap. For `impls` and `hazards`, `--full` lifts the default cap and honors any explicit limit.
+- File and symbol `cfg` totals count gates. The same limit applies separately to inactive diagnostics, with `inactive_region_count` and `inactive_regions_truncated` under `cfg_status`.
+- Hazard limits apply per category. Use `--kind slice` or `--full` for slice coercions. For distinct columns on a single line, query `v2_mir_control_flow` with `col_start`. The SQL summary groups sites by line.
 - Check `hazard_scope` and `delegated_from_callees` for one-hop results. When `delegation_ambiguous` is true, multiple receivers or a generic or dynamic call can contribute candidate sites.
 - `--file PATH` disambiguates same-named symbols (`new`, `fmt`, `from`) by scoping to one file.
 - An empty result (`total: 0`) comes back with `sop_reminder` + `example_queries` so you can recover; check `cfg` / `inactive_code_files` and the `--features` / `--tests` you indexed before concluding the symbol is unused.
