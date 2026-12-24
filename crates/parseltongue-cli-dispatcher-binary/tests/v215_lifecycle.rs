@@ -140,6 +140,32 @@ mod gated;"#;
 }
 
 #[test]
+fn test_filter_same_line_tests() {
+    let ws = create_lifecycle_test_workspace(
+        r#"pub fn marker() {}
+pub fn live() { marker(); }
+pub fn other() {} #[test] fn ut() { marker(); }
+#[test] fn ut2() { marker(); } pub fn after() { marker(); }
+pub fn before() { marker(); } #[cfg(test)] mod tests { pub fn hidden() { super::marker(); } }
+pub fn broken() -> i32 { "oops" }"#,
+    );
+    let dir = ws.path();
+    let index = run_lifecycle_cli_query(dir, &["index", "--force", "--no-tests"]);
+    assert_eq!(index["rustc_status"], "failed");
+    if index["ra_lsif_status"] == "ok" {
+        let calls = run_lifecycle_cli_query(dir, &["callers", "marker"]);
+        let owners: Vec<_> = calls["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["owner"].as_str().unwrap().rsplit("::").next().unwrap())
+            .collect();
+        assert_eq!(owners, ["live", "after", "before"]);
+        assert_eq!(index["level1_ra_overlay_edges"], 3);
+    }
+}
+
+#[test]
 fn test_failed_overlay_preserves_both_sources_at_one_site() {
     let valid = "pub fn marker() {}\npub fn ok() { marker(); }";
     let ws = create_lifecycle_test_workspace(valid);

@@ -1129,7 +1129,7 @@ pub fn scan_test_only_items(source: &str) -> Vec<CfgGateSite> {
     scan_cfg_sites(source, true)
 }
 
-fn excludes_non_test_build(attr: &str) -> bool {
+pub fn excludes_non_test_build(attr: &str) -> bool {
     if let Some(expr) = extract_cfg_attr_inner(attr) {
         return expr.contains("test")
             && evaluate_cfg_expression(expr, CfgFacts::NonTestBuild, 0) == Some(false);

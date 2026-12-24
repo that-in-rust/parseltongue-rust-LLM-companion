@@ -36,6 +36,7 @@ L1 owns pure identity, predicate and MIR classification. L2 uses the existing st
 | 271 | guards | compiler + adapter | nested locks, release, await, dyn elements | no post-release or slice vtable false positives |
 | 272 | lifecycle | CLI | fail, repair and switch targets | one repaired call, 2→4→6→2 target callers |
 | 272 | overlay | CLI + SQL | failed builds honor test selection and group evidence | 2→7→2 callers, two raw sources for one unchanged site |
+| 272 | same-line overlay | CLI + SQL | production and test functions can share source lines | three production owners, zero test calls under --no-tests |
 | 269, 272 | cache | CLI | switching feature shards restores matching diagnostics | both build orders, zero coverage conflicts |
 | 273 | budget | CLI | hints on/off, long queries and full mode | 128/512/4096/8192 byte caps, >5 definitions |
 | 274 | null | CLI | JSON and TSV | exit 0, preserved column count |

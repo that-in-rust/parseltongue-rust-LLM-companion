@@ -544,7 +544,7 @@ pub fn parse_lsif_callable_overlay_edges(
     }
 
     // Pass 1: collect callable fn definitions per workspace file to assign enclosing owners
-    let mut fn_defs_by_file: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+    let mut fn_defs_by_file: BTreeMap<String, Vec<([u32; 2], String)>> = BTreeMap::new();
     let mut callable_targets: HashMap<u64, String> = HashMap::new();
 
     for (&rs_id, &hover_id) in &rs_to_hover {
@@ -583,7 +583,7 @@ pub fn parse_lsif_callable_overlay_edges(
                         fn_defs_by_file
                             .entry(rel_path.clone())
                             .or_default()
-                            .push((lc[0], sym.clone()));
+                            .push(([lc[0], lc[1]], sym.clone()));
                     }
                 }
             }
@@ -591,7 +591,7 @@ pub fn parse_lsif_callable_overlay_edges(
     }
 
     for defs in fn_defs_by_file.values_mut() {
-        defs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        defs.sort();
         defs.dedup();
     }
 
@@ -622,7 +622,7 @@ pub fn parse_lsif_callable_overlay_edges(
                 };
                 let owner = file_defs
                     .and_then(|defs| {
-                        let idx = defs.partition_point(|(line, _)| *line <= lc[0]);
+                        let idx = defs.partition_point(|(start, _)| *start <= [lc[0], lc[1]]);
                         idx.checked_sub(1).and_then(|i| defs.get(i))
                     })
                     .map_or_else(|| format!("{rel_path}::<module>"), |(_, name)| name.clone());

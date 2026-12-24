@@ -828,7 +828,9 @@ dependencies = [
  "flate2",
  "parseltongue-core-row-types",
  "parseltongue-table-store-traits",
+ "proc-macro2",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "thiserror",
 ]

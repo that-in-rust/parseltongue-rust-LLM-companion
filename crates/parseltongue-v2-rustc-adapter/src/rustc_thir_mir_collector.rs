@@ -1293,12 +1293,84 @@ fn is_workspace_source_path(path: &str, src_lines: &HashMap<String, Vec<String>>
 
 #[derive(Default)]
 struct TestOnlySites {
+    byte_ranges: HashMap<PathBuf, Vec<std::ops::Range<usize>>>,
     lines: HashMap<PathBuf, Vec<std::ops::RangeInclusive<usize>>>,
     modules: BTreeSet<PathBuf>,
 }
 
+// A type error still leaves a parseable file. Use item spans so a test can
+// share its first or last line with production callers.
+struct TestItemVisitor<'a> {
+    source: &'a str,
+    module_dir: PathBuf,
+    ranges: &'a mut Vec<std::ops::Range<usize>>,
+    modules: &'a mut BTreeSet<PathBuf>,
+}
+
+fn has_test_only_attribute(source: &str, attrs: &[syn::Attribute]) -> bool {
+    use syn::spanned::Spanned;
+    attrs.iter().any(|attr| {
+        source
+            .get(attr.span().byte_range())
+            .is_some_and(parseltongue_core_row_types::excludes_non_test_build)
+    })
+}
+
+impl<'ast> syn::visit::Visit<'ast> for TestItemVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::spanned::Spanned;
+        let attrs = match item {
+            syn::Item::Fn(f) => &f.attrs,
+            syn::Item::Mod(m) => &m.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Trait(t) => &t.attrs,
+            syn::Item::Const(c) => &c.attrs,
+            syn::Item::Static(s) => &s.attrs,
+            _ => return syn::visit::visit_item(self, item),
+        };
+        if has_test_only_attribute(self.source, attrs) {
+            let span: proc_macro2::Span = item.span();
+            self.ranges.push(span.byte_range());
+            if let syn::Item::Mod(module) = item {
+                self.modules
+                    .insert(self.module_dir.join(module.ident.to_string()));
+            }
+        } else if let syn::Item::Mod(module) = item {
+            self.module_dir.push(module.ident.to_string());
+            syn::visit::visit_item_mod(self, module);
+            self.module_dir.pop();
+        } else {
+            syn::visit::visit_item(self, item);
+        }
+    }
+}
+
 impl TestOnlySites {
     fn scan(&mut self, file: &Path, source: &str, is_root: bool) {
+        if !source.contains('#') || !(source.contains("test") || source.contains("bench")) {
+            return;
+        }
+        let dir = if is_root || file.ends_with("mod.rs") {
+            file.parent().unwrap_or(Path::new("")).to_owned()
+        } else {
+            file.with_extension("")
+        };
+        if let Ok(parsed) = syn::parse_file(source) {
+            use syn::visit::Visit;
+            if has_test_only_attribute(source, &parsed.attrs) {
+                self.modules.insert(file.with_extension(""));
+                return;
+            }
+            TestItemVisitor {
+                source,
+                module_dir: dir,
+                ranges: self.byte_ranges.entry(file.to_owned()).or_default(),
+                modules: &mut self.modules,
+            }
+            .visit_file(&parsed);
+            return;
+        }
+        // Keep best-effort line evidence for syntactically incomplete edits.
         for site in parseltongue_core_row_types::scan_test_only_items(source) {
             // A leading inner cfg governs the module, including later items.
             if site.attr.starts_with("#![")
@@ -1320,11 +1392,6 @@ impl TestOnlySites {
             if let Some((_, name)) = site.item_preview.split_once("mod ")
                 && let Some((name, _)) = name.split_once(';')
             {
-                let dir = if is_root || file.ends_with("mod.rs") {
-                    file.parent().unwrap_or(Path::new("")).to_owned()
-                } else {
-                    file.with_extension("")
-                };
                 self.modules.insert(dir.join(name.trim()));
             }
         }
@@ -1333,6 +1400,12 @@ impl TestOnlySites {
     fn contains(&self, span: &V2SourceSpanRange) -> bool {
         let file = Path::new(&span.relative_file_path);
         let line = span.line_columns[0] as usize;
+        if let Some([start, _]) = span.byte_range
+            && let Some(ranges) = self.byte_ranges.get(file)
+            && ranges.iter().any(|range| range.contains(&(start as usize)))
+        {
+            return true;
+        }
         self.lines
             .get(file)
             .is_some_and(|ranges| ranges.iter().any(|range| range.contains(&line)))
