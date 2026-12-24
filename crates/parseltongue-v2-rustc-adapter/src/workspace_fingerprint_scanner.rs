@@ -114,7 +114,9 @@ pub fn evaluate_snapshot_freshness_state(
     let Some(meta) = stored else {
         return SnapshotFreshnessState::Unavailable;
     };
-    if meta.freshness == SnapshotFreshnessState::Current && &meta.file_stamp == live {
+    if meta.freshness == SnapshotFreshnessState::Unavailable {
+        SnapshotFreshnessState::Unavailable
+    } else if meta.freshness == SnapshotFreshnessState::Current && &meta.file_stamp == live {
         SnapshotFreshnessState::Current
     } else {
         SnapshotFreshnessState::Stale
@@ -125,16 +127,17 @@ pub fn evaluate_workspace_metadata_freshness(
     records: &[V2IndexMetadataRecord],
     live: &WorkspaceFileStamp,
 ) -> SnapshotFreshnessState {
-    if records.is_empty() {
-        return SnapshotFreshnessState::Unavailable;
+    // A query spans all retained configurations. A current build cannot vouch
+    // for stale rows in another shard.
+    let mut result = SnapshotFreshnessState::Unavailable;
+    for record in records {
+        match evaluate_snapshot_freshness_state(Some(record), live) {
+            SnapshotFreshnessState::Stale => return SnapshotFreshnessState::Stale,
+            SnapshotFreshnessState::Current => result = SnapshotFreshnessState::Current,
+            SnapshotFreshnessState::Unavailable => {}
+        }
     }
-    if records.iter().any(|meta| {
-        evaluate_snapshot_freshness_state(Some(meta), live) == SnapshotFreshnessState::Current
-    }) {
-        SnapshotFreshnessState::Current
-    } else {
-        SnapshotFreshnessState::Stale
-    }
+    result
 }
 
 pub fn read_current_rustc_version() -> String {

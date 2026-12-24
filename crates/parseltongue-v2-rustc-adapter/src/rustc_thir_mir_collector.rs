@@ -916,6 +916,64 @@ impl RustcThirMirCollector {
             .map_or(0, Vec::len))
     }
 
+    /// LSIF covers the whole workspace. Attribute each call to the nearest
+    /// Cargo package and skip entry points outside the failed target set.
+    pub fn group_failed_overlay_calls(
+        &self,
+        edges: Vec<V2SemanticEdgeRecord>,
+        coverage: &[V2TargetCoverageEntry],
+    ) -> Result<HashMap<String, Vec<V2SemanticEdgeRecord>>, V2StoreQueryError> {
+        let meta = self.load_workspace_metadata()?;
+        let root = self
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let mut packages = HashMap::new();
+        let mut entry_points = HashMap::new();
+        for pkg in meta["packages"].as_array().into_iter().flatten() {
+            let (Some(name), Some(manifest)) =
+                (pkg["name"].as_str(), pkg["manifest_path"].as_str())
+            else {
+                continue;
+            };
+            if let Some(dir) = Path::new(manifest).parent() {
+                packages.insert(dir, name);
+            }
+            for target in pkg["targets"].as_array().into_iter().flatten() {
+                let (Some(path), Some(kind), Some(target_name)) = (
+                    target["src_path"].as_str(),
+                    target["kind"][0].as_str(),
+                    target["name"].as_str(),
+                ) else {
+                    continue;
+                };
+                let failed = coverage.iter().any(|entry| {
+                    entry.package == name
+                        && entry.status == TARGET_STATUS_FAILED
+                        && match kind {
+                            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" => {
+                                matches!(entry.kind.as_str(), "lib" | "lib-test")
+                            }
+                            "proc-macro" => entry.kind == kind,
+                            _ => entry.kind == kind && entry.name == target_name,
+                        }
+                });
+                entry_points.insert(Path::new(path), failed);
+            }
+        }
+        let mut grouped = HashMap::<String, Vec<_>>::new();
+        for edge in edges {
+            let path = root.join(&edge.span.relative_file_path);
+            if entry_points.get(path.as_path()) == Some(&false) {
+                continue;
+            }
+            if let Some(pkg) = path.ancestors().find_map(|dir| packages.get(dir)) {
+                grouped.entry((*pkg).to_owned()).or_default().push(edge);
+            }
+        }
+        Ok(grouped)
+    }
+
     pub fn discover_workspace_targets(
         &self,
         features: &[String],

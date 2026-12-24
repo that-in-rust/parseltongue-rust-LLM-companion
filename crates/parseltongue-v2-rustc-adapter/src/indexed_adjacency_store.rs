@@ -37,6 +37,69 @@ impl V2IndexedAdjacencyStore {
             .insert(record.features_csv.clone(), record);
     }
 
+    /// REQ-RUST-272.1. Overlays describe one attempt only. Keep compiler
+    /// shards for the requested targets until each replacement succeeds.
+    pub fn prepare_target_snapshot_update(
+        &mut self,
+        features_csv: &str,
+        coverage: &[crate::V2TargetCoverageEntry],
+        include_tests: bool,
+        live_stamp: Option<&WorkspaceFileStamp>,
+    ) {
+        let mut keep: BTreeSet<String> = coverage
+            .iter()
+            .filter(|entry| entry.status == crate::TARGET_STATUS_INDEXED)
+            .map(|entry| entry.build_config_key.clone())
+            .collect();
+        // Other feature sets can coexist. Narrow their target coverage too,
+        // since queries read the union of the retained shards.
+        let excluded: BTreeSet<_> = coverage
+            .iter()
+            .filter(|entry| entry.status == crate::TARGET_STATUS_SKIPPED_NOT_REQUESTED)
+            .map(|entry| entry.kind.as_str())
+            .collect();
+        let mut stale = BTreeSet::new();
+        for meta in self
+            .metadata_by_features
+            .values_mut()
+            .filter(|meta| meta.features_csv != features_csv)
+        {
+            let outdated = live_stamp != Some(&meta.file_stamp);
+            if outdated {
+                meta.freshness = SnapshotFreshnessState::Stale;
+            }
+            let mut entries = crate::target_coverage_entries_from_json(&meta.target_coverage_json);
+            for entry in &mut entries {
+                if excluded.contains(entry.kind.as_str()) {
+                    entry.status = crate::TARGET_STATUS_SKIPPED_NOT_REQUESTED.into();
+                    entry.error_summary = None;
+                } else if matches!(
+                    entry.status.as_str(),
+                    crate::TARGET_STATUS_INDEXED | crate::TARGET_STATUS_FAILED
+                ) {
+                    keep.insert(entry.build_config_key.clone());
+                    if outdated {
+                        stale.insert(entry.build_config_key.clone());
+                    }
+                }
+            }
+            meta.include_tests &= include_tests;
+            meta.target_coverage_json = crate::target_coverage_entries_to_json(&entries);
+        }
+        self.shards.retain(|(cfg, _), edges| {
+            if stale.contains(cfg) {
+                for edge in edges {
+                    edge.evidence_source = EvidenceProvenanceKind::PriorBuildSnapshot;
+                }
+            }
+            keep.contains(cfg)
+        });
+        self.ra_symbols.clear();
+        self.ra_references.clear();
+        self.ra_diagnostics.clear();
+        self.rebuild_indexes();
+    }
+
     pub fn mark_index_metadata_stale(&mut self, features_csv: &str) {
         if let Some(meta) = self.metadata_by_features.get_mut(features_csv) {
             meta.freshness = SnapshotFreshnessState::Stale;

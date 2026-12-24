@@ -2699,6 +2699,7 @@ fn load_snapshot_query_context(db_path: &Path, workspace_root: &Path) -> Snapsho
 fn build_incoming_coverage(ctx: &SnapshotQueryContext) -> Value {
     let mut indexed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut skipped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut failed = std::collections::BTreeSet::new();
     for meta in &ctx.meta_rows {
         let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&meta.target_coverage_json)
         else {
@@ -2712,10 +2713,16 @@ fn build_incoming_coverage(ctx: &SnapshotQueryContext) -> Value {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("indexed");
-            if status == "indexed" {
-                indexed.insert(kind.to_string());
-            } else {
-                skipped.insert(kind.to_string());
+            match status {
+                "indexed" => {
+                    indexed.insert(kind.to_string());
+                }
+                "failed" => {
+                    failed.insert(kind.to_string());
+                }
+                _ => {
+                    skipped.insert(kind.to_string());
+                }
             }
         }
     }
@@ -2729,10 +2736,16 @@ fn build_incoming_coverage(ctx: &SnapshotQueryContext) -> Value {
     obj.insert("skipped_target_kinds".into(), json!(skipped));
     obj.insert("test_targets_indexed".into(), json!(test_targets_indexed));
     obj.insert("include_tests".into(), json!(include_tests));
-    if !test_targets_indexed {
+    if !failed.is_empty() {
+        obj.insert("failed_target_kinds".into(), json!(failed));
         obj.insert(
             "note".into(),
-            json!("test/bench/example targets were not indexed; callers inside them are not visible (re-index with --include-tests)"),
+            json!("Compiler targets failed. Check evidence_source for prior-build or ra-hir calls and run parseltongue diag."),
+        );
+    } else if !test_targets_indexed {
+        obj.insert(
+            "note".into(),
+            json!("No test targets were indexed. Use index --tests for tests or --all-targets for tests, benches and examples."),
         );
     }
     Value::Object(obj)
@@ -4138,7 +4151,7 @@ pub fn execute_diagnostics_query(
     file_query: Option<&str>,
     opts: &V2QueryOptions,
 ) -> Result<Value, V2StoreQueryError> {
-    let _ = workspace_root;
+    let ctx = load_snapshot_query_context(db_path, workspace_root);
     let conn = open_readonly_connection(db_path)?;
     let file_scope = file_query
         .map(str::trim)
@@ -4179,6 +4192,18 @@ pub fn execute_diagnostics_query(
     let mut out = Map::new();
     out.insert("file".into(), json!(file_scope));
     out.insert("include_inactive".into(), json!(opts.include_inactive));
+    // Diagnostics are replaced per attempt, even for a retained snapshot.
+    let status = ctx
+        .meta_rows
+        .iter()
+        .max_by_key(|meta| meta.indexed_at_epoch_ms)
+        .map_or("unavailable", |meta| meta.ra_diagnostics_status.as_str());
+    out.insert("freshness".into(), json!(ctx.freshness.as_str()));
+    out.insert("ra_diagnostics_status".into(), json!(status));
+    out.insert(
+        "ra_diagnostics_timed_out".into(),
+        json!(status == "timed_out"),
+    );
     out.insert("hidden_inactive_count".into(), json!(hidden_inactive_count));
     if hidden_inactive_count > 0 {
         out.insert(

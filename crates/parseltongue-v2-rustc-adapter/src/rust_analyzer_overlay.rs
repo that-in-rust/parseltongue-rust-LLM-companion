@@ -269,6 +269,31 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
         workspace_root: &Path,
         build_config: &BuildConfigIdentityKey,
     ) -> Result<V2RaOverlayExtractionResult, V2StoreQueryError> {
+        let mut result = self.collect_workspace_overlay_calls(workspace_root, build_config)?;
+        let diagnostics =
+            extract_workspace_ra_diagnostics(workspace_root, std::time::Duration::from_secs(60))?;
+        result.diagnostic_count = diagnostics.diagnostics.len();
+        result.sample_diagnostics = sample_workspace_diagnostic_messages(&diagnostics.diagnostics);
+        Ok(result)
+    }
+}
+
+pub fn sample_workspace_diagnostic_messages(diagnostics: &[V2RaDiagnosticRecord]) -> Vec<String> {
+    diagnostics
+        .iter()
+        .take(10)
+        .map(|row| format!("{}:{}: {}", row.file_path, row.line_start, row.message))
+        .collect()
+}
+
+impl RustAnalyzerExternalOverlay {
+    /// CLI indexing already runs bounded diagnostics concurrently. Only collect
+    /// the LSIF calls here so a fallback cannot bypass its timeout.
+    pub fn collect_workspace_overlay_calls(
+        &self,
+        workspace_root: &Path,
+        build_config: &BuildConfigIdentityKey,
+    ) -> Result<V2RaOverlayExtractionResult, V2StoreQueryError> {
         let ver_out = rust_analyzer_command()
             .arg("--version")
             .output()
@@ -298,34 +323,10 @@ impl V2OverlayDiagnosticPort for RustAnalyzerExternalOverlay {
         let lsif_text = String::from_utf8_lossy(&lsif_out.stdout);
         let edges = parse_lsif_callable_overlay_edges(&lsif_text, workspace_root, build_config)?;
 
-        let diag_out = rust_analyzer_command()
-            .arg("diagnostics")
-            .arg(workspace_root)
-            .output()
-            .map_err(|e| V2StoreQueryError::ProducerCommandFailure {
-                detail: format!("failed running rust-analyzer diagnostics: {e}"),
-            })?;
-        let diag_combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&diag_out.stdout),
-            String::from_utf8_lossy(&diag_out.stderr)
-        );
-        let prefix = format!("{}/", workspace_root.display());
-        let error_lines: Vec<String> = diag_combined
-            .lines()
-            .filter(|ln| {
-                let lower = ln.to_ascii_lowercase();
-                lower.contains("error") && !lower.contains("0 errors")
-            })
-            .map(|ln| ln.trim().replace(&prefix, ""))
-            .collect();
-        let diagnostic_count = error_lines.len();
-        let sample_diagnostics = error_lines.into_iter().take(10).collect();
-
         Ok(V2RaOverlayExtractionResult {
             edges,
-            diagnostic_count,
-            sample_diagnostics,
+            diagnostic_count: 0,
+            sample_diagnostics: Vec::new(),
             rust_analyzer_version,
         })
     }
@@ -1576,6 +1577,9 @@ pub fn run_bounded_ra_subcommand(
     use std::io::Read;
     use std::process::Stdio;
 
+    if timeout.is_zero() {
+        return Ok(None);
+    }
     let mut cmd = rust_analyzer_command();
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| V2StoreQueryError::IoFailure {
@@ -1768,12 +1772,19 @@ pub fn extract_workspace_ra_diagnostics(
             timed_out: true,
         });
     };
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let diagnostics = parse_ra_diagnostics_output(&combined, workspace_root);
+    // Parse the streams independently so stderr backtraces cannot become
+    // continuation lines of the last stdout diagnostic.
+    let mut diagnostics =
+        parse_ra_diagnostics_output(&String::from_utf8_lossy(&output.stdout), workspace_root);
+    if diagnostics.is_empty() && !output.status.success() {
+        diagnostics =
+            parse_ra_diagnostics_output(&String::from_utf8_lossy(&output.stderr), workspace_root);
+        if diagnostics.is_empty() {
+            return Err(V2StoreQueryError::ProducerCommandFailure {
+                detail: format!("rust-analyzer diagnostics exited with {}", output.status),
+            });
+        }
+    }
     Ok(V2RaDiagnosticsExtraction {
         diagnostics,
         timed_out: false,
