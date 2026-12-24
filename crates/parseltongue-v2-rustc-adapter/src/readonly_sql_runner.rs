@@ -1935,7 +1935,7 @@ impl Default for V2QueryOptions {
 // ---------------------------------------------------------------------------------------------
 
 const CALL_RELATIONS_SQL: &str = "('direct_fn_def', 'indirect_fn_ptr', 'other_callable')";
-const EDGE_COLUMNS_SQL: &str = "build_config, relation, owner, target, file_path, line_start, col_start, \
+const EDGE_COLUMNS_SQL: &str = "crate_name, secondary_type, build_config, relation, owner, target, file_path, line_start, col_start, \
      evidence_source, detail_label, guard_types_json, basic_block, local_slot";
 
 /// `limit == 0` means "unbounded" for every focused verb.
@@ -2301,6 +2301,8 @@ fn file_scope_json(scope: &ResolvedSymbolScope, opts: &V2QueryOptions) -> Option
 
 #[derive(Clone, Debug)]
 struct ScopedEdgeRow {
+    crate_name: String,
+    secondary_type: Option<String>,
     build_config: String,
     build_configs: Vec<String>,
     relation: String,
@@ -2322,6 +2324,8 @@ impl ScopedEdgeRow {
         let build_config = row_str(row, "build_config").to_string();
         Self {
             build_configs: vec![build_config.clone()],
+            crate_name: row_str(row, "crate_name").replace('-', "_"),
+            secondary_type: opt("secondary_type"),
             build_config,
             relation: row_str(row, "relation").to_string(),
             owner: row_str(row, "owner").to_string(),
@@ -3387,7 +3391,7 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
         owners: std::collections::BTreeSet<String>,
         guards: std::collections::BTreeSet<String>,
     }
-    type GroupKey = (usize, u8, String, i64, String, String, String);
+    type GroupKey = (usize, u8, String, i64, Option<i64>, String, String, String);
     let mut groups: std::collections::BTreeMap<GroupKey, Acc> = std::collections::BTreeMap::new();
     let mut total_rows = 0usize;
     for row in rows {
@@ -3422,6 +3426,7 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
             class_rank,
             row.file_path.clone(),
             row.line,
+            (row.relation == "panic_abort").then_some(row.col),
             row.relation.clone(),
             parseltongue_core_row_types::normalize_mir_target_for_grouping(&canonical_target),
             drop_class,
@@ -3450,7 +3455,7 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
         .collect();
     let mut plain_rows = 0usize;
     let mut plain_groups = 0usize;
-    for ((bucket, _, file_path, line, relation, target, drop_class), acc) in groups {
+    for ((bucket, _, file_path, line, col, relation, target, drop_class), acc) in groups {
         if bucket == 1 && drop_class == "plain" && !full {
             plain_rows += acc.count;
             plain_groups += 1;
@@ -3460,6 +3465,9 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
         obj.insert("relation".into(), json!(relation));
         obj.insert("file_path".into(), json!(file_path));
         obj.insert("line_start".into(), json!(line));
+        if let Some(col) = col {
+            obj.insert("col_start".into(), json!(col));
+        }
         obj.insert("target".into(), json!(acc.display_target.unwrap_or(target)));
         obj.insert("drop_class".into(), json!(drop_class));
         obj.insert("count".into(), json!(acc.count));
@@ -3489,6 +3497,44 @@ fn aggregate_hazard_rows(rows: &[ScopedEdgeRow], visible: &[usize], full: bool) 
     }
 }
 
+fn hazard_owner_matches(scope: &ResolvedSymbolScope, row: &ScopedEdgeRow) -> bool {
+    // MIR paths are relative to the crate, while THIR includes the crate and disambiguator.
+    let owner = parseltongue_core_row_types::strip_crate_disambiguator(&row.owner);
+    if scope.classify_item_path(&owner).is_some() {
+        return true;
+    }
+    if scope.query_segments.len() < 2 || row.relation == "direct_fn_def" {
+        return false;
+    }
+    // rustc shortens unique MIR owners even inside a module. Only restore
+    // a missing qualifier when a selected definition backs it in this file.
+    if owner == scope.last_segment() && !scope.selected.is_empty() {
+        return scope.selected.iter().any(|def| {
+            row_str(def, "def_file") == row.file_path
+                && row_str(def, "symbol_id").split("::").next() == Some(row.crate_name.as_str())
+        });
+    }
+    scope
+        .classify_item_path(&format!("{}::{}", row.crate_name, owner))
+        .is_some()
+}
+
+fn dedup_hazard_sites(rows: &mut Vec<ScopedEdgeRow>, full: bool) {
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|r| {
+        seen.insert((
+            full.then(|| r.build_config.clone()),
+            r.relation.clone(),
+            parseltongue_core_row_types::strip_crate_disambiguator(&r.owner),
+            parseltongue_core_row_types::canonicalize_mir_target_for_shard_dedup(&r.target),
+            r.file_path.clone(),
+            (r.line, r.col),
+            r.basic_block.clone(),
+            r.local_slot.clone(),
+        ))
+    });
+}
+
 fn collect_hazard_rows(
     conn: &Connection,
     trimmed: &str,
@@ -3496,7 +3542,13 @@ fn collect_hazard_rows(
     impl_spans: &[ImplSpan],
     opts: &V2QueryOptions,
 ) -> Vec<ScopedEdgeRow> {
-    let relation_predicate = format!("relation NOT IN {CALL_RELATIONS_SQL}");
+    // Old snapshots have only call rows for panic targets. Never mix these
+    // with the new MIR evidence in the same build.
+    let relation_predicate = format!(
+        "(relation NOT IN {CALL_RELATIONS_SQL} OR
+        (relation='direct_fn_def' AND NOT EXISTS (SELECT 1 FROM v2_edges p
+        WHERE p.relation='panic_abort' AND p.build_config=v2_edges.build_config)))"
+    );
     let mut rows = match scope {
         None => fetch_edge_rows(
             conn,
@@ -3507,191 +3559,182 @@ fn collect_hazard_rows(
             &[normalize_lookup_path(trimmed)],
         ),
         Some(scope) => {
-            let like = format!("%{}%", scope.last_segment());
-            let mut rows: Vec<ScopedEdgeRow> = fetch_edge_rows(
+            let mut rows = fetch_edge_rows(
                 conn,
                 &format!("{relation_predicate} AND owner LIKE ?1"),
-                std::slice::from_ref(&like),
-            )
-            .into_iter()
-            .filter(|r| scope.classify_item_path(&r.owner).is_some())
-            .collect();
+                &[format!("%{}%", scope.last_segment())],
+            );
+            rows.retain(|row| hazard_owner_matches(scope, row));
             rows.extend(fetch_impl_span_edges(conn, &relation_predicate, impl_spans));
+            if let [.., parent, method] = scope.query_segments.as_slice()
+                && parent.starts_with(char::is_uppercase)
+            {
+                let spans = query_matched_impl_spans(conn, parent, opts);
+                rows.extend(
+                    fetch_impl_span_edges(conn, &relation_predicate, &spans)
+                        .into_iter()
+                        .filter(|r| r.owner.rsplit("::").next() == Some(method.as_str())),
+                );
+            }
             rows
         }
     };
-    // REQ-RUST-266.1 B: also surface MIR calls to panic/abort/unwrap/expect/bounds-check targets.
-    let call_predicate = format!("relation IN {CALL_RELATIONS_SQL}");
-    let panic_candidates = match scope {
-        None => fetch_edge_rows(
-            conn,
-            &format!(
-                "{call_predicate} AND {}",
-                sql_file_suffix_predicate("file_path")
-            ),
-            &[normalize_lookup_path(trimmed)],
-        ),
-        Some(scope) => {
-            let like = format!("%{}%", scope.last_segment());
-            let mut calls: Vec<ScopedEdgeRow> = fetch_edge_rows(
-                conn,
-                &format!("{call_predicate} AND owner LIKE ?1"),
-                std::slice::from_ref(&like),
-            )
-            .into_iter()
-            .filter(|r| scope.classify_item_path(&r.owner).is_some())
-            .collect();
-            calls.extend(fetch_impl_span_edges(conn, &call_predicate, impl_spans));
-            calls
+    rows.retain_mut(|r| {
+        if r.relation == "direct_fn_def" {
+            if !parseltongue_core_row_types::is_panic_or_abort_target(&r.target) {
+                return false;
+            }
+            r.relation = "panic_abort".to_string();
         }
-    };
-    rows.extend(
-        panic_candidates
-            .into_iter()
-            .filter(|r| parseltongue_core_row_types::is_panic_or_abort_target(&r.target))
-            .map(|mut r| {
-                r.relation = "panic_abort".to_string();
-                r
-            }),
-    );
-    if let Some(filter) = opts.file_filter.as_deref() {
-        rows.retain(|r| file_path_matches_suffix(&r.file_path, filter));
-    }
-    if opts.full {
-        let mut seen = std::collections::HashSet::new();
-        rows.retain(|r| {
-            seen.insert((
-                r.build_config.clone(),
-                r.relation.clone(),
-                r.owner.clone(),
-                r.target.clone(),
-                r.file_path.clone(),
-                (r.line, r.col),
-                r.basic_block.clone(),
-                r.local_slot.clone(),
-            ))
-        });
-    } else {
-        // Cross-shard hazard deduplication (`REQ-RUST-259.1 D`): collapse identical source sites
-        // across build_config shards and crate disambiguator / module-prefix variants while
-        // preserving distinct concrete array lengths (`[u8; 1]` != `[u8; 2]`).
-        let mut seen = std::collections::HashSet::new();
-        rows.retain(|r| {
-            seen.insert((
-                r.relation.clone(),
-                parseltongue_core_row_types::strip_crate_disambiguator(&r.owner),
-                parseltongue_core_row_types::canonicalize_mir_target_for_shard_dedup(&r.target),
-                r.file_path.clone(),
-                (r.line, r.col),
-                r.basic_block.clone(),
-                r.local_slot.clone(),
-            ))
-        });
-    }
+        opts.file_filter
+            .as_deref()
+            .is_none_or(|filter| file_path_matches_suffix(&r.file_path, filter))
+    });
+    dedup_hazard_sites(&mut rows, opts.full);
     rows
 }
 
-/// Collect MIR hazards for a file or symbol; for wrapper functions with 0 direct hazards,
-/// follow 1-hop outgoing workspace/trait callees (`REQ-RUST-261.1 B`).
+// rustc prints Vec's default allocator and fully qualified standard paths in THIR.
+fn receiver_key(ty: &str) -> String {
+    ty.replace(' ', "")
+        .replace(",std::alloc::Global>", ">")
+        .replace(",alloc::alloc::Global>", ">")
+        .replace("std::vec::", "")
+        .replace("alloc::vec::", "")
+}
+
+fn delegated_method_spans(
+    conn: &Connection,
+    trait_name: &str,
+    receiver: Option<&str>,
+    opts: &V2QueryOptions,
+) -> (Vec<ImplSpan>, bool) {
+    let mut candidates = query_impl_rows(conn, trait_name, false, opts);
+    candidates.retain(|row| extract_short_symbol_name(row_str(row, "trait_name")) == trait_name);
+    let concrete = receiver.filter(|ty| !ty.contains("/#") && !matches!(*ty, "T" | "Self" | "_"));
+    if let Some(ty) = concrete {
+        let key = receiver_key(ty);
+        let matches = |row: &Map<String, Value>| {
+            let impl_ty = receiver_key(row_str(row, "impl_type"));
+            key == impl_ty
+                || key
+                    .strip_suffix(&impl_ty)
+                    .is_some_and(|prefix| prefix.ends_with("::"))
+        };
+        if candidates.iter().any(matches) {
+            candidates.retain(matches);
+        } else {
+            // An array const parameter or a blanket impl can still match.
+            let base = |s: &str| s.split(['<', ';']).next().unwrap_or_default().to_string();
+            candidates.retain(|row| {
+                row.get("is_blanket").and_then(Value::as_bool) == Some(true)
+                    || (base(&receiver_key(row_str(row, "impl_type"))) == base(&key)
+                        && !row_str(row, "impl_generics").is_empty())
+            });
+        }
+    }
+    let spans: std::collections::BTreeSet<_> = candidates
+        .iter()
+        .map(|row| {
+            (
+                row_str(row, "file_path").to_string(),
+                row_i64(row, "line_start"),
+                row_i64(row, "line_end"),
+            )
+        })
+        .collect();
+    let ambiguous = spans.len() > 1 || (concrete.is_none() && !spans.is_empty());
+    (spans.into_iter().collect(), ambiguous)
+}
+
+/// Follow only the called method, once, with the receiver and build of each call site.
 fn collect_hazard_rows_with_delegation(
     conn: &Connection,
     query: &str,
     scope: Option<&ResolvedSymbolScope>,
     impl_spans: &[ImplSpan],
     opts: &V2QueryOptions,
-) -> (Vec<ScopedEdgeRow>, &'static str, Vec<String>) {
+) -> (Vec<ScopedEdgeRow>, &'static str, Vec<String>, bool) {
+    use parseltongue_core_row_types::{
+        extract_trait_from_callee_target, strip_crate_disambiguator,
+    };
     let direct = collect_hazard_rows(conn, query, scope, impl_spans, opts);
     if !direct.is_empty() {
-        return (direct, "direct", Vec::new());
+        return (direct, "direct", Vec::new(), false);
     }
     let Some(scope) = scope else {
-        return (Vec::new(), "none", Vec::new());
+        return (Vec::new(), "none", Vec::new(), false);
     };
-    let outgoing = collect_call_bucket(conn, scope, opts, false, impl_spans).edges;
-    if outgoing.is_empty() {
-        return (Vec::new(), "none", Vec::new());
-    }
-    let relation_predicate = format!("relation NOT IN {CALL_RELATIONS_SQL}");
-    let mut delegated_rows: Vec<ScopedEdgeRow> = Vec::new();
-    let mut delegated_from: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut seen_traits: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_direct_callees: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut calls = fetch_edge_rows(
+        conn,
+        "relation='direct_fn_def' AND owner LIKE ?1",
+        &[format!("%{}%", scope.last_segment())],
+    );
+    calls.retain(|r| {
+        hazard_owner_matches(scope, r)
+            && opts
+                .file_filter
+                .as_deref()
+                .is_none_or(|filter| file_path_matches_suffix(&r.file_path, filter))
+    });
+    calls.extend(fetch_impl_span_edges(
+        conn,
+        "relation='direct_fn_def'",
+        impl_spans,
+    ));
 
-    for callee in &outgoing {
-        let clean_target = parseltongue_core_row_types::strip_crate_disambiguator(&callee.target);
-        if let Some(trait_name) =
-            parseltongue_core_row_types::extract_trait_from_callee_target(&clean_target)
-            && seen_traits.insert(trait_name.clone())
-        {
-            let mut trait_opts = opts.clone();
-            trait_opts.file_filter = None;
-            let trait_spans = query_matched_impl_spans(conn, &trait_name, &trait_opts);
-            let span_edges = fetch_impl_span_edges(conn, &relation_predicate, &trait_spans);
-            if !span_edges.is_empty() {
-                delegated_from.insert(clean_target.clone());
-                delegated_rows.extend(span_edges);
-            }
-        }
-        // Also check direct workspace callee owners (e.g., `demo::helper`).
-        let callee_short = clean_target
-            .split('<')
-            .next()
-            .unwrap_or(&clean_target)
-            .rsplit("::")
-            .next()
-            .unwrap_or(&clean_target)
-            .trim()
-            .to_string();
-        if !callee_short.is_empty()
-            && !parseltongue_core_row_types::is_external_or_stdlib_target(
-                &clean_target,
-                &std::collections::BTreeSet::new(),
-            )
-            && seen_direct_callees.insert(callee_short.clone())
-        {
-            let mut callee_opts = opts.clone();
-            callee_opts.file_filter = None;
-            let callee_scope = resolve_symbol_scope(conn, &callee_short, &callee_opts, true);
-            if !callee_scope.selected.is_empty() {
-                let callee_edges = collect_hazard_rows(
-                    conn,
-                    &callee_short,
-                    Some(&callee_scope),
-                    &[],
-                    &callee_opts,
-                );
-                if !callee_edges.is_empty() {
-                    delegated_from.insert(clean_target);
-                    delegated_rows.extend(callee_edges);
-                }
-            }
-        }
-    }
-
-    if !opts.full {
-        let mut seen = std::collections::HashSet::new();
-        delegated_rows.retain(|r| {
-            seen.insert((
-                r.relation.clone(),
-                parseltongue_core_row_types::strip_crate_disambiguator(&r.owner),
-                parseltongue_core_row_types::canonicalize_mir_target_for_shard_dedup(&r.target),
-                r.file_path.clone(),
-                (r.line, r.col),
-                r.basic_block.clone(),
-                r.local_slot.clone(),
+    let mut delegated = Vec::new();
+    let mut sources = std::collections::BTreeSet::new();
+    let mut seen_calls = std::collections::HashSet::new();
+    let mut ambiguous = false;
+    let mut callee_opts = opts.clone();
+    callee_opts.file_filter = None;
+    callee_opts.full = true;
+    for call in calls {
+        let target = strip_crate_disambiguator(&call.target);
+        if parseltongue_core_row_types::is_external_or_stdlib_target(&target, &Default::default())
+            || !seen_calls.insert((
+                call.build_config.clone(),
+                target.clone(),
+                call.secondary_type.clone(),
             ))
-        });
+        {
+            continue;
+        }
+        let mut rows = if let Some(name) = extract_trait_from_callee_target(&target) {
+            let receiver = target
+                .strip_prefix('<')
+                .and_then(|s| s.split_once(" as "))
+                .map(|(ty, _)| ty)
+                .or(call.secondary_type.as_deref());
+            let (spans, uncertain) = delegated_method_spans(conn, &name, receiver, &callee_opts);
+            ambiguous |= uncertain;
+            let method = target.rsplit("::").next();
+            fetch_impl_span_edges(
+                conn,
+                &format!("relation NOT IN {CALL_RELATIONS_SQL}"),
+                &spans,
+            )
+            .into_iter()
+            .filter(|r| r.owner.rsplit("::").next() == method)
+            .collect()
+        } else {
+            let callee_scope = resolve_symbol_scope(conn, &target, &callee_opts, true);
+            collect_hazard_rows(conn, &target, Some(&callee_scope), &[], &callee_opts)
+        };
+        rows.retain(|r| r.crate_name != call.crate_name || r.build_config == call.build_config);
+        if !rows.is_empty() {
+            sources.insert(target);
+            delegated.extend(rows);
+        }
     }
-    if delegated_rows.is_empty() {
-        (Vec::new(), "none", Vec::new())
+    dedup_hazard_sites(&mut delegated, opts.full);
+    let mode = if delegated.is_empty() {
+        "none"
     } else {
-        (
-            delegated_rows,
-            "delegated_1hop",
-            delegated_from.into_iter().collect(),
-        )
-    }
+        "delegated_1hop"
+    };
+    (delegated, mode, sources.into_iter().collect(), ambiguous)
 }
 
 /// `parseltongue hazards <SYMBOL_OR_FILE> [--kind try|drop|guard|vtable|slice]`.
@@ -3705,7 +3748,7 @@ pub fn execute_symbol_hazards(
     let visible = resolve_visible_hazard_buckets(opts)?;
     let conn = open_readonly_connection(db_path)?;
     let trimmed = query.trim();
-    let (rows, hazard_scope, delegated_from) = if is_file_like_query(trimmed) {
+    let (rows, hazard_scope, delegated_from, ambiguous) = if is_file_like_query(trimmed) {
         collect_hazard_rows_with_delegation(&conn, trimmed, None, &[], opts)
     } else {
         let scope = resolve_symbol_scope(&conn, trimmed, opts, true);
@@ -3729,6 +3772,9 @@ pub fn execute_symbol_hazards(
     let mut out = Map::new();
     out.insert("query".into(), json!(trimmed));
     out.insert("hazard_scope".into(), json!(hazard_scope));
+    if ambiguous {
+        out.insert("delegation_ambiguous".into(), json!(true));
+    }
     if !delegated_from.is_empty() {
         out.insert("delegated_from_callees".into(), json!(delegated_from));
     }
@@ -4683,11 +4729,14 @@ pub fn execute_unified_symbol_inspect_with_options(
     let mut inspect_hazard_rows_count = 0usize;
     if wants("hazards") {
         let visible = resolve_visible_hazard_buckets(opts)?;
-        let (rows, hazard_scope, delegated_from) =
+        let (rows, hazard_scope, delegated_from, ambiguous) =
             collect_hazard_rows_with_delegation(&conn, trimmed, scope.as_ref(), &impl_spans, opts);
         inspect_hazard_rows_count = rows.len();
         let aggregate = aggregate_hazard_rows(&rows, &visible, opts.full);
         extras.push(("mir_hazards.hazard_scope", json!(hazard_scope)));
+        if ambiguous {
+            extras.push(("mir_hazards.delegation_ambiguous", json!(true)));
+        }
         if !delegated_from.is_empty() {
             extras.push(("mir_hazards.delegated_from_callees", json!(delegated_from)));
         }

@@ -42,6 +42,7 @@ pub enum SemanticRelationKind {
     NegativeGuardReleasedBeforeCall,
     VtableUnsize,
     SliceUnsize,
+    PanicAbort,
 }
 
 impl SemanticRelationKind {
@@ -57,6 +58,7 @@ impl SemanticRelationKind {
             Self::NegativeGuardReleasedBeforeCall => "negative_guard_released_before_call",
             Self::VtableUnsize => "vtable_unsize",
             Self::SliceUnsize => "slice_unsize",
+            Self::PanicAbort => "panic_abort",
         }
     }
 }
@@ -1396,31 +1398,67 @@ pub fn resolve_cfg_gate_with_enclosing(
 /// `unwrap`/`expect`, or slice-bounds-check failure site.
 pub fn is_panic_or_abort_target(target: &str) -> bool {
     let stripped = strip_crate_disambiguator(target.trim());
-    let cleaned = stripped.trim();
-    if cleaned.is_empty() {
-        return false;
-    }
-    const PANIC_PREFIXES: &[&str] = &[
-        "core::panicking::",
-        "std::panicking::",
-        "std::rt::begin_panic",
-        "core::slice::index::slice_index_fail",
-        "core::intrinsics::abort",
-        "std::process::abort",
-        "core::hint::unreachable_unchecked",
-    ];
-    if PANIC_PREFIXES.iter().any(|p| cleaned.starts_with(p)) {
+    if matches!(
+        stripped.as_str(),
+        "std::rt::begin_panic"
+            | "std::rt::panic_fmt"
+            | "std::panic::panic_any"
+            | "core::slice::index::slice_index_fail"
+            | "core::intrinsics::abort"
+            | "std::process::abort"
+    ) {
         return true;
     }
-    let is_opt_or_res = cleaned.starts_with("core::option::Option")
-        || cleaned.starts_with("std::option::Option")
-        || cleaned.starts_with("core::result::Result")
-        || cleaned.starts_with("std::result::Result");
-    if is_opt_or_res {
-        return cleaned.ends_with("::unwrap")
-            || cleaned.ends_with("::expect")
-            || cleaned.ends_with("::unwrap_err")
-            || cleaned.ends_with("::expect_err");
+    let Some((owner, method)) = stripped.rsplit_once("::") else {
+        return false;
+    };
+    if matches!(owner, "core::panicking" | "std::panicking") {
+        return method == "panic"
+            || method.starts_with("panic_")
+            || matches!(method, "begin_panic" | "assert_failed");
     }
-    false
+    let owner = owner.split_once("::<").map_or(owner, |(ty, _)| ty);
+    let mut path = owner.split("::");
+    let (Some("core" | "std"), Some(module), Some(ty), None) =
+        (path.next(), path.next(), path.next(), path.next())
+    else {
+        return false;
+    };
+    let is_impl = ty
+        .strip_prefix("{impl#")
+        .and_then(|n| n.strip_suffix('}'))
+        .is_some_and(|n| n.parse::<u32>().is_ok());
+    match module {
+        "option" if is_impl || ty == "Option" => matches!(method, "unwrap" | "expect"),
+        "result" if is_impl || ty == "Result" => {
+            matches!(method, "unwrap" | "expect" | "unwrap_err" | "expect_err")
+        }
+        _ => false,
+    }
+}
+
+/// Classify MIR terminators only. Arithmetic and other assertions are distinct from bounds checks.
+pub fn mir_panic_target(line: &str) -> Option<&str> {
+    let (statement, _) = line.trim().split_once(" -> ")?;
+    if statement.starts_with("assert(") && statement.contains("\"index out of bounds:") {
+        return Some("core::panicking::panic_bounds_check");
+    }
+    let (_, call) = statement.split_once(" = ")?;
+    // A generic argument can itself be a tuple or a function type.
+    let mut depth = 0usize;
+    let args = call.find(|ch| {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        ch == '(' && depth == 0
+    })?;
+    let target = &call[..args];
+    if target.starts_with("Option::<") || target.starts_with("Result::<") {
+        let (_, method) = target.rsplit_once("::")?;
+        return matches!(method, "unwrap" | "expect" | "unwrap_err" | "expect_err")
+            .then_some(target);
+    }
+    is_panic_or_abort_target(target).then_some(target)
 }

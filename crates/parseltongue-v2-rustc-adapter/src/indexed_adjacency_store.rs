@@ -595,6 +595,7 @@ fn parse_relation_kind(raw: &str) -> Result<SemanticRelationKind, V2StoreQueryEr
         }
         "vtable_unsize" => Ok(SemanticRelationKind::VtableUnsize),
         "slice_unsize" => Ok(SemanticRelationKind::SliceUnsize),
+        "panic_abort" => Ok(SemanticRelationKind::PanicAbort),
         other => Err(V2StoreQueryError::ParseFailure {
             detail: format!("unknown SemanticRelationKind: {other}"),
         }),

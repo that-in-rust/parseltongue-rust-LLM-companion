@@ -961,7 +961,13 @@ impl RustcThirMirCollector {
         let src_lines = self.load_source_lines()?;
         let mut rows = Vec::new();
         for spec in targets {
-            let (_, mir) = self.collect_thir_and_mir(spec)?;
+            let (thir, mir) = self.collect_thir_and_mir(spec)?;
+            rows.extend(parse_mir_panic_facts(
+                &mir,
+                &thir,
+                &spec.build_config_label,
+                &src_lines,
+            )?);
             rows.extend(parse_mir_lifecycle_facts(
                 &mir,
                 &spec.build_config_label,
@@ -1155,6 +1161,17 @@ fn parse_span_coords(raw: &str) -> Option<(String, [u32; 4], Option<u32>)> {
     ))
 }
 
+// FnDef's first substitution is Self for trait methods. Keep it separate
+// from the DefId so call identity and ranking still use the declared path.
+fn trait_self_substitution(block: &[&str], target: &str) -> Option<String> {
+    if block.get(2)?.trim() != "Binder {" || block.get(3)?.trim() != "value: [" {
+        return None;
+    }
+    parseltongue_core_row_types::extract_trait_from_callee_target(target)?;
+    let ty = block.get(4)?.trim().strip_suffix(',')?;
+    (!ty.is_empty() && ty != "]").then(|| ty.to_string())
+}
+
 fn parse_thir_calls(
     raw_thir: &str,
     build_config: &str,
@@ -1243,6 +1260,7 @@ fn parse_thir_calls(
 
             let detail_label = is_sysroot_macro_path(&span.relative_file_path)
                 .then(|| "sysroot_macro".to_string());
+            let secondary_type = trait_self_substitution(block, &target);
             rows.push(V2SemanticEdgeRecord {
                 build_config: BuildConfigIdentityKey(build_config.to_string()),
                 relation,
@@ -1253,7 +1271,7 @@ fn parse_thir_calls(
                 from_hir_call: Some(hir),
                 syntax_context: syntax_ctx,
                 detail_label,
-                secondary_type: None,
+                secondary_type,
                 basic_block: None,
                 local_slot: None,
                 guard_types: Vec::new(),
@@ -1474,6 +1492,134 @@ fn parse_mir_implicit_try(
         }
     }
     rows
+}
+
+// rustc places panic_fmt itself in library/core/src/panic.rs. Its message
+// operand retains the workspace span. Empty panic!() only has the return place.
+fn panic_macro_invocation_span(
+    preceding: &[&str],
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Option<V2SourceSpanRange> {
+    let (file, start, _) = preceding
+        .iter()
+        .find_map(|line| parse_span_coords(line.split_once("// return place in scope 0 at ")?.1))?;
+    let source = src_lines.get(&file)?;
+    let operand = preceding
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let raw = line
+                .split_once("// + span: ")
+                .or_else(|| line.split_once(" at "))?
+                .1;
+            let (path, coords, _) = parse_span_coords(raw)?;
+            (path == file && coords[0] >= start[0]).then_some(coords)
+        })
+        .unwrap_or(start);
+    let (first, last) = (start[0] as usize, operand[0] as usize);
+    let find = |line: usize| {
+        let text = source.get(line.checked_sub(1)?)?;
+        let prefix = text.split("//").next()?;
+        let offset = prefix
+            .rmatch_indices("panic!")
+            .find(|(offset, _)| {
+                let col = prefix[..*offset].chars().count() as u32 + 1;
+                (line != last || operand == start || col <= operand[1])
+                    && (line != first || col >= start[1])
+            })?
+            .0;
+        let col = prefix[..offset].chars().count() as u32 + 1;
+        Some(normalize_span(
+            &file,
+            [line as u32, col, line as u32, col + 6],
+            src_lines,
+        ))
+    };
+    if let Some(span) = (first..=last).rev().find_map(find) {
+        return Some(span);
+    }
+    // No message operand (panic!()). Stop at the end of the function.
+    for line in last + 1..=source.len() {
+        if let Some(span) = find(line) {
+            return Some(span);
+        }
+        if source[line - 1].trim_start().starts_with('}') {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_mir_panic_facts(
+    mir: &str,
+    thir: &str,
+    build_config: &str,
+    src_lines: &HashMap<String, Vec<String>>,
+) -> Result<Vec<V2SemanticEdgeRecord>, V2StoreQueryError> {
+    use parseltongue_core_row_types::{is_panic_or_abort_target, mir_panic_target};
+    let mut rows = Vec::new();
+    let mut identities = None;
+    for (owner, body) in split_mir_bodies(mir) {
+        for (index, line) in body.iter().enumerate() {
+            let Some(target) = mir_panic_target(line) else {
+                continue;
+            };
+            let Some((file, coords)) = extract_mir_span_comment(line) else {
+                continue;
+            };
+            let span = if is_workspace_source_path(&file, src_lines) {
+                normalize_span(&file, coords, src_lines)
+            } else if is_sysroot_macro_path(&file) {
+                let Some(span) = panic_macro_invocation_span(&body[..index], src_lines) else {
+                    continue;
+                };
+                span
+            } else {
+                continue;
+            };
+            // Short MIR paths can name a local struct called Option or Result.
+            // Confirm only those identities against the compiler DefId at this span.
+            let target = if target.starts_with("Option::<") || target.starts_with("Result::<") {
+                if identities.is_none() {
+                    identities = Some(
+                        parse_thir_calls(thir, build_config, src_lines)?
+                            .into_iter()
+                            .filter(|row| is_panic_or_abort_target(&row.target))
+                            .map(|row| {
+                                (
+                                    (row.span.relative_file_path, row.span.line_columns),
+                                    row.target,
+                                )
+                            })
+                            .collect::<HashMap<_, _>>(),
+                    );
+                }
+                let Some(name) = identities.as_ref().and_then(|map| map.get(&(file, coords)))
+                else {
+                    continue;
+                };
+                name.clone()
+            } else {
+                target.to_string()
+            };
+            rows.push(V2SemanticEdgeRecord {
+                build_config: BuildConfigIdentityKey(build_config.to_string()),
+                relation: SemanticRelationKind::PanicAbort,
+                owner: owner.clone(),
+                target,
+                span,
+                evidence_source: EvidenceProvenanceKind::RustcMir,
+                from_hir_call: None,
+                syntax_context: None,
+                detail_label: None,
+                secondary_type: None,
+                basic_block: None,
+                local_slot: None,
+                guard_types: Vec::new(),
+            });
+        }
+    }
+    Ok(rows)
 }
 
 pub fn parse_mir_lifecycle_facts(
