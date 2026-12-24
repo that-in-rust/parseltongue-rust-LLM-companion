@@ -13,7 +13,7 @@ pub fn paths(o: Option<i32>, r: Result<i32,i32>, s: &[i32], i: usize) {
     r.expect_err("failed");
     let _x = s[i];
 }
-pub fn abort_now() { std::process::abort() }
+pub fn abort() { std::process::abort() }
 pub fn loud() {
     panic!("oops");
 }
@@ -87,6 +87,27 @@ pub fn twice() -> Option<i32> {
 }
 #[cfg(test)]
 pub fn pair(o: Option<i32>) -> i32 { o.unwrap() + o.unwrap() }
+#[test]
+fn test_body() { Some(1).unwrap(); }
+#[test]
+fn test_delegate() { abort(); }
+pub mod wire {
+    pub struct Connection;
+    impl Connection {
+        pub async fn read_frame(o: Option<i32>) -> Option<i32> {
+            let n = o?;
+            Some(Some(n)?)
+        }
+    }
+}
+pub mod other {
+    pub struct Connection;
+    impl Connection {
+        pub async fn read_frame(o: Option<i32>) -> Option<i32> {
+            Some(o?)
+        }
+    }
+}
 "#;
 
 fn query(ws: &Path, args: &[&str]) -> Value {
@@ -240,4 +261,72 @@ fn distinct_columns_and_builds_survive_deduplication() {
     let sites = pair["mir_hazards"]["panic_abort"].as_array().unwrap();
     assert_eq!(sites.len(), 2, "{pair}");
     assert_ne!(sites[0]["col_start"], sites[1]["col_start"]);
+}
+
+#[test]
+fn workspace_panics_survive_dependency_collisions() {
+    let ws = fixture(false);
+    let inspect = query(ws.path(), &["inspect", "abort", "--sections", "hazards"]);
+    assert_eq!(inspect["dependency_collisions"], 1, "{inspect}");
+    assert_eq!(
+        inspect["mir_hazards"]["panic_abort"][0]["line_start"], 11,
+        "{inspect}"
+    );
+    for name in ["abort", "probe::abort"] {
+        let result = query(
+            ws.path(),
+            &["hazards", name, "--kind", "panic", "--file", "src/lib.rs"],
+        );
+        assert_eq!(result["total"], 1, "{result}");
+    }
+}
+
+#[test]
+fn qualified_impl_hazards_respect_namespace() {
+    let ws = fixture(false);
+    for name in ["Read::read", "probe::Read::read"] {
+        let result = query(ws.path(), &["hazards", name, "--kind", "try"]);
+        assert_eq!(result["total"], 1, "{result}");
+    }
+    for name in [
+        "wrong::Read::read",
+        "probe::other::Read::read",
+        "wrong::Read",
+    ] {
+        let result = query(ws.path(), &["hazards", name, "--full"]);
+        assert_eq!(result["totals"]["rows"], 0, "{result}");
+    }
+}
+
+#[test]
+fn test_body_owns_panics() {
+    let ws = fixture(true);
+    for name in ["test_body", "test_body#1", "probe::test_body#1"] {
+        let result = query(ws.path(), &["hazards", name, "--kind", "panic"]);
+        assert_eq!(result["hazard_scope"], "direct", "{result}");
+        assert_eq!(result["total"], 1, "{result}");
+    }
+    for name in ["wrong::test_body#1", "test_body#2", "probe::abort#1"] {
+        assert_eq!(query(ws.path(), &["hazards", name])["total"], 0, "{name}");
+    }
+    for name in ["test_delegate", "probe::test_delegate#1"] {
+        let result = query(ws.path(), &["hazards", name, "--kind", "panic"]);
+        assert_eq!(result["hazard_scope"], "delegated_1hop", "{result}");
+        assert_eq!(result["mir_hazards"]["panic_abort"][0]["line_start"], 11);
+    }
+}
+
+#[test]
+fn qualified_async_methods_retain_tries() {
+    let ws = fixture(false);
+    for (name, count) in [
+        ("read_frame", 3),
+        ("Connection::read_frame", 3),
+        ("probe::wire::Connection::read_frame", 2),
+        ("other::Connection::read_frame", 1),
+        ("wrong::Connection::read_frame", 0),
+    ] {
+        let result = query(ws.path(), &["hazards", name, "--kind", "try"]);
+        assert_eq!(result["total"], count, "{result}");
+    }
 }
