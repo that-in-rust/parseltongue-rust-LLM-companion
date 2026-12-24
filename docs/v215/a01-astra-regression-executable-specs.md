@@ -24,13 +24,17 @@ L1 owns pure identity, predicate and MIR classification. L2 uses the existing st
 | req_id | test_id | test_type | assertion | metric |
 | --- | --- | --- | --- | --- |
 | 267 | panic | compiler + CLI | real sites and negative controls | 26/26 synthetic sites, zero fallback matches |
+| 267 | panic payloads | compiler + fixture 3 | Rust 2018 macro locations survive MIR lowering | 14 panic rows including frame lines 47 and 61, 3,402 other rows |
 | 268 | delegation | compiler + adapter | Vec receiver and safe sibling | zero unrelated methods, counts match stored sites |
 | 268 | dynamic dispatch | compiler + CLI | dyn receiver discloses ambiguity, plain drops allow delegation | one try site for each wrapper |
 | 273 | full hazards | CLI | only explicit limits cap full results | 26/26 panic sites, 2 with explicit limit |
 | 269 | features | Cargo + CLI | all(a,not(b)), any(a,c) | eight combinations, zero contradictions |
 | 270 | identity | compiler + CLI | scoped callers, defs, aliases, dependencies | 1→1→1→2, 2→2→3, zero external leaks |
+| 270 | internal targets | CLI | custom library and binary names survive filtering | one internal callee each, zero external |
 | 271 | guards | compiler + adapter | nested locks, release, await, dyn elements | no post-release or slice vtable false positives |
 | 272 | lifecycle | CLI | fail, repair and switch targets | one repaired call, 2→4→6→2 target callers |
+| 272 | overlay | CLI + SQL | failed builds honor test selection and group evidence | 2→7→2 callers, two raw sources for one unchanged site |
+| 269, 272 | cache | CLI | switching feature shards restores matching diagnostics | both build orders, zero coverage conflicts |
 | 273 | budget | CLI | hints on/off, long queries and full mode | 128/512/4096/8192 byte caps, >5 definitions |
 | 274 | null | CLI | JSON and TSV | exit 0, preserved column count |
 

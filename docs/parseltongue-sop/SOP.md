@@ -30,6 +30,7 @@ Use `parseltongue schema --json .` for tables, views, columns, and enum values. 
    - Need callers that live in `tests/` or `#[cfg(test)]` modules of a multi-crate workspace? Run `parseltongue index . --tests` (or `--package P`).
    - Need bench targets too? Run `parseltongue index . --all-targets`. Want the fastest lib-only index? Pass `--no-tests`.
    - Check `include_tests`, `all_targets`, `rustc_status` and `targets_failed`. Indexing can succeed with analyzer evidence after a compiler error. Rows marked `prior-build` describe the previous successful build. Repair the error and index again before relying on those rows.
+   - When `callers` groups an unchanged caller across builds, `evidence_sources` lists the contributing sources. Use `v2_call_edges` for individual rows and columns. Identical calls on the same line can share a caller row.
 2. Immediately inspect `available_features`, `inactive_code_files`, and `example_queries` in the JSON output:
    - If the issue involves an optional feature (e.g., `serde`, `alloc`, `full`) or a target file appears in `inactive_code_files`, run `parseltongue index . --features <F>` (or `parseltongue reindex . --features <F>` for a clean slate) **immediately before querying**.
    - Use `--features package/feature` to select a workspace member's feature. When `ra_lsif_status` is `default_features_only`, definitions and references can omit active code. Check `cfg` and compiler edges for the selected build. A null gate result means mixed or missing evidence.
@@ -77,7 +78,7 @@ Use the bounded summary card when you need several sections at once:
   ```sql
   SELECT build_config, relation, owner_short, target_short, file_path, line_start, guard_types_json
   FROM v2_mir_control_flow
-  WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','vtable_unsize')
+  WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','vtable_unsize','slice_unsize','panic_abort')
     AND file_path LIKE '%<file>%'
   ORDER BY line_start;
   ```
