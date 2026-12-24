@@ -44,7 +44,9 @@ THIR_HIR_RE = re.compile(
 MIR_BODY_RE = re.compile(
     r"^fn ([^\n{]+)\{(.*?)^\}$", re.MULTILINE | re.DOTALL
 )
-MIR_LOCAL_RE = re.compile(r"^    let (?:mut )?(_\d+): ([^;]+);", re.MULTILINE)
+MIR_LOCAL_RE = re.compile(
+    r"^[ \t]+let (?:mut )?(_\d+): (.+?);[ \t]*(?://|$)", re.MULTILINE
+)
 MIR_BB_RE = re.compile(
     r"^    (bb\d+)( \(cleanup\))?: \{(.*?)^    \}$", re.MULTILINE | re.DOTALL
 )
@@ -272,12 +274,37 @@ def extract_level2_implicit_try() -> list[dict[str, Any]]:
     return rows
 
 
+def _mir_argument_types(header: str) -> dict[str, str]:
+    """Arguments are MIR locals without a corresponding let declaration."""
+    opening = header.find("(_1: ")
+    if opening == -1:
+        return {}
+
+    arguments = {}
+    start = opening + 1
+    depth = 0
+    for pos, char in enumerate(header[start:], start):
+        if depth == 0 and char in ",)":
+            local, ty = header[start:pos].strip().split(": ", 1)
+            arguments[local] = ty
+            if char == ")":
+                return arguments
+            start = pos + 1
+        elif char in "([{<":
+            depth += 1
+        elif char in ")]}" or (char == ">" and header[pos - 1] != "-"):
+            depth -= 1
+    raise ValueError(f"Unterminated MIR argument list: {header}")
+
+
 def _extract_l2_mir_facts(mir: str, build_config: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for body_m in MIR_BODY_RE.finditer(mir):
         owner = body_m.group(1).strip().split("(")[0].strip()
         body = body_m.group(2)
-        locals_map: dict[str, str] = {}
+        # The owner capture ends at the first brace, including a closure's {closure#N}.
+        header = body_m.group(0).partition("\n")[0]
+        locals_map = _mir_argument_types(header)
         for lm in MIR_LOCAL_RE.finditer(body):
             locals_map[lm.group(1)] = lm.group(2).strip()
 
@@ -321,10 +348,12 @@ def _extract_l2_mir_facts(mir: str, build_config: str) -> list[dict[str, Any]]:
                     if norm_file.startswith("src/"):
                         um = re.search(r" as (.+?) \(PointerCoercion\(Unsize", line)
                         target_ty = um.group(1).strip() if um else "unknown"
+                        # A dyn inside a slice element does not supply the outer metadata.
+                        is_trait_object = re.search(r"\bdyn\b", target_ty.partition("[")[0])
                         rows.append(
                             {
                                 "build_config": build_config,
-                                "relation": "vtable_unsize",
+                                "relation": "vtable_unsize" if is_trait_object else "slice_unsize",
                                 "owner": owner,
                                 "bb": bb_name,
                                 "target_type": target_ty,
