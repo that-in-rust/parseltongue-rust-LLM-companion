@@ -1,8 +1,226 @@
 # Parseltongue v2.1.6 candidates
 
+## Five Rust decisions in pictures
+
+**What can I safely do next?** A Rust programmer may need to retry a write, reuse a buffer or trust a success response. The five Wandlore reviews suggest giving the programmer one path through the current build, the specific value on that path and a way to challenge the answer.
+
+The diagrams below combine the [review prompt](wandlore-rust-review-prompt.md), five independent reviews of 50 files and follow-up Rust experiments. The experiments ran separately from Parseltongue. The proposed `inspect` experience would put their evidence together.
+
+~~~text
+                  parseltongue inspect <function>
+                                |
+                     Which saved build?
+                                |
+            +-------------------+-------------------+
+            |                   |                   |
+      Cargo + rustc       rust-analyzer       optional test run
+      calls, branches     names, spans        artifact, event,
+      and operands        and references      input and result
+            |                   |                   |
+            +-------------------+-------------------+
+                                |
+                   one queryable DuckDB graph
+                 /              |              \
+        where a value     which branches    what a matching
+        came from         let it through    run observed
+                 \              |              /
+                  +-------------+-------------+
+                                |
+                  one short answer with lines
+                  one limit and one next check
+~~~
+
+v2.1.5 already stores compiler calls, selected MIR hazards, symbols, references and build metadata. The proposed additions include field-level value flow, branch outcomes, matched calls and returns, and optional observations tied to a particular artifact. The programmer starts with the same command throughout.
+
+### Agent 0 — Where did my rejected batch go?
+
+~~~text
+ pending [7,8] --mem::take--> batch [7,8]   pending []
+                                  |
+                            offer rejected
+                             /          \
+            restore pending              move to quarantine
+                  |                              |
+           return Rejected                return Rejected
+                  |                              |
+         next offer [7,8]                  next offer []
+~~~
+
+We ran both functions with a sink that rejected the first offer and accepted the second. Their v2.1.5 rows had the same six direct call targets and the same kinds and counts of try, drop and cleanup edges. **The destination field decided whether retry found the records.** Show the move on the error path and the field the next attempt reads. Only the caller's policy can tell us whether quarantine was intended. [Agent 0 · Rust idioms and intent, 19 files](agent-0-rust-idioms.md)
+
+### Agent 1 — Did the right operation finish?
+
+~~~text
+  Pending request  (slot 1, generation 1)
+  Late completion  (slot 1, generation 0)
+                         |
+                 same slot? yes
+                   /          \
+          slot_only            checked
+              |                    |
+              |            same generation? no
+              v                    v
+       publish ready          skip publish
+       WRONG REQUEST
+
+  After 256 reuses of an 8-bit counter:
+  old (1,0) == current (1,0)  -->  even both checks pass
+~~~
+
+Both functions call the same helper. Follow both operands of each comparison through the branch to the write. The counterexample asks how long a late completion can survive. For DMA, ask separately when the device stops accessing the buffer. [Agent 1 · Memory and control, LR-0012 and LR-0012A](agent-1-memory-control.md)
+
+### Agent 2 — Did we write what we returned?
+
+~~~text
+  send([42]) --> 42 <= 100 --> 42 << 2 = 168
+                                   |
+             +---------------------+---------------------+
+             |                     |                     |
+          default               simulate           changed operand
+          write 168             skip write         write 168 ^ 1
+             |                     |                     |
+          Some(168)             Some(168)             Some(168)
+             |                     |                     |
+  host       168                unchanged                169
+~~~
+
+The same assertion on the return value passes in all three cases. Inspect the actual write argument, the feature selection and the observer. A device response remains an independent question. Coverage also needs identities. In Agent 2's SQL control, duplicating line 8 concealed missing line 13 while the reported count stayed eight. [Agent 2 · Compiler and build trust, 13 files](agent-2-compiler-trust.md)
+
+### Agent 3 — Can the system still make progress?
+
+~~~text
+  Five pages. Submit up to three per turn. Ready two turns later.
+
+  turn 1       turn 2       turn 3                 turn 4
+  3 in use --> 5 in use --> 3 ready                5 ready
+                            pool full? yes ------> pool full? yes --+
+                            return                 return           |
+                                                   ^                |
+                                                   +----------------+
+                                only collector keeps getting skipped
+
+  Change the order on turn 3:
+  collect 3 ready pages --> 3 free --> submit 3 --> work continues
+~~~
+
+We ran a deterministic Rust model for 12 turns with continuous demand. Checking capacity first collected **0** pages. Collecting first reclaimed **25**. Reducing the delay to one turn restored progress even with the original order. The next reviewer needs the assumptions, particularly whether another collector can run. This model measures a schedule, never production throughput. [Agent 3 · Developer journeys and handoff, 10 files](agent-3-developer-journeys.md)
+
+### Agent 4 — Can I retry the whole write?
+
+~~~text
+                 write_all("ABCD")
+                   /            \
+            accepted ""       accepted "AB"
+                   |                |
+               TimedOut         TimedOut
+                   |                |
+           retry "ABCD"        retry "ABCD"
+                   |                |
+                "ABCD"           "ABABCD"
+                                  ^^ duplicate prefix
+~~~
+
+The caller sees the same error after different amounts of progress. Show where that distinction disappeared. For an asynchronous write, the worker could still finish after timeout. A reviewer needs to know which attempt owns the buffer, which byte ranges the sink confirmed and who can reconcile an uncertain result. [Agent 4 · Runtime and failure paths, 6 files](agent-4-runtime-failures.md)
+
+### Where the reviews disagree
+
+Agent 0 wants to know whether copying a small view would release a large frame. Agent 1 would defer memory accounting until observations are available. We tested the question with two eight-byte ranges backed by `Arc<Vec<u8>>`. Weak references let us check which payloads lost their last strong owner after the views were dropped.
+
+~~~text
+  visible       backing payloads                 released on drop
+
+   8 + 8  ----> [ one 4 MiB frame ]                   4 MiB
+   8 + 8  ----> [ one 4 MiB frame ] <--- reader       0 MiB
+   8 + 8  ----> [ 4 MiB ] [ 4 MiB ]                   8 MiB
+~~~
+
+All three exposed 16 bytes. These are payload lengths in a controlled model. Allocator overhead and process RSS were outside the measurement. Show which view can retain which owner first. Quote releasable bytes only with a consistent checkpoint and evidence about other owners.
+
+### Which candidates should go first?
+
+| Priority | Candidate and decision | What would disprove its value |
+| --- | --- | --- |
+| First | Pin the selected build and freshness. Let `inspect` explain one branch, the value it guards and one write across a direct call. Start with the register and reused-slot examples. | Reviewers using the same source spans and v2.1.5 answer unfamiliar variants just as accurately and quickly. |
+| Next | Follow what survives `?`, rejection and cancellation. Connect the exact field, writer or handle to its next use. Show where the path becomes unknown. | The answer treats an intentional quarantine as data loss, or a dropped handle as confirmed cancellation. |
+| Next experiment | Attach one controlled run and its missing checks. Let another reviewer replay the counterexample without chat. Compare expected site identities against observed identities. | A duplicated site hides an omission, or a different executable at the same path inherits the previous result. |
+| Later | Explain shared memory, wake-ups and progress using explicit assumptions about owners, capacity and scheduling. | A second reader or collector changes the outcome and the answer stays the same. |
+
+Keep the Rust source authoritative. Defer a general simulator, permanent tracing, automatic edit comparisons and separate commands for every view. The candidate to test first is a short explanation assembled by hand. A second reviewer should predict the result of changing one condition before running the test.
+
+## What lets this write happen?
+
+**Start with `parseltongue inspect <function>`. Let a Rust systems programmer follow one value to a write, see which checks let it through and find a case where those checks fall short.** An agent should be able to explain the current build in a few lines. A reviewer should be able to challenge each line using the underlying DuckDB rows.
+
+### Can an old completion mark a new request ready?
+
+A driver reuses numbered slots. Each use gets a generation number. A late completion arrives for slot 1, generation 0. The pending request is slot 1, generation 1. Can that completion set the pending request's flag?
+
+Here is the proposed first answer to `inspect slot_only` in a small Rust example.
+
+~~~text
+Yes, if the caller supplies that old completion.  default:completion:lib
+src/lib.rs:11    slot 1 == 1 passes. Generation is ignored.
+src/lib.rs:12    publish receives the pending flag.
+src/driver.rs:2  *ready becomes true.
+Next check       Can the caller deliver a completion after slot reuse?
+~~~
+
+**Measured on v2.1.5.** In a disposable `#![no_std]` library, `callers publish` found both caller sites. Each has one direct edge to the same helper in another file. We read the field comparisons and branch destinations in rustc MIR separately. The helper does one thing, `*ready = true`. A host harness initialized each flag to false, called each function on all 16 ordered pairs of tickets with both fields in {0, 1}, then checked the flag against equality of both fields.
+
+| Function and condition for calling `publish` | Site | Ready | Ready for a mismatched ticket | Matching ticket missed |
+| --- | --- | ---: | ---: | ---: |
+| `slot_only` · slots equal | src/lib.rs:12 | 8/16 | 4 | 0 |
+| `checked` · slots equal and generations equal | src/lib.rs:18 | 4/16 | 0 | 0 |
+
+**The passing check still has a limit.** Both fields are `u8`. In a second run we saved the original completion, advanced the pending generation with `wrapping_add(1)` on every reuse of the same slot and called `checked` each time. The stale completion passed twice, at reuses **256 and 512**. The test deliberately kept the completion alive. To judge a driver we need its actual lifetime and reuse rules, including reset behavior. A comparison establishes equality at the branch. Whether the ticket still identifies one operation depends on the protocol. See LR-0012, OQ-LR12-186 and the eight systems questions, lines 1255–1268.
+
+**Proposed first trial.** Reproduce the table from a path through the caller and callee. Invert the generation comparison, add an early exit, then hide the callee behind an unresolved function pointer. Require the path to change with the branch and stop at the unresolved call. Fail the trial if the answer infers a store from a name, combines mutually exclusive branches or declares reuse safe from equality alone.
+
+### What can a run add?
+
+In a second Linux host experiment, `send` in a `no_std` library took the first byte of a packet. Empty packets and values above 100 returned `None`. Otherwise it shifted the byte left by two and returned that value. The default build also wrote it with `core::ptr::write_volatile`. The `simulate` feature removed the write. For input 42 both builds returned 168.
+
+| Selected library build | v2.1.5 direct write call in DuckDB | Successful returns | Watched changes from the sentinel |
+| --- | --- | ---: | ---: |
+| Default | src/lib.rs:12 | 101/257 | 101 |
+| simulate | Absent in this function | 101/257 | 0 |
+
+The harness tried every byte and an empty packet, resetting a host `u32` to `u32::MAX` before each call. GDB watched the stand-in register. Every possible write changed the sentinel in this fixture. A value-change watch can miss repeated equal stores in general. Return values agreed for all 257 cases. The experiment manually associated runs with their build variants. Device acceptance would require separate evidence from the device.
+
+**Agent 2 proposed a harder control.** Keep the write, change only its operand from `scaled` to `scaled ^ 1`. We compiled both variants with rustc 1.100.0 on x86-64 Linux and read the stand-in after each call. All 257 returns still agreed. All 101 accepted inputs produced **different register values**. Input 42 returned 168 and stored 169 in the changed variant. Knowing the site executed would still leave us one fact short. Follow the actual argument at the store and compare it with the value returned on that same path.
+
+**Proposed observation rule.** Preserve two independent answers. Was the site present in the selected build? What did this particular run observe? Attach events only when the artifact, site mapping and run agree. Show “possible, unseen in this run” only with adequate observation coverage. An incomplete trace, ambiguous mapping or mismatched binary leaves the observation unknown. A contradictory event at a supposedly absent site should reopen the mapping. Persist run evidence separately so it cannot silently change the static answer.
+
+### What does a timeout leave behind?
+
+**Agent 4 suggested testing a partial write.** We implemented an in-memory `std::io::Write` sink that accepts a fixed prefix, then returns `ErrorKind::TimedOut` on the next write. We called `write_all(b"ABCD")`, restored capacity and retried the entire message on the same sink.
+
+| Bytes accepted before error | First `write_all` result | Bytes after successful retry |
+| --- | --- | --- |
+| 0 | TimedOut | `ABCD` |
+| 2 | TimedOut | `ABABCD` |
+
+The second result contains a duplicate prefix. The failing low-level `write` accepted zero bytes in each case. Progress came from an earlier successful `write` within the same `write_all`. A useful answer would mark the point where the caller lost the progress count and ask what the sink can confirm before retry. The host test measured bytes in memory. Persistence, network delivery and resistance to duplicate requests each need their own evidence. [Rust Write contract](https://doc.rust-lang.org/std/io/trait.Write.html#method.write_all)
+
+### How should one DuckDB graph answer at several scales?
+
+| Scope | Proposed question | Evidence to follow |
+| --- | --- | --- |
+| Line | What can reach this store? | Destination place, reaching definitions, transformations and branch outcomes |
+| Function | Where can the operation fail or be skipped? | Normal return, residual, cleanup and abort paths under the selected panic strategy |
+| File | Who reads or writes this state? | Group by resolved place and owner, retain unresolved aliases and a source span for each site |
+| Across files | Whose flag does the helper set? | Match the call site, argument and parameter, dereference and return to the same caller |
+| Workspace | Which entry points can publish without a generation check? | Group distinct sites by entry point and target, drill into a witness and list unexamined targets |
+
+Store direct facts. Derive bounded paths when asked. A proposed key starts with the snapshot, Cargo build unit, body or concrete instance and MIR stage, then block and statement or terminator. Give assignments a destination, operands and projections such as a field or dereference. Preserve the branch value on each successor and the call site on argument, return and unwind links. Record the collector, span and certainty of each step. A line number alone cannot disambiguate two calls or a macro expansion.
+
+One compatible path with a concrete input can refute “this never happens.” An exhaustive claim needs coverage of every relevant alternative, including definitions lost to aliasing, indirect calls and unsupported code. Report the first gap and the number of omitted alternatives where known. Verify each compact projection by expanding it back to the original sites and comparing with the compiler and fixture oracle. See LR-0012, OQ-LR12-68, 152, 155, 168 and 249.
+
+**Identity test from another domain.** In the measured `twice<T>` fixture, `callers 'twice::<u32>'` returned all eight calls. Only lines 8 and 13 used `u32`. There was one source definition, seven distinct concrete types, seven standalone debug symbols and zero standalone symbols in the optimized binary we examined. Test that a concrete request returns the two sites or explains missing type evidence. Keep source identity, substitutions, monomorphization and surviving machine code separately queryable.
+
 ## What should an agent do first?
 
-**Give the agent one place to begin, three views of the same work and a check it can repeat after the edit.** Keep the detailed graph behind the interface. Keep the focused CLI commands for scripts and investigations. Teach the everyday path through `inspect`. Test that workflow before adding a top-level `compare` command.
+Teach the everyday path through `inspect`. Keep focused CLI commands for scripts and investigations. The interface experiments below include earlier alternatives. Defer automatic before/after review and a top-level `compare` command until current-build explanations earn their place.
 
 An issue rarely says “query live_guard_at_call.” It says **“Move audit logging outside the lock in the fast encoder.”** The agent may know neither the symbol name nor that Parseltongue can see a held lock.
 
@@ -34,24 +252,24 @@ The first product experiment can use the existing stores. Split identifiers and 
 | --- | --- | --- | --- |
 | Find | Issue phrase, symbol, file and line, compiler diagnostic or a changed hunk | Up to three locations with a reason and a distinguishing line | Module map, alternate implementations, feature gates |
 | Understand | One selected location | Caller → edit site → relevant operation, with the nearest guard, error or exit that could change the edit | Full path, sibling branches, MIR detail and exact producer |
-| Review | Working-tree diff or an explicit before/after pair | Required behavior that disappeared, new hazards, one check to run and what it misses | Per-build evidence, transitive callers and full test selection |
+| Verify | One behavior the user requires in the current build | Decisive condition, effect, one check to run and what it misses | Per-build evidence, transitive callers and full test selection |
 
 Store identities, source ranges, direct typed relations and the build that produced each fact. Keep “mentions,” “calls,” “may hold a guard,” “was executed in a test” and “has an assertion about” distinct. Join by symbol and scope where possible. Keep ambiguous joins visible. Compute neighborhoods, paths and impact when requested. Precomputing every possible path multiplies work for questions nobody has asked.
 
-**The unit an agent should carry is the selected task.** A response could include a reusable selection tied to the workspace, symbol, build and snapshot. Return an explicit choice when two selections remain plausible. On a source edit, resolve the same logical symbol again and retain the old baseline for comparison. An old line number must never silently select a new method. Two agents in the same checkout should be able to work independently.
+**The unit an agent should carry is the selected task.** A response could include a reusable selection tied to the workspace, symbol, build and snapshot. Return an explicit choice when two selections remain plausible. On a source edit, resolve the same logical symbol against the latest saved source. Mark old evidence stale and offer a refresh on request. An old line number must never silently select a new method. Two agents in the same checkout should be able to work independently.
 
 ### The smallest useful command surface
 
 These are competing interface proposals. The existing `index` prepares a workspace. Use the current `sop --install` entry point to teach the following habit in the repository skill.
 
-> When you have a Rust issue, failing diagnostic or changed line, start with inspect. Give it the words you have. Before finishing a change, inspect the diff to see which behavior disappeared and what the tests missed.
+> When you need to understand what a Rust function does or where a value goes, start with `parseltongue inspect <function>`.
 
 | Moment | Proposed invocation | What the agent learns |
 | --- | --- | --- |
 | New to the repo | `parseltongue inspect` | A small map of crates and entry points, index state and one example using a real local symbol. |
 | Starting from an issue | `parseltongue inspect "audit logging"` | Candidate locations and build differences, with no special query language. |
 | Starting from a diagnostic | `parseltongue inspect codec-core/src/lib.rs:48` | Enclosing method, selected call and the lock held at this line. |
-| Reviewing a patch | `parseltongue inspect --changes` | Changed behavior and a copyable verification command. Show what was compared, including staged and unstaged scope. |
+| Reviewing a patch (deferred) | `parseltongue inspect --changes` | Changed behavior and a copyable verification command. Show what was compared, including staged and unstaged scope. |
 
 **Discovery must happen before the agent calls the tool.** Put the task examples in the skill description, CLI help and initial index response. A tool description that says only “query code graph” requires the agent to translate the issue itself. For clients that support tool discovery, expose the same inspect contract first. Add focused operations to the active context when the result calls for them.
 
@@ -102,7 +320,7 @@ parseltongue hazards FastCodec::encode --kind guard --no-hints
 
 **A green result still leaves a design decision.** Imagine thread A captures 3 and releases the guard. Thread B captures 6 and logs it before A resumes. A future sink could see 6 then 3. If order matters, ask for an ordering rule and test that interleaving before recommending the edit. The fixture discards the count. This sequence illustrates a risk for a future sink, not an observed production failure.
 
-This suggests a practical post-edit feature. **Save what must remain and what must change as a pair.** Rediscover both after reindexing. If the required call disappears, stop there. If it remains, compare guard evidence at that exact site. If the method is unresolved or the build failed, explain which check needs another run. An agent should receive this review without knowing the names of the MIR relations.
+**Ask two questions of the current build.** Does the required call exist? Is the guard released before that exact call? If the method is unresolved or the build failed, explain which check needs another run. This works from a single current snapshot even if an agent has already edited the code.
 
 ## How soon can an agent act?
 
@@ -167,7 +385,7 @@ RUSTC_BOOTSTRAP=1 cargo rustc -p codec-core --lib -- -Zunpretty=mir -Zmir-includ
 ### What I would prototype first
 
 1. **Find a place to read immediately.** Teach the skill to begin with `inspect`. On a missing graph, return a local source lead, the relevant feature gate and the exact preparation command. Label the lead as source-only. Leave Cargo execution to an explicit request. A client that already starts indexing can let the agent read the source in parallel.
-2. **Remember the question through the edit.** Carry the caller, callee, build and guard condition in the previous response. Offer one follow-up action to recheck that selection. Report “call removed” as soon as matching compiler evidence establishes it. If it survives, keep “guard released” pending until control-flow analysis finishes. A negative answer about every workspace caller still requires coverage of every relevant target.
+2. **Recheck the current question on demand.** Resolve the caller, callee and build against saved inputs. Report “call absent in this body” when complete matching compiler evidence establishes it. If present, keep “guard released” pending until control-flow analysis finishes. A negative answer about every workspace caller still requires coverage of every relevant target.
 3. **Let work finish independently.** During explicit indexing, publish completed evidence with a source revision and build key. Show pending producers, and keep the last complete snapshot available. Discard late results for superseded revisions. Coalesce matching requests from concurrent agents. A query for a known compiler edge should wait only for evidence it needs. Measure readiness from a second process, since stderr progress alone cannot answer that query.
 4. **Preserve expensive builds.** Reuse the isolated Cargo cache across edits. Measure reuse across disposable worktrees with compatible inputs and isolate incompatible ones. For recurring projects, test a prebuilt snapshot keyed to the exact revision, build, toolchain and producer versions. Validate changed inputs before reuse. Benchmark the cost of fetching and validating it against rebuilding locally.
 
@@ -228,12 +446,12 @@ I reviewed primary documentation for the following products and adjacent develop
 | A | Source tools and Cargo | Baseline for the actual edit |
 | B | A plus today's CLI and skill | Whether an agent independently finds the current product |
 | C | B with a task-based skill description and three worked examples | Whether discoverability alone fixes the problem |
-| D | C plus a simulated inspect answer and post-edit review using the same evidence | Whether composing the answer changes the edit |
+| D | C plus a simulated inspect answer about the current code using the same evidence | Whether composing the answer changes the edit |
 
 Record whether the agent invokes the product without a hint, time to the first correct location, whether it discovers the lock before editing, whether it catches deletion despite the green test, and whether it raises ordering as an open requirement. Include tasks where ordinary source search is sufficient. Use identical revisions and fresh contexts. Keep the person grading patches blind to the arm.
 
 - **If C matches D**, ship the skill, help and examples first. Avoid building a new command.
-- **If D improves correct edits**, implement the smallest useful part of the response. Start with caller plus guard and the before/after pair.
+- **If D improves correct edits**, implement the smallest useful part of the response. Start with the call, guard and effect on the current path.
 - **If agents still miss the tool**, test a context suggestion triggered by a compiler diagnostic or workspace diff. Measure unnecessary suggestions on unrelated tasks.
 - **If agents find it but choose the wrong method**, improve ranking and symbol resolution before adding new graph relations.
 
@@ -365,4 +583,4 @@ Require eight distinct scoped pairs, zero invented u128 pairs and retained templ
 
 These are proposed gates. The v2.1.5 lookups and compiler probes above were measured. The new interfaces, agent comparison and driver experiments remain open.
 
-**First cut** — test discovery, guided inspection and post-edit review on the audit example. Use build selection and explicit coverage to support those decisions. The longer-term test is whether a second agent can challenge the first agent's conclusion after the program, compiler or operating assumptions change.
+**First cut** — test discovery and guided inspection on the audit example, then ask an independent agent to explain the slot and generation counterexample. Use build selection and explicit coverage to support those decisions. The longer-term test is whether a second agent can challenge the first agent's conclusion after the program, compiler or operating assumptions change.
