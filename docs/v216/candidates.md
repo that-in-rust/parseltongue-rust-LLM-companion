@@ -1,5 +1,7 @@
 # Parseltongue v2.1.6 candidates
 
+[Servo workflows](#how-would-a-servo-programmer-use-this) · [Code graph command survey](#code-graph-command-survey) · [Five Rust decisions](#five-rust-decisions-in-pictures) · [Proposed priorities](#which-changes-earn-a-place-in-v216)
+
 ## Five Rust decisions in pictures
 
 **What can I safely do next?** A Rust programmer may need to retry a write, reuse a buffer or trust a success response. The five Wandlore reviews suggest giving the programmer one path through the current build, the specific value on that path and a way to challenge the answer.
@@ -394,6 +396,132 @@ Rust-analyzer applies edits to a [versioned document](https://github.com/rust-la
 **Proposed trial.** Compare v2.1.5, immediate source leads, then source leads plus a targeted compiler recheck. Give fresh agents the same issue on an empty checkout, a warm checkout and after an edit. Count time to the first correct edit location, time to the first correct changed fact, time blocked, tool calls and final patch accuracy. Include a second edit during indexing, a feature flip, a broken build and two simultaneous readers. Compare every answer with a clean rebuild for the same source and selection.
 
 Start with p95 targets of 250 ms for a useful source lead or warm inspection, 1 second for the codec call check and 2 seconds for mini-redis with warm dependencies. Require zero stale-as-current or wrong-build claims and equal or better patch accuracy. Measure at least 100 repetitions per case before treating these as release gates. If the targeted path cannot match clean answers, keep the source lead and background preparation. Defer a daemon or a new top-level verb until profiling shows the remaining wait warrants one.
+
+## How would a Servo programmer use this?
+
+Open the [editable draw.io workbook](servo-rust-programmer-workflows.drawio) in diagrams.net. Pages 1–2 sketch and challenge the initial workflows. Start on page 3 to choose a route. Page 8 maps a behavior to a check that can fail. Page 9 shows how to recover when a call is missing or a build is stale. These are design exercises using the v2.1.5 command vocabulary. The Servo examples were researched from patches and tests. Execution on a Servo checkout remains unverified.
+
+| Work type | First decision | Where Parseltongue enters | What would change the next step |
+| --- | --- | --- | --- |
+| [Bug, page 4](https://github.com/servo/servo/pull/42481/files) | After the URL switches from A to B, whose load finished? | From the stack, follow `callers load_finished` into the stylesheet loader. Inspect the generation check in source. | An early return protects B but can strand A. Observe both counts before accepting the repair. |
+| [Enhancement, page 5](https://github.com/web-platform-tests/wpt/blob/master/css/cssom/HTMLLinkElement-disabled-007.html) | Can a second toggle use the same test pattern? | Read the browser test, then `inspect handle_disabled_attribute_change` in Rust. | A new public contract moves the work to feature design. A failing existing promise takes the bug route. |
+| [Feature, page 6](https://github.com/servo/servo/pull/36446) | What if the stylesheet arrives after the property was set? | Start with `inspect attribute_mutated`. Identify the link implementation, then review the loader as a second entry point. | Support both orders. Check computed style in the browser. A passing property getter covers only reflection. |
+| From scratch, page 7 | Would replaying a late request help a maintainer? | Observe triage, try a paper replay, then `index . --tests` once a small Rust classifier compiles. | Stop if the example page already answers the question. With a known outcome, even a blank file can enter the feature route. |
+
+The enhancement and replay tool are hypothetical. A fresh agent trial should score the first useful action in each route. For an empty crate, that could be choosing a discriminating fixture before invoking any graph tool. For the Servo bug, it is finding both obligations from one stack frame. [Servo testing](https://book.servo.org/contributing/testing.html)
+
+## Code graph command survey
+
+**Can a late reply mark the wrong request ready?** A caller list gets the agent to the right two functions. To answer the question, it also needs the condition that permits the write in each function. That distinction drives the proposed v2.1.6 priorities below.
+
+Five parallel reviews, 2026-12-25. Follow the links for the command inventories, example queries, editions, omissions and upstream sources. The reviewers read open-source READMEs and reference manuals, public documentation for commercial systems, and available client integrations. Coverage is bounded by what each publisher exposes. A documented private-repository feature is a claim about that product. No private tenant was tested. There is no complete register of internet code graph tools.
+
+| Start with the programmer's question | Inventory | Operation worth borrowing |
+| --- | --- | --- |
+| I know the symptom. Where do I look? | [0. Agent graph tools and MCP](agent-0-graph-assistants.md) | Carry the selected symbol and snapshot from the search result into the next call. |
+| Are these two names the same function? | [1. Semantic indexes and code search](agent-1-semantic-indexes.md) | Resolve a source range to a symbol before counting references or callers. |
+| Which input and branch let the write run? | [2. Data flow, control flow and runtime graphs](agent-2-flow-queries.md) | Start at an operand. Traverse value definitions and controlling branches separately, then check path compatibility. |
+| Which crate, feature or target puts this code in scope? | [3. Architecture, build and dependency graphs](agent-3-architecture-graphs.md) | Keep the exact build selection when reversing an edge or grouping results by module. |
+| Can a second agent reproduce this answer? | [4. Commercial and hosted platforms](agent-4-commercial-platforms.md) | Preserve the selected revision, search limits and any missing evidence when sharing a path. |
+
+**Command cross-references.** Compare [four distributions called codegraph](agent-0-graph-assistants.md#four-distributions-called-codegraph), [runtime call graphs](agent-2-flow-queries.md#which-calls-survived-the-build-or-ran) and [private repository access](agent-4-commercial-platforms.md#private-repository-access-and-graph-coverage). The spellings `codegraph`, `code-graph` and `code-graph-mcp` also occur in distinct projects.
+
+### What does a path command promise?
+
+Four different upstream projects distribute a binary called `codegraph`. Even within one project, `impact`, `callers` and `path` can traverse different relationships. Store the producer, edge kind, direction, scope and stopping condition on the result. The following are upstream interfaces, independent of the proposed Parseltongue changes.
+
+| Documented operation | What a positive result means | What remains open |
+| --- | --- | --- |
+| [Cargo](https://doc.rust-lang.org/cargo/commands/cargo-tree.html) CLI `cargo tree -e features -i PACKAGE` | A path enabling a package feature in the selected dependency graph | Whether a particular instruction runs |
+| [Sourcegraph](https://sourcegraph.com/docs/code-navigation) definition or reference navigation | A location found by the available search or index provider | Which build and concrete call executed |
+| [code-graph](https://github.com/danweinerdev/code-graph-mcp#tools) CLI `find-path` | A shortest chain through heuristic call edges. Check `cap_reached` for misses | Whether all branch outcomes on the route are compatible |
+| [Joern control](https://docs.joern.io/cpgql/control-flow-steps/) and [data](https://docs.joern.io/cpgql/data-flow-steps/) traversals `controlledBy` and `reachableByFlows` | Control dependencies and paths from sources to a use in the analysis model | Which branch was taken for this input |
+| [Lineai](https://github.com/lineai-intelligence/lineai-mcp-server#tools) MCP `lineai-graph-impact` | Bounded dependencies for the selected seeds and view | What lies beyond the depth cap or analysis gap |
+| [uftrace](https://github.com/namhyung/uftrace#readme) CLI `uftrace graph main` | A relationship recorded during one execution | What other inputs could do or whether a device accepted a write |
+
+### Same calls, same comparisons, different answer
+
+**Measured locally.** The earlier slot example removed one check. This harder variation keeps both comparisons in the program and changes only how the condition combines them. Each function in a small `#![no_std]` library calls the same helper in another file. The helper writes `true` through `&mut bool`.
+
+~~~text
+pending (slot 1, generation 1)     reply (slot 1, generation 0)
+
+        both  (&&)                         either  (||)
+        slot equal?                        slot equal?
+         |       |                          |       |
+         no     yes                         no     yes
+         |       |                          |       |
+       return   generation equal?     generation    +--> publish
+                 |       |              equal?           WRONG TICKET
+                 no     yes             |    |
+                 |       |              no  yes
+               return  publish          |    |
+               THIS INPUT            return publish
+~~~
+
+| Commands run on Linux | Observed result |
+| --- | --- |
+| `cargo tree --offline -e features` | One package, `publish_probe`. Both callers live inside it. |
+| `codebase-memory-mcp cli trace_path --project PROJECT --function-name publish --direction inbound --depth 1` | Two one-hop callers, `both` and `either`. Replace `PROJECT` with the indexed project name. |
+| `rust-analyzer lsif .` and `parseltongue refs publish` | One definition and two references, on lines 12 and 18 in the caller file. LSIF stores zero-based ranges. |
+| `parseltongue index . --no-tests` then `parseltongue inspect publish --sections calls --no-hints` | Two direct THIR call sites in `default:publish_probe:lib`. |
+| `rustc --edition 2021 --crate-name publish_probe --crate-type lib --emit=link,mir -g probe/src/lib.rs` from the parent directory | Two `Eq` operations and two `switchInt` terminators per function. For `both`, a true first comparison continues to the second. For `either`, it jumps straight to the call. |
+
+**Host check.** Using rustc and rust-analyzer 1.100.0 with Parseltongue 2.1.5, we ran a separate Rust harness against the library. Enumerate the four tickets made from slot and generation in `{0,1}`. For each of the 16 ordered pairs, initialize a fresh flag to false. Call the function and compare the flag with equality of the whole ticket.
+
+| Condition before publication | Published | Mismatches accepted | Matching pairs missed |
+| --- | ---: | ---: | ---: |
+| `a.slot == b.slot && a.generation == b.generation` | 4 | 0 | 0 |
+| `a.slot == b.slot \|\| a.generation == b.generation` | 12 | 8 | 0 |
+
+Both functions contain the same fields, comparisons and call. Counting comparisons would mislead the reviewer. For the displayed input, `either` never evaluates generation equality. The harness covers the small domain. It leaves counter wrap and the lifetime of a delayed reply open.
+
+**A second test changed only target coverage.** In a copy of the crate we added one inline `#[cfg(test)]` test calling `both` with the displayed tickets. `cargo test --lib --offline` passed. With `index . --no-tests`, `callers both` returned zero incoming calls, one unresolved reference on line 31 and a skipped `lib-test` target. After `reindex . --tests`, that line became the sole compiler-resolved caller under `default:publish_probe:lib-test`. The same source file held production code and the test. Kivgraph documents this exact limitation of recognizing tests by path in its impact report. [Kivgraph CLI](https://kivgraph.dev/docs/cli/)
+
+### One package can have two answers in one build
+
+Agent 3 raised a question about host dependencies. **We reproduced it on Linux** with Cargo resolver 2. Both dependency declarations point to the same local `wire` package. The normal dependency disables defaults. The build dependency enables `std`. The package defines `mode()` as 1 under `std` and 0 otherwise.
+
+~~~text
+                         wire 0.1.0
+                        /          \
+             build dependency    normal dependency
+             features = [std]    features = []
+                    |                   |
+             build script          no_std library
+             asserts mode() = 1    returns mode() = 0
+~~~
+
+- `cargo metadata --format-version 1 --offline` returned one resolved `wire` node with `std`. Joining that row to every consumer would put `std` on the firmware path.
+- `cargo tree --offline -e features -i wire` showed the two paths. `cargo build --offline --message-format=json` emitted two `compiler-artifact` records with the same package ID, different feature sets and distinct library paths.
+- The build script assertion passed and `cargo run --example show --offline` printed 0 through the library. Both roles used the same host architecture. This checks feature separation without a board.
+
+**Proposed identity rule.** Carry the consuming compilation unit through every hop. Preserve its package, target kind, host or target role, target triple, profile, actual features and compiler configuration within a snapshot. Retain the producer's artifact identity where available. If two units still fit the evidence, show both. Test that grouping by package and expanding again preserves both feature sets. [Cargo resolver](https://doc.rust-lang.org/cargo/reference/resolver.html#feature-resolver-version-2) · [Compiler artifacts](https://doc.rust-lang.org/cargo/reference/external-tools.html#compiler-artifacts)
+
+### What would change the roadmap?
+
+Search merged Rust patches for a precise symptom, a changed condition and a regression test. Hide the fix, give an agent the original report and ask it to predict the smallest input or event sequence that distinguishes two explanations. Then compare its prediction to the patch. This tests the value of a query before adding it to the CLI.
+
+| Evidence from real work | Candidate for Parseltongue | Test that could change the priority |
+| --- | --- | --- |
+| A Rust user needed to distinguish test-only helpers under `#[cfg(test)]` from direct `#[test]` functions. [rust-analyzer #18573](https://github.com/rust-lang/rust-analyzer/issues/18573) | Show the compiled target and the source gate independently. | Put a helper, a direct test and a function shared with production in one file. Reject a classifier that labels all three alike. |
+| Tokio stored a 15-bit tick, narrowed it to eight bits in readiness events and compared the narrowed value. Its regression test holds an old event through 256 updates. [Tokio #8331](https://github.com/tokio-rs/tokio/pull/8331/files) | Follow the value through casts to the branch that clears readiness. Show where two distinct inputs first become equal. | For ticks 0 and 256, predict equality before the patch and inequality after it. Preserve the remaining wrap at 32,768. A width warning alone misses why the cast matters. |
+| Servo could panic after switching a failed stylesheet request from A to B. The patch skips link accounting for a stale generation and still completes document cleanup. [Issue #42477](https://github.com/servo/servo/issues/42477) · [Patch #42481](https://github.com/servo/servo/pull/42481/files) | For an early return, show both the effects it prevents and the work still required on that exit. | Move the return before cleanup. A crash-only test may still pass. Require an independent observation that the old request releases its blockers and finishes once. |
+
+**Creative trial — ask for the first difference that matters.** Pick a visible effect, hold the build and input fixed and compare two candidate paths. Walk backwards to the first differing guard or operand that changes that effect. Offer one discriminating test with its predicted result. Label it as a hypothesis until a matching run exists. If the graph loses a callback, alias or a build identity, show the last supported step. A programmer can take over at that point.
+
+The Whyline connects output questions to runtime events. Flowistry explores which Rust values may influence each other. Cargo-semver-checks describes small downstream examples of API breakage. Argus evaluated goal-specific views of Rust trait failures with 25 people. These are precedents for the interaction. Whether coding agents benefit from the combination needs a separate trial. [Whyline](https://www.cs.cmu.edu/~NatProg/whyline.html) · [Flowistry](https://arxiv.org/abs/2111.13662) · [Witness](https://docs.rs/cargo-semver-checks/latest/cargo_semver_checks/struct.Witness.html) · [Argus](https://arxiv.org/abs/2504.18704)
+
+### Which changes earn a place in v2.1.6?
+
+| Order | Proposed change to the existing interface | Example that must pass | Reject the design if |
+| --- | --- | --- | --- |
+| 1 | Put coverage and one next action beside a zero count in `inspect`. Reuse the existing `callers` evidence. | “0 in lib. One unresolved reference at line 31. Include lib-test to check it.” Preserve package and feature selection. | It says “unused”, offers to rerun the same scope, or drops the unresolved location under a byte limit. |
+| 2 | Let each result carry a reusable selector with snapshot, build, symbol, site and producer. Use it to expand a row without retyping the name. | Reindex after moving the selected call. The old selector reopens its matching snapshot if available, otherwise reports that it expired. | The old line silently points to another function, or selecting one type widens to all generic calls. |
+| 3 | Store the operand and the outcome of each branch on a short route to a write. Show one concrete counterexample and expand to the underlying DuckDB rows. | Distinguish `both` from `either` on all 16 pairs. Flip the register operand while leaving the return value fixed. | It claims both checks always passed because they occur in the same function, or joins incompatible branches or builds. |
+| 4 | Aggregate the same sites by function, file and crate. Keep missing targets and indirect edges visible. | Two call sites in one file lead to one write site. Switching to a file summary preserves the two different conditions. | A summary counts two writes, converts a skipped target into zero, or loses the path back to the lines. |
+
+**First usability trial.** Give fresh agents “Can an old reply set this flag?” with no tool hint. Compare the current CLI, a guided `inspect` answer and the same answer with expandable path evidence. Score correct prediction for the mismatched ticket, correct identification of the skipped test target, number of queries and bytes read. If a short answer hides a gap, count it as incorrect. Defer new top-level commands until a task repeatedly fails through the existing entry point.
 
 ## What to borrow from other tools
 
