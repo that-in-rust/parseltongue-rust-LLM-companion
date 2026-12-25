@@ -104,6 +104,79 @@ parseltongue hazards FastCodec::encode --kind guard --no-hints
 
 This suggests a practical post-edit feature. **Save what must remain and what must change as a pair.** Rediscover both after reindexing. If the required call disappears, stop there. If it remains, compare guard evidence at that exact site. If the method is unresolved or the build failed, explain which check needs another run. An agent should receive this review without knowing the names of the MIR relations.
 
+## How soon can an agent act?
+
+**Start with the question the agent can already ask.** “I just moved audit logging. Is the call still there, and did I release the lock first?” Rechecking that one site under the original build is a smaller job than rediscovering every caller in the workspace. The useful measure is elapsed time from saving the edit to a correct answer that could change the next action.
+
+### What ships in v2.1.5
+
+| Intent | Existing command | What it does |
+| --- | --- | --- |
+| Prepare or reuse a workspace | `index` | Reuses a matching unchanged snapshot. During the default 300 s cooldown it can return a changed workspace's previous answer marked stale. |
+| Refresh the selected build now | `index --force` | Bypasses reuse and cooldown, starting from the stored dataset when available. Runs the producers for the selection. |
+| Rebuild a clean graph | `reindex` | Starts with an empty graph and replaces the snapshot. Cargo can reuse artifacts. Previous build selections can disappear. |
+| Include more targets | `--tests` or `--all-targets` | Test coverage defaults on for a single package or explicit package selection. Multi-package workspaces otherwise default to production. All targets adds benches. Feature selection is separate. |
+
+A full rebuild already exists. “Full” describes how to rebuild the graph for a selection. Even `--all-features` selects a combination, leaving other combinations unexamined. [Index dispatch](../../crates/parseltongue-cli-dispatcher-binary/src/main.rs#L559-L866) · [Compiler collection](../../crates/parseltongue-v2-rustc-adapter/src/rustc_thir_mir_collector.rs#L303-L343)
+
+### Measured response times
+
+Published [Linux x86-64 v2.1.5](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.5), 8 vCPUs, 32 GB RAM, rustc 1.100.0, embedded rust-analyzer 0.3.3146 and Codebase Memory 0.12.1. Every cell measures a fresh CLI process through exit. Production targets only, with `--no-tests --no-hints`. The audit fixture used `--features audit`. All production rebuilds reported successful rustc and complete level-two collection. Analyzer symbol coverage on audit remained default-only.
+
+| Workspace · query | First index | Warm Cargo, clean reindex | Unchanged index | inspect median / p95 | callers median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Two-crate codec](../../test-fixtures/fixture-2/) · audit_log | 8.53 s | 7.22 s | 83 ms | 95 / 133 ms | 70 ms |
+| [hex 0.4.3](https://github.com/KokaKiwi/rust-hex/tree/b2b4370b5bf021b98ee7adc92233e8de3f2de792) · decode | 11.33 s | 9.55 s | 80 ms | 146 / 200 ms | 101 ms |
+| [mini-redis 0.4.1](../../test-fixtures/fixture-3/mini-redis/) · run | 14.76 s | 6.54 s | 67 ms | 149 / 179 ms | 125 ms |
+| Parseltongue, four crates · run_index_command | 382.19 s¹ | 15.78 s | 152 ms | 98 / 116 ms | 78 ms |
+
+¹ The self-index was a clean `reindex` on an existing source copy with a new isolated compiler cache and an existing workspace target directory. The other three started with fresh workspace paths, no graph and no target directories. Registry, tool and OS caches were available throughout. These are local measurements. First runs and both self rebuilds are single observations.
+
+Warm clean medians cover three rebuilds per fixture. Ranges were 6.75–17.17 s for codec, 6.69–15.34 s for hex and 5.75–8.80 s for mini-redis. Unchanged medians use five runs. Each query uses 20 runs in sequence, with nearest-rank p95. Query times include ambiguous or incomplete answers. For example, `inspect audit_log` had zero definitions and `inspect run` on mini-redis had four.
+
+Target count alone predicts little. On hex the first default reindex took 15.74 s across four targets including tests. The next `--all-targets` took 6.25 s across five including the bench, then production alone took 6.01 s. Order and dependency reuse matter. Repeat with matching caches before budgeting a feature or target change.
+
+### Where the wait goes
+
+![A stale result in 142 ms and a 14.58 second forced refresh, with concurrent analyzer and Codebase Memory timings](images/audit-call-refresh-timeline.png)
+
+I replaced the audit call at line 48 with `std::hint::black_box(*guard);`. Ordinary `index` returned `cooldown_skipped=true` and `freshness=stale`. A subsequent caller query still returned line 48. After the forced refresh, a further 80 ms query returned zero. Restoring the line and running `index --cooldown-secs 0` took 7.44 s and brought the caller back.
+
+- **Can an agent read during a rebuild?** Yes. In a separate deletion replay, queries finished at 0.34, 2.75 and 3.51 s with the old caller marked stale, even after analyzer symbols and diagnostics finished. The first post-publication check completed at 6.49 s with zero callers. The current store publishes by renaming a completed temporary DuckDB file. [Snapshot writer](../../crates/parseltongue-v2-rustc-adapter/src/indexed_adjacency_store.rs#L714-L724)
+- **Which work blocks publication?** Compiler targets run alongside Codebase Memory, analyzer symbols and diagnostics. Codebase Memory finished last among those three companions on eight of nine warm fixture rebuilds. The CLI invokes its full mode. Compiler completion has no separate timestamp. The overlapping durations cannot be added or treated as guaranteed savings. [Companion invocation](../../crates/parseltongue-cli-dispatcher-binary/src/main.rs#L232-L262)
+- **Why six minutes on ourselves?** Both analyzer jobs finished within 14.55 s. The third target started at 6.41 s and the fourth at 375.36 s. The isolated Cargo directory was compiling DuckDB C++ sources during that interval. With the cache populated the entire rebuild took 15.78 s. The self graph occupied 4.51 MiB, the isolated target directory 8.47 GiB and the existing workspace target directory 5.23 GiB. Only the first is the graph. A fresh checkout per agent can lose substantial reuse because the isolated directory defaults to a hash of the canonical workspace path. [Cache selection](../../crates/parseltongue-cli-dispatcher-binary/src/main.rs#L198-L220)
+
+### Can we check one call first?
+
+On a new checkout, `inspect audit_log` exited 3 in 3 ms with a database error and a pointer to the SOP. A case-insensitive Rust source search for `\baudit[_ ]?log\w*` returned lines 48 and 72 in 9 ms median over 20 runs. That is enough to begin reading. It cannot establish that the call is enabled.
+
+I then tested how soon a compiler could answer a narrower question with warm dependencies. Each probe launched Cargo, collected a library MIR dump with spans and matched a specific call and source line in the dump. This is a feasibility experiment outside the CLI. It omits general identity resolution, guard analysis, graph persistence, other targets and diagnostics.
+
+| Controlled edit | Observed result | Median wall time |
+| --- | --- | ---: |
+| Codec, ten cycles of delete with audit, restore with audit, same source with audit disabled | 30/30 correct. FastCodec's call was absent, present at 48, absent. An anchored source search still matched all ten disabled cases. | 85 ms MIR, 6 ms text |
+| Mini-redis, remove and restore the command name in [Get::into_frame](../../test-fixtures/fixture-3/mini-redis/src/cmd/get.rs#L87-L91) five times | 10/10 correct. `push_bulk` at 89 disappeared while 90 remained, then both returned. Separate forced full refreshes took 6.67 s and 7.19 s. | 837 ms MIR |
+
+To replay the small probe in a disposable copy of fixture-2, alternate the edit above and its reversal. Run the second command on the restored source. Inspect the `FastCodec` encode body for a call instruction with a span, since a declaration alone also contains the name.
+
+```sh
+RUSTC_BOOTSTRAP=1 cargo rustc -p codec-core --features audit --lib -- -Zunpretty=mir -Zmir-include-spans
+RUSTC_BOOTSTRAP=1 cargo rustc -p codec-core --lib -- -Zunpretty=mir -Zmir-include-spans
+```
+
+### What I would prototype first
+
+1. **Find a place to read immediately.** Teach the skill to begin with `inspect`. On a missing graph, return a local source lead, the relevant feature gate and the exact preparation command. Label the lead as source-only. Leave Cargo execution to an explicit request. A client that already starts indexing can let the agent read the source in parallel.
+2. **Remember the question through the edit.** Carry the caller, callee, build and guard condition in the previous response. Offer one follow-up action to recheck that selection. Report “call removed” as soon as matching compiler evidence establishes it. If it survives, keep “guard released” pending until control-flow analysis finishes. A negative answer about every workspace caller still requires coverage of every relevant target.
+3. **Let work finish independently.** During explicit indexing, publish completed evidence with a source revision and build key. Show pending producers, and keep the last complete snapshot available. Discard late results for superseded revisions. Coalesce matching requests from concurrent agents. A query for a known compiler edge should wait only for evidence it needs. Measure readiness from a second process, since stderr progress alone cannot answer that query.
+4. **Preserve expensive builds.** Reuse the isolated Cargo cache across edits. Measure reuse across disposable worktrees with compatible inputs and isolate incompatible ones. For recurring projects, test a prebuilt snapshot keyed to the exact revision, build, toolchain and producer versions. Validate changed inputs before reuse. Benchmark the cost of fetching and validating it against rebuilding locally.
+
+Rust-analyzer applies edits to a [versioned document](https://github.com/rust-lang/rust-analyzer/blob/bf6b2099d6351c37039b01447a9bb64f9a54a586/crates/rust-analyzer/src/handlers/notification.rs#L105-L135) and [cancels superseded analysis](https://github.com/rust-lang/rust-analyzer/blob/bf6b2099d6351c37039b01447a9bb64f9a54a586/crates/ide/src/lib.rs#L192-L203). Borrow that revision discipline. Use [rustc's dependency validation](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html) to guide when to recheck dependents. A changed file is a starting signal. Features, manifests, dependency changes, proc macros and [build script inputs](https://doc.rust-lang.org/cargo/reference/build-scripts.html#change-detection) can affect untouched files. Widen the refresh whenever dependency coverage is incomplete.
+
+**Proposed trial.** Compare v2.1.5, immediate source leads, then source leads plus a targeted compiler recheck. Give fresh agents the same issue on an empty checkout, a warm checkout and after an edit. Count time to the first correct edit location, time to the first correct changed fact, time blocked, tool calls and final patch accuracy. Include a second edit during indexing, a feature flip, a broken build and two simultaneous readers. Compare every answer with a clean rebuild for the same source and selection.
+
+Start with p95 targets of 250 ms for a useful source lead or warm inspection, 1 second for the codec call check and 2 seconds for mini-redis with warm dependencies. Require zero stale-as-current or wrong-build claims and equal or better patch accuracy. Measure at least 100 repetitions per case before treating these as release gates. If the targeted path cannot match clean answers, keep the source lead and background preparation. Defer a daemon or a new top-level verb until profiling shows the remaining wait warrants one.
+
 ## What to borrow from other tools
 
 I reviewed primary documentation for the following products and adjacent developer tools. The last column is a Parseltongue proposal. The local probes above are the hands-on comparison. These tools cover different languages and scopes.
