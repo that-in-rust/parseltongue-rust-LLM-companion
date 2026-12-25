@@ -1,5 +1,173 @@
 # Parseltongue v2.1.6 candidates
 
+## What should an agent do first?
+
+**Give the agent one place to begin, three views of the same work and a check it can repeat after the edit.** Keep the detailed graph behind the interface. Keep the focused CLI commands for scripts and investigations. Teach the everyday path through `inspect`. Test that workflow before adding a top-level `compare` command.
+
+An issue rarely says “query live_guard_at_call.” It says **“Move audit logging outside the lock in the fast encoder.”** The agent may know neither the symbol name nor that Parseltongue can see a held lock.
+
+![Proposed response to a plain-language audit request, showing the edit site, live mutex, ordering question and source ranges](images/issue-to-edit-site.png)
+
+*Concept mockup. The issue supplies “fast encoder.” If the agent has only the phrase “audit logging,” show the matched helper and its caller, with a reason for each match. The ordering question is a review prompt. Compiler evidence alone cannot tell us whether order matters to the customer.*
+
+### Where the current experience breaks
+
+I tried these entry points on v2.1.5 against [fixture-2](../../test-fixtures/fixture-2/). The task was to find the code and make a change. The existing commands already contain most of the information.
+
+| What the agent knows | What happened | Candidate response |
+| --- | --- | --- |
+| Only the words “audit logging” | `inspect "audit logging"` treated the phrase as a symbol, found nothing and offered five examples including SQL. Its first example lost the quotes. | Search for nearby identifiers in this workspace. Show the feature and helper together. Supply structured arguments the agent can reuse safely. |
+| The method is called encode | `inspect encode` returned 7,233 bytes with the trait and two implementations. | Give three choices with distinguishing behavior. FastCodec calls audit_log. CompactCodec reverses bytes. Codec declares the method. |
+| The exact name audit_log | `inspect audit_log` found a caller, no definition and no example queries. | Offer the missing source body and the live guard at the caller. A partially successful answer deserves guidance too. |
+| It wants to learn inspect | `inspect --help` reported an unknown option and printed usage. | Make per-command help work. Show a realistic issue, the first query and a follow-up that depends on the result. |
+| It already knows the internals | Bundled Codebase Memory found the audit feature and helper with a name pattern. `hazards FastCodec::encode --kind guard` exposed the guard at line 48. | Join those results for the agent. Keep the exact commands available for reproduction. |
+
+The first product experiment can use the existing stores. Split identifiers and phrases, try exact and prefix matches within the workspace, then rank candidate locations using the matching build and callers. Semantic search is useful for synonyms. In a separate whole-repository CocoIndex search, “audit logging” ranked an evaluation JSON file first. Restrict retrieval to the selected workspace and show why a match ranks highly. A search hit is a lead until its identity resolves.
+
+### One graph or several?
+
+![Three views of the same code, selecting the implementation, following a guard through the call and reviewing the edit](images/one-index-three-views.png)
+
+**One logical graph, several sources of evidence, small views built for the current decision.** A shared identity lets the agent move between these views without spelling the symbol again. Physical storage can stay separate. Codebase Memory already knows the source structure. DuckDB already holds compiler and analyzer rows.
+
+| View | What brings the agent here | What to show first | What expands on demand |
+| --- | --- | --- | --- |
+| Find | Issue phrase, symbol, file and line, compiler diagnostic or a changed hunk | Up to three locations with a reason and a distinguishing line | Module map, alternate implementations, feature gates |
+| Understand | One selected location | Caller → edit site → relevant operation, with the nearest guard, error or exit that could change the edit | Full path, sibling branches, MIR detail and exact producer |
+| Review | Working-tree diff or an explicit before/after pair | Required behavior that disappeared, new hazards, one check to run and what it misses | Per-build evidence, transitive callers and full test selection |
+
+Store identities, source ranges, direct typed relations and the build that produced each fact. Keep “mentions,” “calls,” “may hold a guard,” “was executed in a test” and “has an assertion about” distinct. Join by symbol and scope where possible. Keep ambiguous joins visible. Compute neighborhoods, paths and impact when requested. Precomputing every possible path multiplies work for questions nobody has asked.
+
+**The unit an agent should carry is the selected task.** A response could include a reusable selection tied to the workspace, symbol, build and snapshot. Return an explicit choice when two selections remain plausible. On a source edit, resolve the same logical symbol again and retain the old baseline for comparison. An old line number must never silently select a new method. Two agents in the same checkout should be able to work independently.
+
+### The smallest useful command surface
+
+These are competing interface proposals. The existing `index` prepares a workspace. Use the current `sop --install` entry point to teach the following habit in the repository skill.
+
+> When you have a Rust issue, failing diagnostic or changed line, start with inspect. Give it the words you have. Before finishing a change, inspect the diff to see which behavior disappeared and what the tests missed.
+
+| Moment | Proposed invocation | What the agent learns |
+| --- | --- | --- |
+| New to the repo | `parseltongue inspect` | A small map of crates and entry points, index state and one example using a real local symbol. |
+| Starting from an issue | `parseltongue inspect "audit logging"` | Candidate locations and build differences, with no special query language. |
+| Starting from a diagnostic | `parseltongue inspect codec-core/src/lib.rs:48` | Enclosing method, selected call and the lock held at this line. |
+| Reviewing a patch | `parseltongue inspect --changes` | Changed behavior and a copyable verification command. Show what was compared, including staged and unstaged scope. |
+
+**Discovery must happen before the agent calls the tool.** Put the task examples in the skill description, CLI help and initial index response. A tool description that says only “query code graph” requires the agent to translate the issue itself. For clients that support tool discovery, expose the same inspect contract first. Add focused operations to the active context when the result calls for them.
+
+**After the first answer, reveal just the next useful action.** For example, when a caller has a live guard, return the following optional machine-readable continuation. This command works on the released CLI from the fixture root. The response shape is proposed.
+
+```json
+{
+  "reason": "FastCodec holds a mutex while calling audit_log at line 48.",
+  "next": {
+    "label": "See which other calls run under this lock",
+    "argv": ["parseltongue", "hazards", "FastCodec::encode", "--kind", "guard"]
+  }
+}
+```
+
+A model can pass the argument array directly. A terminal can display the label and a quoted command. Keep query results on stdout. A fresh unindexed checkout should offer the appropriate index command and disclose what it will build. A read-only query should never silently launch Cargo. Existing callers retain their current JSON unless they opt into the new experience.
+
+## A real edit that the tests missed
+
+![Measured smoke-test results and graph checks for the original, moved and deleted audit call](images/three-green-test-runs.png)
+
+I ran the same [smoke test](../../test-fixtures/fixture-2/codec-core/tests/smoke.rs#L4-L11) three times in a disposable copy. It checks compactness and encoded bytes. All three runs passed. Each production index reported successful rustc collection, complete level-two coverage and untruncated caller and guard results.
+
+| Version | Direct call from FastCodec | Live guard at that call | Review decision for “keep the call and release first” |
+| --- | --- | --- | --- |
+| Original | Line 48 | Yes | Change required |
+| Moved | Line 51 | No reported guard. Source explicitly drops it. | Both structural checks satisfied. Ordering still open. |
+| Deleted | Absent | No site to examine | Reject. The required call disappeared. |
+
+For the moved variant, keep the existing audit attribute and replace its single statement with this block. For the deleted variant, remove the attribute and call from the original.
+
+```rust
+{
+    let total = *guard;
+    drop(guard);
+    audit_log(total);
+}
+```
+
+Run these existing commands from each fixture copy. Match the guard row by target and owner. Line 48 also contains a dereference, so line number alone is insufficient.
+
+```sh
+cargo test -p codec-core --features audit --test smoke
+parseltongue index --features audit --no-tests --force --no-hints
+parseltongue callers audit_log --no-hints
+parseltongue hazards FastCodec::encode --kind guard --no-hints
+```
+
+**A green result still leaves a design decision.** Imagine thread A captures 3 and releases the guard. Thread B captures 6 and logs it before A resumes. A future sink could see 6 then 3. If order matters, ask for an ordering rule and test that interleaving before recommending the edit. The fixture discards the count. This sequence illustrates a risk for a future sink, not an observed production failure.
+
+This suggests a practical post-edit feature. **Save what must remain and what must change as a pair.** Rediscover both after reindexing. If the required call disappears, stop there. If it remains, compare guard evidence at that exact site. If the method is unresolved or the build failed, explain which check needs another run. An agent should receive this review without knowing the names of the MIR relations.
+
+## What to borrow from other tools
+
+I reviewed primary documentation for the following products and adjacent developer tools. The last column is a Parseltongue proposal. The local probes above are the hands-on comparison. These tools cover different languages and scopes.
+
+### Help the agent discover where to begin
+
+| Tool and source | Interaction worth studying | Candidate for Parseltongue |
+| --- | --- | --- |
+| [Aider repository map](https://aider.chat/docs/repomap.html) | Ranks relevant portions of a repository map for the conversation. | Start with a few symbols around the issue and expand a branch on demand. |
+| [CocoIndex Code](https://github.com/cocoindex-io/cocoindex-code) | Searches syntax-aware code chunks by meaning. | Accept issue vocabulary, restrict candidates to workspace sources and resolve them against the selected build. |
+| [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) | Connects source structure, documentation and change impact. | Reuse the bundled project identity to find a feature, its declaration and a source span in one request. |
+| [Sourcegraph](https://sourcegraph.com/docs/code-navigation) | Offers search-based navigation and precise indexed symbol navigation. | Start from text when necessary. Upgrade a tentative result to a resolved identity and label the transition. |
+| [Serena](https://oraios.github.io/serena/01-about/035_tools.html) | Provides symbol search and referencing-symbol operations. | Carry the selected symbol into caller and reference lookups automatically. |
+| [Agent Skills](https://agentskills.io/specification) | Loads descriptions before detailed instructions. | Put trigger examples in the skill description so an agent can discover lock and feature checks before reading the SOP. |
+| [Anthropic tool search](https://www.anthropic.com/engineering/advanced-tool-use) | Discovers tool definitions on demand and uses examples to guide invocation. | Test a single visible inspect tool against exposing the whole command catalogue at startup. |
+
+### Let the agent follow a path without losing its place
+
+| Tool and source | Interaction worth studying | Candidate for Parseltongue |
+| --- | --- | --- |
+| [GitNexus](https://github.com/abhigyanpatwari/GitNexus/blob/main/docs/mcp-reference.md) | Queries execution flows, traces symbols and maps a Git diff to affected processes. | Start from a changed line and show the nearest affected entry point alongside the direct caller. |
+| [CodeGraphContext](https://github.com/CodeGraphContext/CodeGraphContext) | Offers symbol search, call chains and exported diagrams. | Give a reviewer one reproducible chain with expandable source locations. |
+| [Joern](https://docs.joern.io/code-property-graph/) | Connects syntax, control flow and data flow in a property graph. | Preserve distinct relationship types behind a common identity. Expose only those needed for the question. |
+| [CodeQL path queries](https://codeql.github.com/docs/writing-codeql-queries/creating-path-queries/) | Shows intermediate steps between a source and a destination. | Show the guard acquisition, call and release with a source span for each supported step. |
+| [CodeSee](https://docs.codesee.io/docs/explore-your-map) | Opens folders selectively and hides unrelated files. | Collapse dependencies and generated code until they explain the selected behavior. |
+| [CodeTour](https://github.com/microsoft/codetour) | Records and replays guided source walkthroughs. | Let another agent replay a short review path and identify any stale stops. |
+| [GitDiagram](https://github.com/ahmedkhaleel2004/gitdiagram) | Starts with a repository overview and a narrated explanation. | Offer a short orientation for humans using the same source locations the agent receives. |
+| [cargo-modules](https://github.com/regexident/cargo-modules) | Shows the internal structure of Rust crates. | Begin a Rust map with crates, modules and public entry points. |
+| [cargo tree](https://doc.rust-lang.org/cargo/commands/cargo-tree.html) | Inverts dependencies and shows feature activation. | Explain which package enabled a feature and which downstream packages rely on it. |
+
+### Help the agent finish a change
+
+| Tool and source | Interaction worth studying | Candidate for Parseltongue |
+| --- | --- | --- |
+| [Nx](https://nx.dev/docs/features/explore-graph) | Opens a focused project graph and shows affected tasks. | Turn the current diff into a small candidate set of Cargo checks and explain inclusion. |
+| [Graphify](https://docs.graphify.com/cookbooks/pr-blast-radius) | Connects changed symbols with callers, callees and linked tests. | Bring related tests into the change review, including the missing assertion in the smoke example. |
+| [CodeScene](https://codescene.io/docs/guides/technical/hotspots.html) | Prioritizes technical debt using development activity and code health. | Use recent change frequency as a tie-breaker for inspection, independently of semantic evidence. |
+| [dependency-cruiser](https://github.com/sverweij/dependency-cruiser) | Validates dependency rules and reports violations. | Turn repeated review questions into named, replayable structural checks. |
+| [rust-analyzer](https://github.com/rust-lang/rust-analyzer/blob/bf6b2099d6351c37039b01447a9bb64f9a54a586/crates/ide/src/runnables.rs#L201-L271) | Follows usages from a source position to find related tests. | Identify one test starting from the edit site, and show the reference path that connected it. |
+| [cargo-nextest](https://nexte.st/docs/filtersets/) | Selects tests using package, dependency and test filters. | Return an exact runnable selection and show the scope it excludes. |
+| [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) | Reports instrumented source coverage. | Distinguish a related test, an executed line and a checked outcome. Deleting the call is a stronger test of the assertion. |
+
+## Which experience should we test first?
+
+**Run a blind first-use trial before changing the graph schema.** Give fresh agents the issue text, a checkout and the same underlying evidence. Avoid naming Parseltongue or any command in the task. Otherwise the experiment gives away the discovery step.
+
+| Arm | What the agent sees | What the comparison isolates |
+| --- | --- | --- |
+| A | Source tools and Cargo | Baseline for the actual edit |
+| B | A plus today's CLI and skill | Whether an agent independently finds the current product |
+| C | B with a task-based skill description and three worked examples | Whether discoverability alone fixes the problem |
+| D | C plus a simulated inspect answer and post-edit review using the same evidence | Whether composing the answer changes the edit |
+
+Record whether the agent invokes the product without a hint, time to the first correct location, whether it discovers the lock before editing, whether it catches deletion despite the green test, and whether it raises ordering as an open requirement. Include tasks where ordinary source search is sufficient. Use identical revisions and fresh contexts. Keep the person grading patches blind to the arm.
+
+- **If C matches D**, ship the skill, help and examples first. Avoid building a new command.
+- **If D improves correct edits**, implement the smallest useful part of the response. Start with caller plus guard and the before/after pair.
+- **If agents still miss the tool**, test a context suggestion triggered by a compiler diagnostic or workspace diff. Measure unnecessary suggestions on unrelated tasks.
+- **If agents find it but choose the wrong method**, improve ranking and symbol resolution before adding new graph relations.
+
+The rest of this document covers the evidence each experience needs and the longer-term Deterministic Compute vision.
+
+## What can the graph establish?
+
 **Can an agent tell the difference between calling an audit function and recording an audit event?**
 
 In our own fixture, [FastCodec::encode](../../test-fixtures/fixture-2/codec-core/src/lib.rs#L40-L52) calls `audit_log(*guard)` when the audit feature is enabled. The [entire implementation](../../test-fixtures/fixture-2/codec-core/src/lib.rs#L71-L74) is `let _ = total_bytes;`. It discards the argument.
@@ -42,7 +210,7 @@ Keep the caller identical and change only what the callee promises. The graph ca
 
 The same question appears in all three proposed [workload operating systems](https://github.com/deterministic-compute/explorations-202612/blob/14c10ffeb1ff2618256d24ed081c08c7c561b2b2/docs/deterministic-compute-master-prompt.md#three-operating-systems). A broker must distinguish accepting a write from satisfying its replication policy. A checkout service must distinguish a lost reply from a failed reservation. An aggregation job must distinguish an exact total from the subtotal available when memory ran out. In each case, find the line that publishes success and work backwards to the evidence required there.
 
-## Ranked candidates
+## Supporting capabilities
 
 ### 1. Carry the build through every answer
 
@@ -88,7 +256,7 @@ The last sentence illustrates an agent's interpretation. Start by returning the 
 
 ### 4. Compare one change at a time
 
-**Only new verb worth trialing first.** Simulate `parseltongue compare alert --from default:pager:bin:pager --to live:pager:bin:pager` using stored rows. Show the added call, removed call and both locations. Reverse the inputs and require the inverse result. Missing coverage cannot establish a removal.
+**Alternative to the guided review.** Compare two explicit builds by simulating `parseltongue compare alert --from default:pager:bin:pager --to live:pager:bin:pager` using stored rows. Show the added call, removed call and both locations. Reverse the inputs and require the inverse result. Missing coverage cannot establish a removal.
 
 Then try a four-build review. Let a maintainer change code and upgrade rustc together. Keep dependencies, features, target and workload fixed.
 
@@ -124,4 +292,4 @@ Require eight distinct scoped pairs, zero invented u128 pairs and retained templ
 
 These are proposed gates. The v2.1.5 lookups and compiler probes above were measured. The new interfaces, agent comparison and driver experiments remain open.
 
-**First cut** — build selection and honest coverage, evaluated with the audit example. The longer-term test is whether a second agent can challenge the first agent's conclusion after the program, compiler or operating assumptions change.
+**First cut** — test discovery, guided inspection and post-edit review on the audit example. Use build selection and explicit coverage to support those decisions. The longer-term test is whether a second agent can challenge the first agent's conclusion after the program, compiler or operating assumptions change.
