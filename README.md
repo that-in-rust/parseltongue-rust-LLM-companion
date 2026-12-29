@@ -1,648 +1,490 @@
-```
-╔═════════════════════════════════════════════════════════════════════════════╗
-║                                                                             ║
-║                           🚧 WORK IN PROGRESS 🚧                            ║
-║                                                                             ║
-╠═════════════════════════════════════════════════════════════════════════════╣
-║                                                                             ║
-║   📦 Latest Stable: v1.7.2 (2026-02-12) → WORKS                             ║
-║                                                                             ║
-║   ✅ What Works:                                                            ║
-║      • Parse codebase with TreeSitter (12 languages)                       ║
-║      • Build dependency graph in CozoDB                                    ║
-║      • Query via HTTP API (26 endpoints)                                   ║
-║      • Blast radius, reverse callers, centrality, etc.                     ║
-║      • Incremental reindexing via file watcher                             ║
-║                                                                             ║
-║   ⚠️  Known Limitations (being addressed in v2.0):                          ║
-║      • Search is O(n) full-scan, not indexed                               ║
-║      • Graph algorithms run in Rust, not in CozoDB native                  ║
-║      • No secondary indices for reverse lookups                            ║
-║      • Unresolved import references mixed with production code             ║
-║      • Schema richer than product (temporal fields underutilized)          ║
-║                                                                             ║
-║   🗓️  v2.0 Work: Starting May 2026                                          ║
-║      Author is currently busy on other open source projects.               ║
-║                                                                             ║
-║   💭 Honest Note: Upon review, we found architectural improvements needed. ║
-║      v2.0 will address these. v1.7.2 proves the concept works.             ║
-║                                                                             ║
-╚═════════════════════════════════════════════════════════════════════════════╝
-```
-
-**Download the latest stable binary**: [v1.7.2](https://github.com/that-in-rust/parseltongue-dependency-graph-generator/releases/tag/v1.7.2)
-
 # Parseltongue
 
+**The Rust compiler layer for [Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp).**
 
-```bash
-# Index your codebase
-parseltongue pt01-folder-to-cozodb-streamer ./my-project --db "rocksdb:mycode.db"
+AI coding agents work better when they have a map of the code. Codebase Memory builds that map. Parseltongue adds what only the Rust compiler knows, and ships with Codebase Memory inside, in one binary.
 
-# Start the HTTP server (default port: 7777)
-parseltongue pt08-http-code-query-server --db "rocksdb:mycode.db"
+**v2.1.5** · [Download binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.5) · [CLI reference](#6-cli-reference) · [Build verification and limits](#8-build-verification-and-limits)
 
-# Query from your LLM agent
-curl http://localhost:7777/codebase-statistics-overview-summary
+Built during my AI residency at Lossfunk. You do not need to know Rust to read this page.
+
+Download the binary for Linux x86-64, macOS Apple Silicon or macOS Intel. Make it executable with `chmod +x`, rename it to `parseltongue` and put it on your `PATH`. The release bundles Codebase Memory and rust-analyzer. Indexing also needs Cargo, rustc and the build dependencies of the workspace.
+
+From a Rust workspace, try these commands with a function name from your project.
+
+```sh
+parseltongue --version
+parseltongue index .
+parseltongue inspect main
+parseltongue callees main --internal-only
+parseltongue hazards main --kind panic
 ```
+
+**The story in four lines**
+
+| Step | In one line |
+|---|---|
+| **Situation** | AI agents now edit large codebases. To do it well they need a map of the code. |
+| **Complication** | In Rust, part of what a program does is decided by the compiler and never written in the source. A map made from source cannot show it. |
+| **Question** | Can we hand agents the compiler's own answers, without making them run the compiler every time they have a question? |
+| **Answer** | Parseltongue: ask the compiler once, store its answers in a small database next to the Codebase Memory map. |
 
 ---
 
-## LLM Agent System Prompt
+## 1. Situation: agents need a map
 
-Copy this block into your LLM agent's system prompt. It contains every endpoint with exact parameter names — no guessing required.
+An AI agent that fixes a bug does not read the whole codebase. It looks things up. The better its lookups, the fewer files it reads and the fewer wrong edits it makes.
+
+There are three levels of lookup:
 
 ```text
-PARSELTONGUE CODE ANALYSIS API — Base URL: http://localhost:7777
-All responses: {"success": bool, "endpoint": str, "data": {…}, "tokens": int}
-Entity keys look like: language:type:name:file_path:line_range (e.g. rust:fn:main:src_main_rs:1-50)
-All query endpoints accept optional ?scope=L1||L2 to filter by folder.
-
-STEP 1 — ORIENT (no params needed)
-  GET /server-health-check-status                              → server ok + uptime
-  GET /codebase-statistics-overview-summary                    → entity count, edge count, languages
-  GET /folder-structure-discovery-tree                          → L1/L2 folder tree with entity counts
-  GET /api-reference-documentation-help                        → full API docs with examples
-
-STEP 2 — FIND ENTITIES
-  GET /code-entities-list-all                                  → all entities (data.total_count, data.entities[])
-  GET /code-entities-list-all?entity_type=function             → filter by type
-  GET /code-entities-search-fuzzy?q=PATTERN                    → fuzzy name search (data.total_count, data.entities[])
-  GET /code-entity-detail-view?key=ENTITY_KEY                  → full source code of one entity
-
-STEP 3 — TRACE DEPENDENCIES
-  GET /dependency-edges-list-all                               → all edges (from_key, to_key, edge_type)
-  GET /reverse-callers-query-graph?entity=ENTITY_KEY           → who calls this entity
-  GET /forward-callees-query-graph?entity=ENTITY_KEY           → what does this entity call
-  GET /blast-radius-impact-analysis?entity=ENTITY_KEY&hops=N   → transitive impact (default hops=2)
-
-STEP 4 — ANALYZE ARCHITECTURE
-  GET /circular-dependency-detection-scan                      → circular dependency cycles
-  GET /complexity-hotspots-ranking-view?top=N                  → most coupled entities (default top=10)
-  GET /semantic-cluster-grouping-list                           → module groupings
-  GET /strongly-connected-components-analysis                   → Tarjan SCC cycle detection
-  GET /technical-debt-sqale-scoring                             → ISO 25010 SQALE debt scores
-  GET /kcore-decomposition-layering-analysis                    → core/mid/peripheral layers
-  GET /centrality-measures-entity-ranking?method=pagerank       → entity importance (method: pagerank|betweenness)
-  GET /entropy-complexity-measurement-scores                    → Shannon entropy per entity
-  GET /coupling-cohesion-metrics-suite                          → CK metrics: CBO, LCOM, RFC, WMC
-  GET /leiden-community-detection-clusters                      → Leiden community detection
-
-STEP 5 — CONTEXT FOR LLM
-  GET /smart-context-token-budget?focus=ENTITY_KEY&tokens=N    → optimal code context within token budget
-
-STEP 6 — DIAGNOSTICS
-  GET /file-watcher-status-check                               → file watcher status
-  POST /incremental-reindex-file-update?path=FILE_PATH         → reindex one file
-  GET /ingestion-coverage-folder-report?depth=N                → per-folder parse coverage
-  GET /ingestion-diagnostics-coverage-report                   → full diagnostics report
-  GET /ingestion-diagnostics-coverage-report?section=summary   → summary only (saves tokens)
-  GET /ingestion-diagnostics-coverage-report?section=word_coverage    → per-file coverage
-  GET /ingestion-diagnostics-coverage-report?section=test_entities   → excluded test functions
-  GET /ingestion-diagnostics-coverage-report?section=ignored_files   → skipped files
-
-WORKFLOW: Orient → Search → Read code → Trace callers → Check blast radius → Get LLM context
+  Level 1: grep            Level 2: a code graph       Level 3: compiler-grade analysis
+  finds TEXT               knows STRUCTURE             knows WHAT THE COMPILER KNOWS
+  "where is this word?"    "how is the code wired?"    "what will this build really do?"
 ```
+
+Level 3 is static analysis done the way the Rust compiler does it. Parseltongue uses two engines for it. Code that builds, we build, and record what the real compiler decided. Code that does not build yet, we analyse with rust-analyzer, a library that simulates the compiler.
+
+```text
+                   Level 3: compiler-grade static analysis
+                          "Does this code build?"
+                 ┌───────────────────┴────────────────────┐
+                YES                                   NO (half-edited, broken)
+                 │                                        │
+     rustc, the real compiler                rust-analyzer, a compiler simulator
+     we build it and record                  reads Rust the way the compiler would,
+     what it decided                         without finishing a build
+                 │                                        │
+     exact calls in each build               names, types, references,
+     code the compiler inserts               error messages, the calls it can resolve
+                 │                                        │
+          DEEPER TRUTHS                       BEST AVAILABLE ANSWER, labelled as such
+```
+
+> **Note.** rust-analyzer runs on code that builds too, for names and references across files. Every stored fact says which engine produced it.
+
+### Codebase Memory: the map agents already use
+
+[Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp) (CBM for short) is one of the most popular code tools for AI agents. In under a year it has gathered close to **50,000 stars** and over **4,000 forks** on GitHub. Developers recommend it to each other and run it beside their coding agents every day.
+
+What it does, in one line: **it reads your code with tree-sitter, turns it into facts, and keeps those facts.**
+
+- **Tree-sitter facts.** tree-sitter is the parser behind code highlighting and navigation in GitHub and editors like Neovim and Zed. CBM uses it to pull facts out of every file: this is a function, this calls that, this imports that.
+- **A type-aware pass on top.** Its "Hybrid LSP" layer works out which function a call really points to, the way an editor's "Go to definition" does.
+- **Persisted, not recomputed.** The facts live in a local graph database. The next question, and the next session, starts from the map instead of from zero.
+- **Built for agents, private by default.** Agents query it through MCP, the standard way agents talk to tools. It runs on your machine: no server, no API key.
+- **Research behind it.** Its design is written up in a paper on [arXiv](https://arxiv.org/abs/2603.27277).
+
+Parseltongue exists because CBM is this good. We did not want to build another map. We wanted to add one layer to the best one.
 
 ---
 
-## The Problem
+## 2. Complication: in Rust, the source is not the whole program
 
-```mermaid
-graph LR
-    subgraph "Without Parseltongue"
-        A[LLM Agent] -->|grep/read files| B[500K tokens]
-        B --> C[Context overflow]
-        C --> D[Poor reasoning]
-    end
+Rust is a language used for systems that must not fail: browsers, databases, operating systems. To make that possible, the Rust compiler does a lot of work on the programmer's behalf. Two examples matter here:
 
+- **Build switches.** Rust code can be marked "only include this when a switch is on". The same source file produces different programs depending on the switches.
+- **Inserted code.** The compiler adds steps the programmer never typed, such as releasing a lock when a function ends.
 
-```
+A map drawn from source text cannot show either. Here is the smallest example we could find.
 
-**Developers and LLM agents cannot easily understand codebases.** They resort to grep, which:
-- Returns raw text (no semantic understanding)
-- Consumes excessive tokens
-- Misses relationships between code entities
-- Requires re-parsing on every query
+### One tiny program
 
----
+A pager. When something breaks at night it either wakes a person up, or just writes a log line. A switch called `live`, chosen when the program is built, decides which.
 
-## The Solution
-
-```mermaid
-graph LR
-    subgraph "With Parseltongue"
-        A[LLM Agent] -->|HTTP query| B[3K tokens]
-        B --> C[Focused context]
-        C --> D[Better reasoning]
-    end
-
-
-```
-
-**Code is a graph, not text.** Parseltongue:
-1. **Parses** your codebase once (tree-sitter, 12 languages)
-2. **Stores** entities + dependencies in a graph database (CozoDB)
-3. **Serves** an HTTP API that any LLM agent can query
-
----
-
-## Impact Analysis
-
-> *"If I change this function, what breaks?"*
-
-**One query:**
-```bash
-curl "http://localhost:7777/blast-radius-impact-analysis?entity=rust:fn:authenticate:src/auth.rs:10-50&hops=2"
-```
-```json
-{"total_affected": 302, "direct_callers": 14, "transitive": 288}
-```
-
-With grep: 500K tokens, no dependency info. With Parseltongue: 2K tokens, full graph answer.
-
----
-
-## Jobs To Be Done
-
-| User Job | HTTP Endpoint | Token Cost |
-|----------|---------------|------------|
-| "Is the server running?" | `GET /server-health-check-status` | ~35 |
-| "Give me codebase overview" | `GET /codebase-statistics-overview-summary` | ~100 |
-| "List all endpoints" | `GET /api-reference-documentation-help` | ~500 |
-| "List all entities" | `GET /code-entities-list-all` | ~2K |
-| "Find functions named X" | `GET /code-entities-search-fuzzy?q=X` | ~500 |
-| "Get entity details" | `GET /code-entity-detail-view?key=X` | ~200 |
-| "What calls this?" | `GET /reverse-callers-query-graph?entity=X` | ~500 |
-| "What does this call?" | `GET /forward-callees-query-graph?entity=X` | ~500 |
-| "List all edges" | `GET /dependency-edges-list-all` | ~3K |
-| "What breaks if I change X?" | `GET /blast-radius-impact-analysis?entity=X&hops=3` | ~2K |
-| "Any circular dependencies?" | `GET /circular-dependency-detection-scan` | ~1K |
-| "Where is the complexity?" | `GET /complexity-hotspots-ranking-view?top=10` | ~500 |
-| "What modules exist?" | `GET /semantic-cluster-grouping-list` | ~1K |
-| "Give me optimal context" | `GET /smart-context-token-budget?focus=X&tokens=4000` | ~4K |
-| "Is file watching on?" | `GET /file-watcher-status-check` | ~50 |
-| "Reindex this file" | `POST /incremental-reindex-file-update?path=X` | ~100 |
-| "How much was parsed?" | `GET /ingestion-coverage-folder-report?depth=2` | ~1.5K |
-| "What folders exist?" | `GET /folder-structure-discovery-tree` | ~250 |
-| "Parse quality report" | `GET /ingestion-diagnostics-coverage-report` | ~1.8K |
-| "Just the summary" | `GET /ingestion-diagnostics-coverage-report?section=summary` | ~100 |
-
----
-
-## Folder-Scoped Queries (v1.6.5)
-
-All 18 query endpoints accept an optional `?scope=` parameter to filter results by folder:
-
-```bash
-# Discover folder structure first
-curl http://localhost:7777/folder-structure-discovery-tree
-
-# Scope queries to a specific folder
-curl "http://localhost:7777/code-entities-list-all?scope=crates||parseltongue-core"
-curl "http://localhost:7777/blast-radius-impact-analysis?entity=ENTITY_KEY&hops=2&scope=crates||parseltongue-core"
-curl "http://localhost:7777/circular-dependency-detection-scan?scope=crates||pt08-http-code-query-server"
-```
-
-**Scope syntax**: `?scope=L1` (top-level folder) or `?scope=L1||L2` (subfolder). Double-pipe `||` delimiter avoids path separator confusion. Absent `?scope=` returns full unfiltered results (backward compatible). Invalid scope returns suggestions.
-
----
-
-## Ingestion Diagnostics (v1.6.5)
-
-```bash
-# Full diagnostics report (test exclusions + word coverage + ignored files)
-curl http://localhost:7777/ingestion-diagnostics-coverage-report
-
-# Request specific section only (saves tokens)
-curl "http://localhost:7777/ingestion-diagnostics-coverage-report?section=summary"
-curl "http://localhost:7777/ingestion-diagnostics-coverage-report?section=word_coverage"
-curl "http://localhost:7777/ingestion-diagnostics-coverage-report?section=test_entities"
-curl "http://localhost:7777/ingestion-diagnostics-coverage-report?section=ignored_files"
-```
-
-**Dual coverage metrics**: Each parsed file gets `raw_coverage_pct` (entity words / source words) and `effective_coverage_pct` (entity words / source words minus imports and comments). A file at 72% raw / 96% effective is healthy -- the gap is imports and comments.
-
----
-
-## HTTP API Reference (26 Endpoints)
-
-### Core Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /server-health-check-status` | Server health check |
-| `GET /codebase-statistics-overview-summary` | Entity/edge counts, languages |
-| `GET /api-reference-documentation-help` | Full API documentation |
-
-### Entity Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /code-entities-list-all` | All entities (supports `?scope=`) |
-| `GET /code-entities-list-all?entity_type=function` | Filter by type |
-| `GET /code-entity-detail-view?key=X` | Single entity details (supports `?scope=`) |
-| `GET /code-entities-search-fuzzy?q=pattern` | Fuzzy search by name (supports `?scope=`) |
-
-### Graph Query Endpoints
-
-All graph endpoints support `?scope=` for folder-scoped analysis.
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /dependency-edges-list-all` | All dependency edges |
-| `GET /reverse-callers-query-graph?entity=X` | Who calls X? |
-| `GET /forward-callees-query-graph?entity=X` | What does X call? |
-| `GET /blast-radius-impact-analysis?entity=X&hops=N` | What breaks if X changes? |
-
-### Analysis Endpoints
-
-All analysis endpoints support `?scope=` for folder-scoped analysis.
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /circular-dependency-detection-scan` | Find circular dependencies |
-| `GET /complexity-hotspots-ranking-view?top=N` | Complexity ranking |
-| `GET /semantic-cluster-grouping-list` | Semantic module groups |
-
-### Context Optimization
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /smart-context-token-budget?focus=X&tokens=N` | Context selection within token budget |
-
-### File Watcher Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /file-watcher-status-check` | File watcher status |
-| `POST /incremental-reindex-file-update?path=X` | Reindex a specific file |
-
-### Coverage & Diagnostics Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /ingestion-coverage-folder-report?depth=N` | Per-folder parse coverage (total, eligible, parsed files) |
-| `GET /ingestion-diagnostics-coverage-report` | Test exclusions, word coverage, ignored files (v1.6.5) |
-| `GET /ingestion-diagnostics-coverage-report?section=summary` | Summary aggregates only (v1.6.5) |
-
-### Navigation Endpoints (v1.6.5)
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /folder-structure-discovery-tree` | L1/L2 folder tree with entity counts |
-
-### Graph Analysis Endpoints (v1.6.0)
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /strongly-connected-components-analysis` | Tarjan SCC cycle detection |
-| `GET /technical-debt-sqale-scoring` | ISO 25010 SQALE technical debt |
-| `GET /kcore-decomposition-layering-analysis` | Core/mid/peripheral layers |
-| `GET /centrality-measures-entity-ranking?method=pagerank` | PageRank/betweenness centrality |
-| `GET /entropy-complexity-measurement-scores` | Shannon entropy complexity |
-| `GET /coupling-cohesion-metrics-suite` | CK metrics: CBO, LCOM, RFC, WMC |
-| `GET /leiden-community-detection-clusters` | Leiden community detection |
-
----
-
-## Quick Start
-
-### Step 1: Index Your Codebase
-
-```bash
-parseltongue pt01-folder-to-cozodb-streamer ./my-project --db "rocksdb:mycode.db"
-```
-
-### Step 2: Start the HTTP Server
-
-```bash
-parseltongue pt08-http-code-query-server --db "rocksdb:mycode.db"
-```
-
-File watching is always on -- save a file, graph updates automatically.
-
-### Step 3: Query
-
-```bash
-# Health check
-curl http://localhost:7777/server-health-check-status
-
-# Codebase overview
-curl http://localhost:7777/codebase-statistics-overview-summary
-
-# Search for functions
-curl "http://localhost:7777/code-entities-search-fuzzy?q=authenticate"
-
-# What calls this function?
-curl "http://localhost:7777/reverse-callers-query-graph?entity=rust:fn:process:src_lib_rs:50-100"
-
-# What breaks if I change this?
-curl "http://localhost:7777/blast-radius-impact-analysis?entity=rust:fn:new:src_storage_rs:10-30&hops=3"
-
-# Get optimal context for LLM
-curl "http://localhost:7777/smart-context-token-budget?focus=rust:fn:main:src_main_rs:1-50&tokens=4000"
-```
-
----
-
-## Querying with jq
-
-```bash
-# Extract just the data
-curl -s http://localhost:7777/codebase-statistics-overview-summary | jq '.data'
-
-# Count search results
-curl -s "http://localhost:7777/code-entities-search-fuzzy?q=auth" | jq '.data.total_count'
-
-# Filter entities by type
-curl -s http://localhost:7777/code-entities-list-all | \
-  jq '[.data.entities[] | select(.entity_type == "function")]'
-
-# Get all callers as a flat list
-curl -s "http://localhost:7777/reverse-callers-query-graph?entity=ENTITY_KEY" | \
-  jq '[.data.callers[].from_key]'
-
-# Filter edges by target
-curl -s http://localhost:7777/dependency-edges-list-all | \
-  jq '[.data.edges[] | select(.to_key | contains("Auth"))]'
-
-# Count edges by type
-curl -s http://localhost:7777/dependency-edges-list-all | \
-  jq '.data.edges | group_by(.edge_type) | map({type: .[0].edge_type, count: length})'
-```
-
-**Field names**: Edges use `from_key`, `to_key`, `edge_type`. Entities use `key`, `name`, `entity_type`, `language`, `file_path`.
-
-## Querying with Python
-
-```python
-import requests
-
-BASE = "http://localhost:7777"
-
-# Codebase overview
-stats = requests.get(f"{BASE}/codebase-statistics-overview-summary").json()["data"]
-print(f"{stats['code_entities_total_count']} entities, {stats['dependency_edges_total_count']} edges")
-
-# Search and iterate
-results = requests.get(f"{BASE}/code-entities-search-fuzzy", params={"q": "auth"}).json()
-for entity in results["data"]["entities"]:
-    print(f"{entity['entity_type']:10} {entity['key']}")
-
-# Blast radius
-impact = requests.get(f"{BASE}/blast-radius-impact-analysis",
-    params={"entity": "rust:fn:authenticate:src_auth_rs:10-50", "hops": 2}).json()
-print(f"Total affected: {impact['data']['total_affected']}")
-
-# Coverage check
-coverage = requests.get(f"{BASE}/ingestion-coverage-folder-report", params={"depth": 2}).json()
-for folder in coverage["data"]["folders"]:
-    print(f"{folder['coverage_pct']:5.1f}%  {folder['folder_path']}")
-```
-
----
-
-## Entity Key Format
-
-```
-language:entity_type:entity_name:file_path:line_range
-```
-
-**Example**: `rust:fn:authenticate:src_auth_rs:10-50`
-
-| Part | Example | Notes |
-|------|---------|-------|
-| Language | `rust` | |
-| Type | `fn` | function, struct, method, class, etc. |
-| Name | `authenticate` | |
-| File | `src_auth_rs` | Slashes become underscores |
-| Lines | `10-50` | Start-end line range |
-
-`unknown:0-0` = stdlib/external call (e.g. `HashMap::new()`, `unwrap()`)
-
----
-
-## Response Format
-
-All endpoints return consistent JSON:
-
-```json
-{
-  "success": true,
-  "endpoint": "/blast-radius-impact-analysis",
-  "data": { ... },
-  "tokens": 234
+```rust
+fn alert() {
+    #[cfg(feature = "live")]        // keep the next line only when the switch is ON
+    page();                         // wake someone up
+    #[cfg(not(feature = "live"))]   // keep the next line only when the switch is OFF
+    log_only();                     // just write a log line
 }
 ```
 
-The `tokens` field helps LLMs track context budget.
+The question an engineer or agent needs answered: **"In the build we are shipping, does `alert` wake anyone up?"**
+
+### Three tools, three answers
+
+```text
+grep "page\|log_only"           finds text
+------------------------------------------------------------
+  5:    page();
+  7:    log_only();
+  "Both words appear inside alert."
+
+
+Codebase Memory (CBM)           understands structure
+------------------------------------------------------------
+  alert ──> page
+        └─> log_only
+  "alert is a function. It can call these two functions."
+
+
+Parseltongue                    asks the Rust compiler
+------------------------------------------------------------
+  switch OFF (default):   alert ──> log_only
+  switch ON  (live):      alert ──> page
+  "In each build, alert calls exactly one. Here is which."
+```
+
+```mermaid
+flowchart LR
+    subgraph PT["Parseltongue: asks the compiler"]
+        A2["alert<br/>switch OFF"] --> L2[log_only]
+        A3["alert<br/>switch ON"] --> P3[page]
+    end
+    subgraph CBM["Codebase Memory: reads the source"]
+        A1[alert] --> P1[page]
+        A1 --> L1[log_only]
+    end
+```
+
+> **Note.** Nobody is wrong. grep is right that both words are there. CBM is right that both calls are in the source, and it tells you they are calls between functions, which grep cannot. Parseltongue adds the last fact: which one is in the program you ship.
+
+### Why the answers differ: three architectures
+
+The three tools give different answers because they read different things. Follow the path a Rust program takes from text to running program, and see where each tool listens in.
+
+```text
+ what the programmer      what the Rust compiler does, step by step
+ wrote
+┌─────────────┐   ┌─────────────┐   ┌──────────────────┐   ┌──────────────────┐   ┌─────────┐
+│ source text │──>│ syntax tree │──>│ switches applied │──>│ inserted code    │──>│ program │
+│             │   │ (grammar)   │   │ names and types  │   │ (drops, unlocks, │   │         │
+│             │   │             │   │ settled          │   │  error handling) │   │         │
+└─────────────┘   └─────────────┘   └──────────────────┘   └──────────────────┘   └─────────┘
+       ▲                 ▲                    ▲                      ▲
+       │                 │                    │                      │
+     grep         Codebase Memory        Parseltongue           Parseltongue
+  reads letters   reads grammar         reads what the         reads what the
+                  and types             compiler decided       compiler added
+```
+
+**grep: search the text, every time.**
+
+```text
+  your question ──> scan every file for matching letters ──> matching lines
+                    (nothing is stored; the next question starts from zero)
+```
+
+**Codebase Memory: read once, build a map, answer from the map.**
+
+```text
+  all files ──> parse grammar ──> work out who calls whom ──> graph saved on disk
+  (any language)  (tree-sitter)    (its own type-aware pass)   (things + arrows)
+                                                                     │
+  your question ─────────────────────────────────────────────────────┴──> answer
+```
+
+**Parseltongue: let the compiler build it, record what the compiler decided.**
+
+```text
+  Rust project ──> run the compiler ──> read resolved calls ──> rows saved on disk
+  + switches       (rust-analyzer       and inserted code       (build + proof)
+                    if it won't build)
+                                                                      │
+  your question ──────────────────────────────────────────────────────┴──> answer
+```
+
+```mermaid
+flowchart TB
+    subgraph G["grep: search the text"]
+        direction LR
+        G1["Source files"] --> G2["Scan for letters"] --> G3["Matching lines"]
+    end
+    subgraph C["Codebase Memory: map the structure"]
+        direction LR
+        C1["Source files<br/>any language"] --> C2["Parse the grammar<br/>resolve calls"] --> C3[("Graph<br/>things and arrows")] --> C4["Who calls what"]
+    end
+    subgraph P["Parseltongue: record the compiler"]
+        direction LR
+        P1["Rust project<br/>+ switches"] --> P2["Run rustc, or<br/>rust-analyzer if broken"] --> P3[("Rows<br/>per build, with proof")] --> P4["What this build does"]
+    end
+    G ~~~ C ~~~ P
+```
+
+| | grep | Codebase Memory | Parseltongue |
+|---|---|---|---|
+| **Reads** | Letters | Grammar and structure | The compiler's decisions, or rust-analyzer's if the code does not build |
+| **Works on** | Any text | Almost every popular language | Rust only |
+| **Stores** | Nothing | A graph of things and arrows | Rows with build and proof |
+| **Needs the code to compile** | No | No | No. It builds what builds and simulates the rest |
+| **Knows which build** | No | No | Yes |
+| **Sees code the compiler inserts** | No | No | Yes |
+
+> **Notes.**
+> - Each tool is the right one for its layer. grep is unbeatable for "find this exact word". CBM is unbeatable for "show me how this codebase is wired", in any language, even when the code is broken.
+> - CBM is smarter than a plain grammar reader: it has its own type-aware pass that works out which function a call refers to. It does this without running the compiler, which is why it is fast and works everywhere.
+> - Parseltongue pays a price for its depth: it is Rust-only and it needs a build. That is why it is a layer on top of CBM and not a replacement.
+
+### What the stored data looks like
+
+Both tools save what they learn as rows. These are the real rows for the pager program.
+
+**Codebase Memory stores things and arrows between them.**
+
+```text
+THINGS (nodes)                               ARROWS (edges)
+kind       name       file         lines     from      relation   to
+--------   --------   ----------   -----     -------   --------   --------
+Function   main       src/main.rs  1-1       main.rs   DEFINES    alert
+Function   alert      src/main.rs  3-8       main      CALLS      alert
+Function   page       src/main.rs  10-10     alert     CALLS      page
+Function   log_only   src/main.rs  11-11     alert     CALLS      log_only
+```
+
+Read it as: "there is a function called `alert` on lines 3 to 8, and it calls `page` and `log_only`". CBM stored 18 things and 20 arrows for this tiny project, including the files, the folder and the settings in `Cargo.toml`. Four of each are shown.
+
+**Parseltongue stores one row per call the compiler actually kept, per build.**
+
+```text
+build     caller   calls      file         line   proof
+-------   ------   --------   ----------   ----   ----------
+default   main     alert      src/main.rs  1      rustc_thir
+default   alert    log_only   src/main.rs  7      rustc_thir
+live      main     alert      src/main.rs  1      rustc_thir
+live      alert    page       src/main.rs  5      rustc_thir
+```
+
+In the `live` build, `alert` calls `page` on line 5. These four calls come from the two production builds. The full column names are `build_config`, `owner_short`, `target_short`, `file_path`, `line_start` and `evidence_source`.
+
+> **Notes.**
+> - The two extra columns are the whole idea: **build** (which program is this true for) and **proof** (who says so).
+> - `rustc_thir` means the row came from the Rust compiler after it resolved every name and type.
+> - CBM's rows are broader: files, folders, settings, any language. Parseltongue's rows are narrower and deeper: Rust only, checked by the compiler.
 
 ---
 
-## Languages Supported
+## 3. Question
 
-| Language | Extensions | Entity Types |
-|----------|------------|--------------|
-| **Rust** | `.rs` | fn, struct, enum, trait, impl, mod |
-| **Python** | `.py` | def, class, async def |
-| **JavaScript** | `.js`, `.jsx` | function, class, arrow functions |
-| **TypeScript** | `.ts`, `.tsx` | function, class, interface, type |
-| **Go** | `.go` | func, type, struct, interface |
-| **Java** | `.java` | class, interface, method, enum |
-| **C** | `.c`, `.h` | function, struct, typedef |
-| **C++** | `.cpp`, `.hpp` | function, class, struct, template |
-| **Ruby** | `.rb` | def, class, module |
-| **PHP** | `.php` | function, class, trait |
-| **C#** | `.cs` | class, struct, interface, method |
-| **Swift** | `.swift` | func, class, struct, protocol |
+The compiler already knows all of this. But asking it is slow, it has to be asked again for every question, and it answers nothing when the code is half-edited and does not compile.
+
+**Can we give agents the compiler's answers as rows they can look up instantly, next to the CBM map they already use?**
 
 ---
 
-## Edge Types
+## 4. Answer: Parseltongue
 
-| Edge Type | Meaning |
-|-----------|---------|
-| `Calls` | Function invocation |
-| `Uses` | Type/constant reference |
-| `Implements` | Trait implementation |
-| `Extends` | Inheritance |
-| `Contains` | Structural containment |
+```mermaid
+flowchart TD
+    U["Coding agent or Rust programmer"] --> B["parseltongue<br/>one binary"]
+    B --> I["parseltongue index"]
+    I --> C["Codebase Memory<br/>tree-sitter map: files, functions, calls"]
+    I --> K{"Does it build?"}
+    I --> RA["rust-analyzer, always<br/>names, types, references, errors"]
+    K -->|yes| R["rustc, the real compiler<br/>exact calls per build, inserted code"]
+    K -->|no| RF["rust-analyzer stands in<br/>the calls it can resolve"]
+    C --> CS[("CBM graph")]
+    R --> D[("graph.duckdb")]
+    RF --> D
+    RA --> D
+    CS --> Q1["parseltongue cbm ..."]
+    D --> Q2["parseltongue inspect / sql"]
+```
+
+> **Notes.**
+> - One command, `parseltongue index`, runs all three at the same time.
+> - CBM keeps its own graph. Parseltongue does not copy or change it. `parseltongue cbm ...` hands the command straight to CBM.
+> - rust-analyzer is the engine behind Rust support in code editors. It simulates the first half of the compiler (names and types) without finishing a build, so it works on broken code. Parseltongue always runs it for names, references and errors, and uses it in place of the compiler for any part that does not build.
+> - Every row records which engine produced it: `rustc_thir` or `rustc_mir` for the real compiler, `ra_lsif` or `ra-hir` for rust-analyzer, and `prior-build` for a fact kept from the last good build.
+> - Everything is stored on your machine and can be queried without running the compiler again.
+
+### Which tool for which question
+
+```mermaid
+flowchart LR
+    Q{"What do I<br/>need to know?"}
+    Q -->|"Where is it? Who might call it?"| C["Codebase Memory"]
+    Q -->|"Which call is in this build?"| P1["Parseltongue<br/>inspect / sql"]
+    Q -->|"What happens that the source does not show?"| P2["Parseltongue<br/>compiler rows"]
+    Q -->|"Who implements this interface?"| P3["Parseltongue<br/>inspect"]
+    C --> T["Then: edit, and run the tests"]
+    P1 --> T
+    P2 --> T
+    P3 --> T
+```
+
+> **Note.** Start with CBM. Reach for Parseltongue when the answer depends on the build or on something the compiler inserted. Tests still decide whether the change is right.
 
 ---
 
-## CLI Options
+## 5. Demo
 
-```bash
-parseltongue pt08-http-code-query-server [OPTIONS]
+Both examples start from the repository root. The tables show selected columns from v2.1.5. Use `--no-tests` to keep the examples scoped to production targets.
+
+### Demo A: same function, different build, different call
+
+```sh
+cd docs/fixtures/pager
+
+parseltongue index . --no-tests
+parseltongue index . --no-tests --features live
+
+# Ask Codebase Memory
+parseltongue cbm trace_path --project <cbm-project-name> \
+    --function-name alert --direction outbound --depth 1
+
+# Ask Parseltongue
+parseltongue sql "SELECT build_config, owner_short, target_short, evidence_source
+                  FROM v2_call_edges WHERE owner_short = 'alert' ORDER BY build_config" .
 ```
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--port <PORT>` | HTTP port | 7777 |
-| `--db <PATH>` | Database path (`rocksdb:` prefix required) | `mem` |
-| `--verbose` | Verbose logging | false |
+Codebase Memory:
+
+```text
+function: alert
+callees: 2
+  src.main.page
+  src.main.log_only
+```
+
+Parseltongue:
+
+```text
+build_config               owner   target     evidence_source
+default:pager:bin:pager    alert   log_only   rustc_thir
+live:pager:bin:pager       alert   page       rustc_thir
+```
+
+Running the program confirms it:
+
+```text
+cargo run                   prints  LOG ONLY
+cargo run --features live   prints  PAGE
+```
+
+> **Note.** `parseltongue index` prints the CBM project name as `cbm_project_name`.
+
+### Demo B: the unlock nobody wrote
+
+A worker takes a lock (a "one at a time" ticket), checks the job, and returns.
+
+```rust
+// docs/fixtures/one-slot/src/worker.rs
+pub fn run_job(slot: &Mutex<()>, valid: bool) -> &'static str {
+    let Ok(_ticket) = slot.try_lock() else {   // take the ticket
+        return "busy";
+    };
+    if !valid {
+        return "rejected";                     // leave early
+    }
+    "accepted"                                 // leave normally
+}                                              // line 11
+```
+
+The word "unlock" does not appear in this file. So when is the ticket given back?
+
+```text
+grep "unlock"            no matches
+
+Codebase Memory          run_job: 0 callees
+                         (correct: the source contains no call to release the lock)
+
+Parseltongue             relation         owner     target       line
+                         implicit_drop    run_job   MutexGuard   11
+                         implicit_drop    run_job   MutexGuard   11
+                         unwind_cleanup   run_job   MutexGuard   11
+```
+
+```sh
+cd docs/fixtures/one-slot
+parseltongue index . --no-tests
+parseltongue sql "SELECT relation, owner_short, target_short, line_start
+                  FROM v2_edges
+                  WHERE relation IN ('implicit_drop','unwind_cleanup')
+                    AND target_short = 'MutexGuard'" .
+```
+
+> **Notes.**
+> - `MutexGuard` is the ticket. `implicit_drop` means "the compiler gives it back here". `unwind_cleanup` means "and also here if the program crashes mid-way".
+> - All three rows point at line 11, the closing brace. The compiler releases the lock on every way out of the function.
+> - This is the kind of fact behind real bugs: a lock held longer than the programmer thought.
 
 ---
 
-## Installation
+## 6. CLI reference
 
-```bash
-curl -L https://github.com/that-in-rust/parseltongue-dependency-graph-generator/releases/download/v1.7.2/parseltongue -o parseltongue && chmod +x parseltongue
-./parseltongue --version
-```
+Run `parseltongue --help` for the full syntax. The workspace defaults to the current directory. Append a workspace path to a query to read its `.parseltongue/graph.duckdb`. Use `--hints` to include example queries or `--no-hints` to suppress them.
 
-**Releases**: https://github.com/that-in-rust/parseltongue-dependency-graph-generator/releases
+### Choose a build
 
----
+| Command | What it does |
+|---|---|
+| `index [DIR]` | Index the workspace or reuse an existing snapshot. Select a member with `--package PKG`, features with `--features a,b` or `--features package/feature`, or all features with `--all-features`. |
+| `reindex [DIR]` | Rebuild immediately with the same selection flags as `index`. |
+| `config [--cooldown-secs N] [DIR]` | Read or set the workspace cooldown. The default is 300 seconds. |
 
-## Best Practices: Ready-Made Workflows
+Single-package workspaces and `--package` include tests by default. Multi-package workspaces default to library and binary targets. Choose `--tests`, `--no-tests` or `--all-targets` explicitly to control coverage. The last option adds benches.
 
-### New Codebase Orientation (5 queries)
+### Query the snapshot
 
-```bash
-# 1. Scale: how big is this?
-curl http://localhost:7777/codebase-statistics-overview-summary
+| Command after `parseltongue` | Answer |
+|---|---|
+| `def SYMBOL` or `lookup SYMBOL` | Definitions, including supported aliases. |
+| `refs SYMBOL` | Reference sites, including uses outside calls. Use `--include-deps` with `def` or `refs` for dependencies. |
+| `callers SYMBOL --file PATH` | Calls to definitions in that file, including callers elsewhere. Omit `--file` to search across definitions. |
+| `callees SYMBOL --internal-only` | Workspace calls and the count of external calls filtered out. Omit the flag to include external calls. |
+| `impls TRAIT_OR_TYPE --full` | Implementations with method lists and evidence sources. |
+| `hazards SYMBOL_OR_FILE` | MIR sites. Select one category with `--kind try`, `drop`, `guard`, `vtable`, `slice` or `panic`. Use `--full` to include slices and lift implicit limits. |
+| `cfg SYMBOL_OR_FILE` or `cfg --feature NAME` | Feature gates and their status. File and symbol totals count gates. Inactive diagnostics have a separate `cfg_status.inactive_region_count`. |
+| `diag [FILE]` | Diagnostics. Use `--severity error` to narrow results or `--include-inactive` for inactive code. |
+| `outline FILE` | Symbols and source spans in one file. |
+| `inspect SYMBOL_OR_FILE` | A summary card. Select sections with `--sections defs,impls,calls,hazards,cfg,diag,outline`. |
+| `schema --json` | Six DuckDB tables, three views, columns and enum values. |
+| `sql "SELECT * FROM v2_call_edges"` | Read-only SQL. Choose JSON or `--format tsv`. The default limit is 50 rows. |
+| `cbm list_projects` | List projects in Codebase Memory's separate graph store. |
+| `sop` | Read the embedded guide. Use `sop --install --repo .` to install the agent skill. |
 
-# 2. Health: any circular dependencies?
-curl http://localhost:7777/circular-dependency-detection-scan
+Focused queries default to 20 results and report `total`, `returned` and `truncated`. Hazard limits apply per category. Use `--limit 0` for all rows. For two sites on the same line, query `v2_mir_control_flow` with `col_start` to distinguish them.
 
-# 3. Hotspots: where is the complexity?
-curl "http://localhost:7777/complexity-hotspots-ranking-view?top=10"
+`inspect` defaults to five rows per section and 8,192 bytes. `--full` lifts the implicit row cap. Explicit limits still apply. `--max-bytes` covers the entire UTF-8 response including hints and the newline. Zero disables the byte cap. The smallest valid budget is three bytes for `{}` and a newline.
 
-# 4. Structure: what are the modules?
-curl http://localhost:7777/semantic-cluster-grouping-list
-
-# 5. Coverage: how much was actually parsed?
-curl "http://localhost:7777/ingestion-coverage-folder-report?depth=2"
-```
-
-After these 5 queries you know: size, health, risk areas, module boundaries, and parse confidence.
-
-### Bug Hunting (trace backward from symptom)
-
-```bash
-# 1. Find the broken function
-curl "http://localhost:7777/code-entities-search-fuzzy?q=FUNCTION_NAME"
-
-# 2. Read its code
-curl "http://localhost:7777/code-entity-detail-view?key=ENTITY_KEY"
-
-# 3. Who calls it? (find the trigger)
-curl "http://localhost:7777/reverse-callers-query-graph?entity=ENTITY_KEY"
-
-# 4. How deep does the problem go?
-curl "http://localhost:7777/blast-radius-impact-analysis?entity=ENTITY_KEY&hops=2"
-```
-
-### Safe Refactoring (quantify risk before changing)
-
-```bash
-# 1. Direct callers (minimum places to update)
-curl "http://localhost:7777/reverse-callers-query-graph?entity=ENTITY_KEY"
-
-# 2. Transitive blast radius
-curl "http://localhost:7777/blast-radius-impact-analysis?entity=ENTITY_KEY&hops=3"
-
-# 3. Is it in a cycle? (high risk if yes)
-curl http://localhost:7777/circular-dependency-detection-scan
-
-# 4. Get full context for AI-assisted refactor
-curl "http://localhost:7777/smart-context-token-budget?focus=ENTITY_KEY&tokens=8000"
-```
-
-**Risk guide**: 0-5 direct callers = low risk. 6-15 = medium. >15 = high. If blast radius exceeds 100 at hops=2, you're touching critical infrastructure.
-
-### When to Use Which Endpoint
-
-| Question | Endpoint |
-|----------|----------|
-| How big is this? | `/codebase-statistics-overview-summary` |
-| Where is X? | `/code-entities-search-fuzzy` |
-| What is X? | `/code-entity-detail-view` |
-| Who uses X? | `/reverse-callers-query-graph` |
-| What does X use? | `/forward-callees-query-graph` |
-| What breaks if I change X? | `/blast-radius-impact-analysis` |
-| Is architecture healthy? | `/circular-dependency-detection-scan` |
-| Where is the complexity? | `/complexity-hotspots-ranking-view` |
-| What are the modules? | `/semantic-cluster-grouping-list` |
-| Give me LLM context | `/smart-context-token-budget` |
-| How much was parsed? | `/ingestion-coverage-folder-report` |
-| What folders exist? | `/folder-structure-discovery-tree` |
-| Parse quality diagnostics? | `/ingestion-diagnostics-coverage-report` |
-| Find dependency cycles (SCC) | `/strongly-connected-components-analysis` |
-| Technical debt score | `/technical-debt-sqale-scoring` |
-| Core vs peripheral code | `/kcore-decomposition-layering-analysis` |
-| Most important entities | `/centrality-measures-entity-ranking?method=pagerank` |
-| Information complexity | `/entropy-complexity-measurement-scores` |
-| Coupling/cohesion metrics | `/coupling-cohesion-metrics-suite` |
-| Automatic module detection | `/leiden-community-detection-clusters` |
-| Scope to one folder? | Add `?scope=L1\|\|L2` to any query endpoint |
+Exit codes are `0` for success, `1` for an unrecovered build or tool failure, `2` for invalid input, `3` for a missing resource and `4` for a database or I/O failure. A successful index can contain fallback evidence. Check `rustc_status`, `targets_failed`, `freshness` and `evidence_source` before relying on a result.
 
 ---
 
-## Best Practices: Performance and Deployment
+## 7. Where this is going: into the Codebase Memory ecosystem
 
-### Windows Users
+The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a separate product.
 
-Parseltongue automatically handles Windows by ingesting into memory first, then saving to a SQLite database file in one atomic operation. This avoids Windows Defender interference during write-heavy ingestion. No configuration needed — same commands as Mac/Linux.
+| Today | Next |
+|---|---|
+| CBM ships inside the Parseltongue binary | Parseltongue as the Rust layer CBM users can switch on |
+| `parseltongue cbm` passes commands through, and the database records the CBM project name | One answer that merges both stores |
+| Agents learn when to use which tool from `parseltongue sop` | Compiler rows that CBM itself can read |
 
-```bash
-# Same workflow on all platforms
-parseltongue pt01-folder-to-cozodb-streamer .
-parseltongue pt08-http-code-query-server --db "sqlite:parseltongueXXX/analysis.db"
-```
-
-### Large Codebases (10K+ files)
-
-```bash
-# Use RocksDB for persistence (not in-memory)
-parseltongue pt01-folder-to-cozodb-streamer ./large-project --db "rocksdb:mydb"
-
-# Verify coverage after ingestion
-curl "http://localhost:7777/ingestion-coverage-folder-report?depth=2"
-
-# Check for parse quality issues
-curl "http://localhost:7777/ingestion-diagnostics-coverage-report?section=summary"
-```
-
-### Architecture Review (7 queries)
-
-```bash
-# 1. Scale
-curl http://localhost:7777/codebase-statistics-overview-summary
-
-# 2. Dependency cycles (Tarjan SCC)
-curl http://localhost:7777/strongly-connected-components-analysis
-
-# 3. Technical debt hotspots (ISO 25010 SQALE)
-curl http://localhost:7777/technical-debt-sqale-scoring
-
-# 4. Core vs peripheral (K-Core decomposition)
-curl http://localhost:7777/kcore-decomposition-layering-analysis
-
-# 5. Most important entities (PageRank)
-curl "http://localhost:7777/centrality-measures-entity-ranking?method=pagerank"
-
-# 6. Coupling and cohesion (CK Metrics)
-curl http://localhost:7777/coupling-cohesion-metrics-suite
-
-# 7. Natural module boundaries (Leiden clustering)
-curl http://localhost:7777/leiden-community-detection-clusters
-```
-
-After these 7 queries you know: size, cycles, debt, core structure, critical entities, coupling health, and natural modules.
-
-### Using Parseltongue with LLM Agents
-
-See the **LLM Agent System Prompt** section at the top of this README. Copy that block into your agent's system prompt — it has every endpoint with exact parameter names and a recommended workflow.
+[v2.1.5 executable requirements](docs/v215/a01-astra-regression-executable-specs.md) · [Agent guide](docs/parseltongue-sop/SOP.md)
 
 ---
 
-## License
+## 8. Build verification and limits
 
-MIT License - See LICENSE file
+The v2.1.5 source build passed on Linux x86-64 with Rust 1.100.0. A source build uses `codebase-memory-mcp` and `rust-analyzer` from your `PATH`. Building the bundled DuckDB library requires a C++ toolchain.
+
+```sh
+cargo build --locked --release -p parseltongue-cli-dispatcher-binary
+./target/release/parseltongue --version
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets -- --test-threads=2
+python3 test-fixtures/fixture-3/check.py
+```
+
+| Check | v2.1.5 result |
+|---|---|
+| Formatting, Clippy and release build | Passed |
+| Workspace tests | 209 passed, zero ignored. A subset of 57 tests also passed in release mode. |
+| Independent fixture checks | 9 passed against the frozen mini-redis data. |
+| Live indexing | `hex`, `itoa`, the multi-package feature fixture, mini-redis and Parseltongue's four crates all reported `rustc_status: ok` and `level2_status: complete`. |
+| Recovery | A failed build excluded same-line test callers under `--no-tests`. Repair restored compiler evidence and removed stale overlay rows. |
+
+**Where to check the evidence**
+
+- With `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by selected features. In the feature fixture, `cfg --feature audit` found both active gates while `def audit_log` returned zero rows.
+- Macro-generated implementations can retain a template. For example, `impls Integer --full` on `itoa` shows `impl Integer for $t` and `impls u8` returns zero rows.
+- Hazards can follow a wrapper one call deep. Check `delegation_ambiguous` for generic or dynamic receivers. At a branch join, a guard can appear if it remains live on any incoming path.
+- A test function and its harness can share a name. Check the owner and source span when interpreting `callees`. Failed builds can retain rows marked `prior-build` until the next successful index.
 
 ---
 
-*Parse once, query forever.*
+License: MIT

@@ -1,0 +1,45 @@
+diff --git a/src/output/help.rs b/src/output/help.rs
+index 3ebac62..ee244bd 100644
+--- a/src/output/help.rs
++++ b/src/output/help.rs
+@@ -500,7 +500,14 @@ impl<'help, 'app, 'parser, 'writer> Help<'help, 'app, 'parser, 'writer> {
+             let pvs = a
+                 .default_vals
+                 .iter()
+-                .map(|&pvs| pvs.to_string_lossy())
++                .map(|val| {
++                    let val = val.to_string_lossy();
++                    if val.is_empty() || val.chars().any(|c| c.is_whitespace() || c.is_control()) {
++                        Cow::Owned(format!("{:?}", val))
++                    } else {
++                        val
++                    }
++                })
+                 .collect::<Vec<_>>()
+                 .join(" ");
+ 
+diff --git a/tests/help.rs b/tests/help.rs
+index ce2e3fe..15dd2b5 100644
+--- a/tests/help.rs
++++ b/tests/help.rs
+@@ -1346,6 +1346,20 @@ fn last_arg_mult_usage_with_sc() {
+     ));
+ }
+ 
++#[test]
++fn whitespace_default_values() {
++    let mut app = App::new("default").arg(
++        Arg::new("separators")
++            .long("separators")
++            .default_values(&["\n", " ", "word"]),
++    );
++    let mut help = Vec::new();
++    app.write_help(&mut help).unwrap();
++    assert!(String::from_utf8(help)
++        .unwrap()
++        .contains(r#"[default: "\n" " " word]"#));
++}
++
+ #[test]
+ fn hidden_default_val() {
+     let app1 = App::new("default").version("0.1").term_width(120).arg(

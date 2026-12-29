@@ -1,0 +1,94 @@
+diff --git a/src/buf/buf.rs b/src/buf/buf.rs
+index 42280e7..118ba94 100644
+--- a/src/buf/buf.rs
++++ b/src/buf/buf.rs
+@@ -288,7 +288,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_u16<T: ByteOrder>(&mut self) -> u16 {
++    fn get_u16<T: ByteOrder>(&mut self) -> u16 where Self: Sized {
+         let mut buf = [0; 2];
+         self.copy_to_slice(&mut buf);
+         T::read_u16(&buf)
+@@ -311,7 +311,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_i16<T: ByteOrder>(&mut self) -> i16 {
++    fn get_i16<T: ByteOrder>(&mut self) -> i16 where Self: Sized {
+         let mut buf = [0; 2];
+         self.copy_to_slice(&mut buf);
+         T::read_i16(&buf)
+@@ -334,7 +334,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_u32<T: ByteOrder>(&mut self) -> u32 {
++    fn get_u32<T: ByteOrder>(&mut self) -> u32 where Self: Sized {
+         let mut buf = [0; 4];
+         self.copy_to_slice(&mut buf);
+         T::read_u32(&buf)
+@@ -357,7 +357,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_i32<T: ByteOrder>(&mut self) -> i32 {
++    fn get_i32<T: ByteOrder>(&mut self) -> i32 where Self: Sized {
+         let mut buf = [0; 4];
+         self.copy_to_slice(&mut buf);
+         T::read_i32(&buf)
+@@ -380,7 +380,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_u64<T: ByteOrder>(&mut self) -> u64 {
++    fn get_u64<T: ByteOrder>(&mut self) -> u64 where Self: Sized {
+         let mut buf = [0; 8];
+         self.copy_to_slice(&mut buf);
+         T::read_u64(&buf)
+@@ -403,7 +403,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_i64<T: ByteOrder>(&mut self) -> i64 {
++    fn get_i64<T: ByteOrder>(&mut self) -> i64 where Self: Sized {
+         let mut buf = [0; 8];
+         self.copy_to_slice(&mut buf);
+         T::read_i64(&buf)
+@@ -426,7 +426,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_uint<T: ByteOrder>(&mut self, nbytes: usize) -> u64 {
++    fn get_uint<T: ByteOrder>(&mut self, nbytes: usize) -> u64 where Self: Sized {
+         let mut buf = [0; 8];
+         self.copy_to_slice(&mut buf[..nbytes]);
+         T::read_uint(&buf[..nbytes], nbytes)
+@@ -449,7 +449,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_int<T: ByteOrder>(&mut self, nbytes: usize) -> i64 {
++    fn get_int<T: ByteOrder>(&mut self, nbytes: usize) -> i64 where Self: Sized {
+         let mut buf = [0; 8];
+         self.copy_to_slice(&mut buf[..nbytes]);
+         T::read_int(&buf[..nbytes], nbytes)
+@@ -473,7 +473,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_f32<T: ByteOrder>(&mut self) -> f32 {
++    fn get_f32<T: ByteOrder>(&mut self) -> f32 where Self: Sized {
+         let mut buf = [0; 4];
+         self.copy_to_slice(&mut buf);
+         T::read_f32(&buf)
+@@ -497,7 +497,7 @@ pub trait Buf {
+     /// # Panics
+     ///
+     /// This function panics if there is not enough remaining data in `self`.
+-    fn get_f64<T: ByteOrder>(&mut self) -> f64 {
++    fn get_f64<T: ByteOrder>(&mut self) -> f64 where Self: Sized {
+         let mut buf = [0; 8];
+         self.copy_to_slice(&mut buf);
+         T::read_f64(&buf)

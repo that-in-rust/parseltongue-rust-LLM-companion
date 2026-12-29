@@ -1,0 +1,66 @@
+{
+  "suite_name": "parseltongue-v205-high-differentiation-rust",
+  "description": "6 Rust SWE-bench tasks selected for hidden multi-file targets, #[cfg] feature gates, proc-macros/derives, trait dispatch, and Drop/guard/async MIR hazards where both grep and tree-sitter CBM struggle.",
+  "tasks": [
+    {
+      "slug": "tokio-7111",
+      "instance_id": "tokio-rs__tokio-7111",
+      "repo": "tokio-rs/tokio",
+      "source": "multi-swe-bench:rust/tokio-rs__tokio_dataset.jsonl",
+      "cargo_features": ["full"],
+      "test_args": ["--manifest-path", "tokio/Cargo.toml", "--features", "full", "--test", "coop_budget", "--test", "macros_select"],
+      "differentiation_signals": ["multi_file(4)", "cfg_gate", "trait_impl", "drop_or_guard", "macro_or_derive", "dyn_or_async", "hidden_files(3/4)"],
+      "why_hard_for_grep_and_cbm": "Proc-macro select! expansion + #[cfg] + Future/Poll budget paths invisible to literal grep and tree-sitter."
+    },
+    {
+      "slug": "tracing-1045",
+      "instance_id": "tokio-rs__tracing-1045",
+      "repo": "tokio-rs/tracing",
+      "source": "multi-swe-bench:rust/tokio-rs__tracing_dataset.jsonl",
+      "cargo_features": ["std"],
+      "test_args": ["-p", "tracing-core", "--features", "std", "--test", "dispatch", "--test", "global_dispatch"],
+      "differentiation_signals": ["multi_file(5)", "cfg_gate", "drop_or_guard", "hidden_files(5/5)"],
+      "why_hard_for_grep_and_cbm": "Cross-crate Dispatch ref ripple + #[cfg] + Drop/guard spans across 5 files not named in the issue."
+    },
+    {
+      "slug": "tracing-1252",
+      "instance_id": "tokio-rs__tracing-1252",
+      "repo": "tokio-rs/tracing",
+      "source": "rustbench.parquet",
+      "cargo_features": ["std"],
+      "test_args": ["-p", "tracing", "--features", "std", "--test", "span"],
+      "differentiation_signals": ["multi_file(5)", "cfg_gate", "trait_impl", "drop_or_guard", "macro_or_derive"],
+      "why_hard_for_grep_and_cbm": "Non-contextual span enter/leave with Entered guard Drop semantics and trait impls across 5 files."
+    },
+    {
+      "slug": "tokio-6345",
+      "instance_id": "tokio-rs__tokio-6345",
+      "repo": "tokio-rs/tokio",
+      "source": "multi-swe-bench:rust/tokio-rs__tokio_dataset.jsonl",
+      "cargo_features": ["full"],
+      "test_args": ["--manifest-path", "tokio/Cargo.toml", "--features", "full", "--test", "io_async_fd", "--test", "io_panic"],
+      "differentiation_signals": ["multi_file(4)", "trait_impl", "drop_or_guard", "macro_or_derive", "dyn_or_async", "hidden_files(4/4)"],
+      "why_hard_for_grep_and_cbm": "AsyncFd::new error ownership + implicit_try (?) + Drop/guard + Pin/Future across 4 hidden files."
+    },
+    {
+      "slug": "tracing-1017",
+      "instance_id": "tokio-rs__tracing-1017",
+      "repo": "tokio-rs/tracing",
+      "source": "multi-swe-bench:rust/tokio-rs__tracing_dataset.jsonl",
+      "cargo_features": ["std"],
+      "test_args": ["-p", "tracing-core", "--features", "std", "--test", "dispatch", "--test", "global_dispatch"],
+      "differentiation_signals": ["multi_file(11)", "cfg_gate", "trait_impl", "drop_or_guard", "macro_or_derive"],
+      "why_hard_for_grep_and_cbm": "Remove mandatory liballoc dependency under no_std across 11 files with #[cfg(feature = \"alloc\")] gates, trait impls, and Drop guards."
+    },
+    {
+      "slug": "clap-3455",
+      "instance_id": "clap-rs__clap-3455",
+      "repo": "clap-rs/clap",
+      "source": "multi-swe-bench:rust/clap-rs__clap_dataset.jsonl",
+      "cargo_features": ["derive"],
+      "test_args": ["--features", "derive", "--test", "builder", "app_settings"],
+      "differentiation_signals": ["multi_file(11)", "cfg_gate", "trait_impl", "macro_or_derive"],
+      "why_hard_for_grep_and_cbm": "ArgRequiredElseHelp vs SubcommandRequiredElseHelp propagation across 11 builder/parser/derive files with #[cfg] gates and macros."
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+diff --git a/src/expand.rs b/src/expand.rs
+index 53918cb..a36d1be 100644
+--- a/src/expand.rs
++++ b/src/expand.rs
+@@ -351,38 +351,46 @@ fn transform_block(context: Context, sig: &mut Signature, block: &mut Block) {
+         .inputs
+         .iter()
+         .enumerate()
+-        .map(|(i, arg)| match arg {
+-            FnArg::Receiver(Receiver {
+-                self_token,
+-                mutability,
+-                ..
+-            }) => {
+-                let ident = Ident::new("__self", self_token.span);
+-                self_span = Some(self_token.span);
+-                quote!(let #mutability #ident = #self_token;)
+-            }
+-            FnArg::Typed(arg) => {
+-                if let Pat::Ident(PatIdent {
+-                    ident, mutability, ..
+-                }) = &*arg.pat
+-                {
+-                    if ident == "self" {
+-                        self_span = Some(ident.span());
+-                        let prefixed = Ident::new("__self", ident.span());
+-                        quote!(let #mutability #prefixed = #ident;)
+-                    } else {
+-                        quote!(let #mutability #ident = #ident;)
+-                    }
+-                } else {
+-                    let pat = &arg.pat;
+-                    let ident = positional_arg(i, pat);
+-                    if let Pat::Wild(_) = **pat {
+-                        quote!(let #ident = #ident;)
++        .map(|(i, arg)| {
++            let attrs = match arg {
++                FnArg::Receiver(arg) => &arg.attrs,
++                FnArg::Typed(arg) => &arg.attrs,
++            };
++            let cfg = attrs.iter().filter(|attr| attr.path.is_ident("cfg"));
++            let decl = match arg {
++                FnArg::Receiver(Receiver {
++                    self_token,
++                    mutability,
++                    ..
++                }) => {
++                    let ident = Ident::new("__self", self_token.span);
++                    self_span = Some(self_token.span);
++                    quote!(let #mutability #ident = #self_token;)
++                }
++                FnArg::Typed(arg) => {
++                    if let Pat::Ident(PatIdent {
++                        ident, mutability, ..
++                    }) = &*arg.pat
++                    {
++                        if ident == "self" {
++                            self_span = Some(ident.span());
++                            let prefixed = Ident::new("__self", ident.span());
++                            quote!(let #mutability #prefixed = #ident;)
++                        } else {
++                            quote!(let #mutability #ident = #ident;)
++                        }
+                     } else {
+-                        quote!(let #pat = #ident;)
++                        let pat = &arg.pat;
++                        let ident = positional_arg(i, pat);
++                        if let Pat::Wild(_) = **pat {
++                            quote!(let #ident = #ident;)
++                        } else {
++                            quote!(let #pat = #ident;)
++                        }
+                     }
+                 }
+-            }
++            };
++            quote!(#(#cfg)* #decl)
+         })
+         .collect::<Vec<_>>();
+ 
+diff --git a/tests/test.rs b/tests/test.rs
+index 9dcc673..47b46c2 100644
+--- a/tests/test.rs
++++ b/tests/test.rs
+@@ -25,6 +25,10 @@ mod core {}
+ trait Trait {
+     type Assoc;
+ 
++    async fn cfg_params(&self, #[cfg(all())] value: u8, #[cfg(any())] missing: u8) -> u8 {
++        value
++    }
++
+     async fn selfvalue(self)
+     where
+         Self: Sized,
+@@ -62,6 +66,10 @@ struct Struct;
+ impl Trait for Struct {
+     type Assoc = ();
+ 
++    async fn cfg_params(&self, #[cfg(all())] value: u8, #[cfg(any())] missing: u8) -> u8 {
++        value
++    }
++
+     async fn selfvalue(self) {}
+ 
+     async fn selfref(&self) {}

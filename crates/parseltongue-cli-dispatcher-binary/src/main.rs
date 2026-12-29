@@ -5,1229 +5,2616 @@
 )]
 
 use parseltongue_core_row_types::{
-    MAPPED_TARGET_FLAG_FIELD, RunCancelFlagValue, StageRunScopeValue, StageTableRowRecord,
-    StageUnitWriteRequest, StoreBackendFailureError,
-};
-use parseltongue_crate_graph_loader::{
-    OfflineWorkspaceCommandRunner, extend_sysroot_crate_graph, ingest_requested_source_file,
-    ingest_workspace_source_files, load_workspace_crate_graph,
-};
-use parseltongue_stage_worker_scheduler::map_bounded_stage_workers;
-use parseltongue_syntax_span_extractor::{
-    SyntaxFileInputData, check_sysroot_context_needed, extract_file_syntax_rows,
-    persist_namespace_syntax_inputs, read_parser_compiler_identity,
-    read_unit_prelude_configuration,
+    BuildConfigIdentityKey, DEFAULT_INDEX_COOLDOWN_SECS, EvidenceProvenanceKind,
+    SnapshotFreshnessState, V2CooldownEvaluationResult, V2IndexMetadataRecord,
+    V2SymbolLookupRequest, V2WorkspaceIndexConfig,
 };
 use parseltongue_table_store_traits::{
-    FullGraphInputStorePort, HldGraphInputStorePort, HldGraphPublicationPort, StageTableStorePort,
+    V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
 };
-use parseltongue_turso_store_adapter::TursoWorkspaceStoreAdapter;
+use parseltongue_v2_rustc_adapter::{
+    RustAnalyzerExternalOverlay, RustcThirMirCollector, V2IndexedAdjacencyStore, V2QueryOptions,
+    VendorTool, build_cli_guidance_payload, collect_workspace_rs_files,
+    compute_manifest_max_mtime_ns, compute_workspace_file_stamp, evaluate_reindex_cooldown_gate,
+    evaluate_workspace_metadata_freshness, execute_cfg_status_query, execute_diagnostics_query,
+    execute_file_outline, execute_ranked_symbol_lookup, execute_readonly_sql_json_bounded,
+    execute_symbol_callees, execute_symbol_callers, execute_symbol_defs, execute_symbol_hazards,
+    execute_symbol_impls, execute_symbol_refs, execute_unified_symbol_inspect_with_options,
+    extract_build_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
+    inspect_database_schema_summary, materialize_workspace_trait_impls,
+    merge_zero_call_macro_impls, read_current_rustc_version, read_optional_git_revision,
+    read_snapshot_index_metadata, read_workspace_index_config, resolve_effective_cooldown_secs,
+    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
+    validate_cbm_tool_name, write_workspace_index_config,
+};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{BufWriter, Write},
-    path::{Path, PathBuf},
-};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[path = "full-graph-checkpoint-facade.rs"]
-mod full_graph_checkpoint_facade;
-#[path = "hld-source-publication-facade.rs"]
-mod hld_source_publication_facade;
-#[path = "namespace-pipeline-publication-facade.rs"]
-mod namespace_pipeline_publication_facade;
-#[path = "oracle-path-comparison-facade.rs"]
-mod oracle_path_comparison_facade;
-#[path = "published-stage-export-facade.rs"]
-mod published_stage_export_facade;
-#[path = "sysroot-member-declaration-facade.rs"]
-mod sysroot_member_declaration_facade;
+const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
+const SOP_COMMAND: &str = "parseltongue sop";
 
-fn build_pipeline_stage_error(message: impl std::fmt::Display) -> StoreBackendFailureError {
-    StoreBackendFailureError {
-        error_context_detail_text: message.to_string(),
+/// Placeholder the adapter falls back to when no symbol hint is available; never shown to agents.
+const GUIDANCE_PLACEHOLDER_SYMBOL: &str = "MyType";
+/// Default row cap for focused query verbs (`0` = unbounded).
+const DEFAULT_FOCUSED_VERB_LIMIT: usize = 20;
+/// Default row cap for `parseltongue sql` (`0` = unbounded).
+const DEFAULT_SQL_ROW_LIMIT: usize = 50;
+
+/// Serialize a response verbatim. Guidance (`agent_sop`, `sop_reminder`, `example_queries`)
+/// is attached only by `attach_cli_guidance` under the quiet hints policy (`REQ-RUST-253.1` D).
+fn write_json_response(response: Value) {
+    let _ = writeln!(io::stdout(), "{response}");
+}
+
+/// Quiet hints policy for read-only query commands (`REQ-RUST-253.1` D).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HintsMode {
+    /// Emit guidance only when the result is empty.
+    OnEmpty,
+    /// `--hints`: always emit guidance.
+    Always,
+    /// `--no-hints` or `PARSELTONGUE_HINTS=0`: never emit guidance.
+    Never,
+}
+
+fn hints_disabled_by_env() -> bool {
+    std::env::var("PARSELTONGUE_HINTS").is_ok_and(|v| v.trim() == "0")
+}
+
+fn resolve_hints_mode(
+    hints_flag: bool,
+    no_hints_flag: bool,
+    env_disabled: bool,
+) -> Result<HintsMode, String> {
+    if hints_flag && no_hints_flag {
+        return Err("--hints and --no-hints are mutually exclusive".to_string());
     }
-}
-fn read_required_json_string<'a>(
-    value: &'a Value,
-    key: &str,
-) -> Result<&'a str, StoreBackendFailureError> {
-    value[key]
-        .as_str()
-        .ok_or_else(|| build_pipeline_stage_error(format!("missing field {key}")))
-}
-fn read_stage_json_records(
-    store: &dyn StageTableStorePort,
-    scope: &StageRunScopeValue,
-    table: &str,
-) -> Result<Vec<Value>, StoreBackendFailureError> {
-    store
-        .read_stage_table_rows(scope, table)?
-        .into_iter()
-        .map(|row| {
-            serde_json::from_str(&row.stage_row_payload_text).map_err(build_pipeline_stage_error)
-        })
-        .collect()
-}
-fn write_pipeline_stage_unit(
-    store: &dyn StageTableStorePort,
-    scope: &StageRunScopeValue,
-    stage: &str,
-    unit: &str,
-    rows: &[StageTableRowRecord],
-    cancel: &RunCancelFlagValue,
-) -> Result<(), StoreBackendFailureError> {
-    let inputs: &[&str] = match stage {
-        "source-ingest" => &["crate-graph"],
-        "syntax-spans" => &["source-ingest"],
-        _ => &[],
-    };
-    store.write_stage_table_unit(
-        &StageUnitWriteRequest {
-            stage_run_scope_value: scope,
-            stage_owner_name_value: stage,
-            stage_unit_work_key: unit,
-            stage_input_stage_names: inputs,
-            stage_unit_output_rows: rows,
-        },
-        cancel,
-    )?;
-    Ok(())
-}
-fn build_syntax_file_request(
-    unit: &str,
-    path: &str,
-    base: &str,
-    context: &str,
-    provenance: &[String],
-) -> StageTableRowRecord {
-    let value = json!({"unit_compilation_identity_key":unit,"file_source_absolute_path":path,"file_module_directory_path":base,
-        "file_parse_context_kind":context,"file_expansion_provenance_chain":provenance});
-    StageTableRowRecord {
-        stage_owned_table_name: "syntax-file-work-requests".into(),
-        stage_row_record_key: blake3::hash(value.to_string().as_bytes())
-            .to_hex()
-            .to_string(),
-        stage_row_payload_text: value.to_string(),
-    }
-}
-fn build_syntax_file_provenance(
-    request: &Value,
-    mapping_final_stage_kind: MappingFinalStageKind,
-) -> Result<Vec<String>, StoreBackendFailureError> {
-    let mut provenance: Vec<String> =
-        serde_json::from_value(request["file_expansion_provenance_chain"].clone())
-            .map_err(build_pipeline_stage_error)?;
-    let origin_kind = read_required_json_string(request, "source_request_origin_kind")?;
-    if !matches!(origin_kind, "module_declaration" | "macro_include") {
-        return Err(build_pipeline_stage_error(format!(
-            "unsupported source request origin kind {origin_kind}"
-        )));
-    }
-    if !matches!(
-        mapping_final_stage_kind,
-        MappingFinalStageKind::OriginalTopLevelContainment
-            | MappingFinalStageKind::FullItemDependencyGraph
-    ) || origin_kind != "module_declaration"
-        || !provenance.is_empty()
-    {
-        provenance.push(read_required_json_string(request, "source_request_origin_digest")?.into());
-    }
-    Ok(provenance)
-}
-fn read_file_module_directory(path: &Path) -> Result<PathBuf, StoreBackendFailureError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| build_pipeline_stage_error("source parent absent"))?;
-    if path
-        .file_name()
-        .is_some_and(|name| matches!(name.to_str(), Some("lib.rs" | "main.rs" | "mod.rs")))
-    {
-        Ok(parent.to_owned())
+    Ok(if no_hints_flag || env_disabled {
+        HintsMode::Never
+    } else if hints_flag {
+        HintsMode::Always
     } else {
-        Ok(parent.join(
-            path.file_stem()
-                .ok_or_else(|| build_pipeline_stage_error("module stem absent"))?,
-        ))
-    }
-}
-fn build_syntax_file_input(
-    request: &Value,
-    unit: &Value,
-    bytes: Vec<u8>,
-) -> Result<SyntaxFileInputData, StoreBackendFailureError> {
-    Ok(SyntaxFileInputData {
-        file_source_absolute_path: read_required_json_string(request, "file_source_absolute_path")?
-            .into(),
-        file_source_content_bytes: bytes,
-        unit_compilation_identity_key: read_required_json_string(
-            request,
-            "unit_compilation_identity_key",
-        )?
-        .into(),
-        unit_rust_edition_value: read_required_json_string(unit, "unit_rust_edition_value")?.into(),
-        unit_target_cfg_values: serde_json::from_value(unit["unit_target_cfg_values"].clone())
-            .map_err(build_pipeline_stage_error)?,
-        file_module_directory_path: read_required_json_string(
-            request,
-            "file_module_directory_path",
-        )?
-        .into(),
-        unit_metadata_environment_values: serde_json::from_value(
-            unit["unit_metadata_environment_values"].clone(),
-        )
-        .map_err(build_pipeline_stage_error)?,
-        file_parse_context_kind: read_required_json_string(request, "file_parse_context_kind")?
-            .into(),
-        file_expansion_provenance_chain: serde_json::from_value(
-            request["file_expansion_provenance_chain"].clone(),
-        )
-        .map_err(build_pipeline_stage_error)?,
+        HintsMode::OnEmpty
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SyntaxStageOperationKind {
-    Discovery,
-    Extraction,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MappingFinalStageKind {
-    SyntaxSpans,
-    NameResolution,
-    OriginalTopLevelContainment,
-    FullItemDependencyGraph,
-}
-
-/// REQ-RUST-038.0: whether sysroot crates are added to the mapped crate graph.
-/// REQ-RUST-054.0 D6: `Declarations` adds none and stores the methods `core` declares.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SysrootSourceScopeKind {
-    Included,
-    Excluded,
-    Declarations,
-}
-
-fn parse_sysroot_scope_flag(value: Option<&str>) -> Result<SysrootSourceScopeKind, String> {
-    match value {
-        None | Some("included") => Ok(SysrootSourceScopeKind::Included),
-        Some("excluded") => Ok(SysrootSourceScopeKind::Excluded),
-        Some("declarations") => Ok(SysrootSourceScopeKind::Declarations),
-        Some(other) => Err(format!("unknown sysroot source scope {other}")),
-    }
-}
-fn run_persisted_syntax_stage(
-    store: &dyn StageTableStorePort,
-    scope: &StageRunScopeValue,
-    cancel: &RunCancelFlagValue,
-    workers: usize,
-    mode: SyntaxStageOperationKind,
-    mapping_final_stage_kind: MappingFinalStageKind,
-) -> Result<(), StoreBackendFailureError> {
-    let units: BTreeMap<String, Value> = store
-        .read_stage_table_rows(scope, "crate-dependency-graph-table")?
-        .into_iter()
-        .map(|row| {
-            Ok((
-                row.stage_row_record_key,
-                serde_json::from_str(&row.stage_row_payload_text)
-                    .map_err(build_pipeline_stage_error)?,
-            ))
-        })
-        .collect::<Result<_, StoreBackendFailureError>>()?;
-    for (key, unit) in &units {
-        if unit[MAPPED_TARGET_FLAG_FIELD] != true && unit["unit_sysroot_context_flag"] != true {
-            continue;
-        }
-        let path = Path::new(read_required_json_string(unit, "unit_source_root_path")?)
-            .canonicalize()
-            .map_err(build_pipeline_stage_error)?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| build_pipeline_stage_error("root source parent absent"))?;
-        let request = build_syntax_file_request(
-            key,
-            &path.to_string_lossy(),
-            &parent.to_string_lossy(),
-            "items",
-            &[],
-        );
-        write_pipeline_stage_unit(
-            store,
-            scope,
-            "syntax-spans",
-            &format!("enqueue/{}", request.stage_row_record_key),
-            &[request],
-            cancel,
-        )?;
-    }
-    loop {
-        let requests = store.read_stage_table_rows(scope, "syntax-file-work-requests")?;
-        let markers: BTreeSet<_> = store
-            .read_stage_table_rows(scope, "stage-run-generation-records")?
-            .into_iter()
-            .map(|r| r.stage_row_record_key)
-            .collect();
-        let pending: BTreeMap<_, _> = requests
-            .into_iter()
-            .filter(|request| {
-                mode == SyntaxStageOperationKind::Extraction
-                    || !markers.contains(&format!(
-                        "__marker__/syntax-spans/{}",
-                        request.stage_row_record_key
-                    ))
-            })
-            .map(|r| (r.stage_row_record_key, r.stage_row_payload_text))
-            .collect();
-        let files: BTreeMap<_, _> =
-            read_stage_json_records(store, scope, "file-source-text-table")?
-                .into_iter()
-                .map(|v| {
-                    Ok((
-                        read_required_json_string(&v, "file_source_absolute_path")?.to_owned(),
-                        v,
-                    ))
-                })
-                .collect::<Result<_, StoreBackendFailureError>>()?;
-        let keys: Vec<_> = pending.keys().cloned().collect();
-        let timing = keys
-            .chunks(workers)
-            .try_fold((0.0, 0.0, 0.0, 0usize), |timing, batch| {
-                let started = std::time::Instant::now();
-                let inputs: BTreeMap<_, _> = batch
-                    .iter()
-                    .map(|key| {
-                        let request: Value = serde_json::from_str(&pending[key])
-                            .map_err(build_pipeline_stage_error)?;
-                        let unit = &units
-                            [read_required_json_string(&request, "unit_compilation_identity_key")?];
-                        let path =
-                            read_required_json_string(&request, "file_source_absolute_path")?;
-                        let file = files.get(path).ok_or_else(|| {
-                            build_pipeline_stage_error(format!(
-                                "StageInputMissingError: source file {path}"
-                            ))
-                        })?;
-                        let bytes = store.read_file_content_bytes(read_required_json_string(
-                            file,
-                            "file_content_digest_full",
-                        )?)?;
-                        let input = build_syntax_file_input(&request, unit, bytes)?;
-                        Ok((key.clone(), input))
-                    })
-                    .collect::<Result<_, StoreBackendFailureError>>()?;
-                let load = started.elapsed().as_secs_f64();
-                let started = std::time::Instant::now();
-                let output = map_bounded_stage_workers(batch, workers, cancel, |key| {
-                    extract_file_syntax_rows(&inputs[key]).map(|result| {
-                        (
-                            key.to_owned(),
-                            result
-                                .stage_unit_output_rows
-                                .into_iter()
-                                .filter(|row| {
-                                    mode == SyntaxStageOperationKind::Extraction
-                                        || row.stage_owned_table_name
-                                            == "module-source-closure-requests"
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                })?;
-                let parse = started.elapsed().as_secs_f64();
-                let records = output.iter().map(|(_, rows)| rows.len()).sum::<usize>();
-                let started = std::time::Instant::now();
-                output.into_iter().try_for_each(|(key, rows)| {
-                    write_pipeline_stage_unit(store, scope, "syntax-spans", &key, &rows, cancel)
-                })?;
-                Ok::<_, StoreBackendFailureError>((
-                    timing.0 + load,
-                    timing.1 + parse,
-                    timing.2 + started.elapsed().as_secs_f64(),
-                    timing.3 + records,
-                ))
-            })?;
-        eprintln!(
-            "stage=syntax-batches mode={mode:?} units={} records={} load_seconds={:.3} parse_seconds={:.3} write_seconds={:.3}",
-            keys.len(),
-            timing.3,
-            timing.0,
-            timing.1,
-            timing.2
-        );
-        if mode == SyntaxStageOperationKind::Extraction {
-            break;
-        }
-        let started = std::time::Instant::now();
-        let requests = read_stage_json_records(store, scope, "module-source-closure-requests")?;
-        let known: BTreeSet<_> = store
-            .read_stage_table_rows(scope, "syntax-file-work-requests")?
-            .into_iter()
-            .map(|r| r.stage_row_record_key)
-            .collect();
-        let mut added = 0;
-        for request in requests {
-            let candidates: Vec<String> =
-                serde_json::from_value(request["source_request_path_candidates"].clone())
-                    .map_err(build_pipeline_stage_error)?;
-            let existing: Vec<_> = candidates
-                .iter()
-                .filter(|p| Path::new(p).is_file())
-                .collect();
-            if existing.len() != 1 {
-                return Err(build_pipeline_stage_error(format!(
-                    "WorkspaceNotCompilingError: source closure expected one file, found {}: {candidates:?}",
-                    existing.len()
-                )));
-            }
-            let path = Path::new(existing[0])
-                .canonicalize()
-                .map_err(build_pipeline_stage_error)?;
-            let context = read_required_json_string(&request, "source_request_context_kind")?;
-            let base = if context == "items" {
-                read_file_module_directory(&path)?
-            } else {
-                path.parent()
-                    .ok_or_else(|| build_pipeline_stage_error("include parent absent"))?
-                    .to_owned()
-            };
-            let provenance = build_syntax_file_provenance(&request, mapping_final_stage_kind)?;
-            let job = build_syntax_file_request(
-                read_required_json_string(&request, "unit_compilation_identity_key")?,
-                &path.to_string_lossy(),
-                &base.to_string_lossy(),
-                context,
-                &provenance,
-            );
-            if known.contains(&job.stage_row_record_key) {
-                continue;
-            }
-            if !files.contains_key(path.to_string_lossy().as_ref()) {
-                ingest_requested_source_file(scope, store, cancel, &path)?;
-            }
-            write_pipeline_stage_unit(
-                store,
-                scope,
-                "syntax-spans",
-                &format!("enqueue/{}", job.stage_row_record_key),
-                &[job],
-                cancel,
-            )?;
-            added += 1;
-        }
-        eprintln!(
-            "stage=source-closure-enqueue units={added} elapsed_seconds={:.3}",
-            started.elapsed().as_secs_f64()
-        );
-        if added == 0 {
-            break;
-        }
-    }
+fn should_emit_query_guidance(mode: HintsMode, result_is_empty: bool) -> bool {
     match mode {
-        SyntaxStageOperationKind::Discovery => Ok(()),
-        SyntaxStageOperationKind::Extraction => {
-            write_pipeline_stage_unit(store, scope, "syntax-spans", "__complete__", &[], cancel)
-        }
+        HintsMode::Always => true,
+        HintsMode::Never => false,
+        HintsMode::OnEmpty => result_is_empty,
     }
 }
-fn stage_implementation_status_values(name_resolution_complete: bool) -> Value {
-    json!({"crate-graph":"complete","source-ingest":"complete","syntax-spans":"complete",
-        "name-resolution":if name_resolution_complete {"complete"} else {"not yet implemented"},"macro-expansion":if name_resolution_complete {"complete"} else {"not yet implemented"},"proc-macro-shapes":"not yet implemented",
-        "signature-lowering":"not yet implemented","call-resolution":"not yet implemented","visibility-hld":"not yet implemented"})
+
+/// True when a JSON value holds at least one list row anywhere inside it.
+fn json_contains_any_rows(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => map.values().any(json_contains_any_rows),
+        _ => false,
+    }
 }
 
-fn stage_publication_status_values(stage_marker_rows: &[StageTableRowRecord]) -> Value {
-    let stage_complete = |stage: &str| {
-        let marker_key = format!("__marker__/{stage}/__complete__");
-        stage_marker_rows
-            .iter()
-            .any(|row| row.stage_row_record_key == marker_key)
-    };
-    json!({
-        "crate-graph": if stage_complete("crate-graph") {"complete"} else {"pending"},
-        "source-ingest": if stage_complete("source-ingest") {"complete"} else {"pending"},
-        "syntax-spans": if stage_complete("syntax-spans") {"complete"} else {"pending"},
-        "name-resolution": if stage_complete("name-resolution") {"complete"} else {"pending"}
-    })
-}
-
-fn empty_workspace_coverage_banner(stage_publication_status: Value) -> Value {
-    json!({
-        "run_generation_digest_value": null,
-        "source_file_record_count": 0,
-        "syntax_span_record_count": 0,
-        "signature_field_record_count": 0,
-        "body_site_record_count": 0,
-        "source_tiling_identity_holds": false,
-        "inactive_item_record_count": 0,
-        "build_script_unresolved_count": 0,
-        "crate_unresolved_reason_counts": [],
-        "stage_implementation_status_values": stage_implementation_status_values(false),
-        "stage_publication_status_values": stage_publication_status
-    })
-}
-
-fn build_workspace_coverage_banner(
-    store: &dyn StageTableStorePort,
-) -> Result<Value, StoreBackendFailureError> {
-    let published_scope = store.read_workspace_publication_scope()?;
-    let stage_marker_rows = match published_scope.as_ref() {
-        Some(scope) => store.read_stage_table_rows(scope, "stage-run-generation-records")?,
-        None => Vec::new(),
-    };
-    let stage_publication_status = stage_publication_status_values(&stage_marker_rows);
-    let Some(scope) = published_scope else {
-        return Ok(empty_workspace_coverage_banner(stage_publication_status));
-    };
-    let files = read_stage_json_records(store, &scope, "file-source-text-table")?;
-    let lengths: BTreeMap<_, _> = files
-        .iter()
-        .map(|v| {
-            Ok((
-                read_required_json_string(v, "file_source_absolute_path")?.to_owned(),
-                v["file_source_byte_count"]
-                    .as_u64()
-                    .ok_or_else(|| build_pipeline_stage_error("missing byte length"))?,
-            ))
-        })
-        .collect::<Result<_, StoreBackendFailureError>>()?;
-    let mut groups: BTreeMap<String, (String, Vec<(u64, u64)>)> = BTreeMap::new();
-    store.visit_stage_table_rows(&scope, "span-byte-ownership-ranges", &mut |row| {
-        let range: Value = serde_json::from_str(&row.stage_row_payload_text)
-            .map_err(build_pipeline_stage_error)?;
-        let path = read_required_json_string(&range, "file_source_absolute_path")?;
-        let key = json!([
-            range["unit_compilation_identity_key"],
-            path,
-            range["span_expansion_provenance_chain"]
-        ])
-        .to_string();
-        groups
-            .entry(key)
-            .or_insert_with(|| (path.into(), Vec::new()))
-            .1
-            .push((
-                range["span_byte_start_offset"]
-                    .as_u64()
-                    .ok_or_else(|| build_pipeline_stage_error("missing range start"))?,
-                range["span_byte_end_offset"]
-                    .as_u64()
-                    .ok_or_else(|| build_pipeline_stage_error("missing range end"))?,
-            ));
-        Ok(())
-    })?;
-    let tiling = groups.values_mut().all(|(path, ranges)| {
-        ranges.sort_unstable();
-        let end = ranges.iter().try_fold(0, |end, (start, next)| {
-            if *start == end && *next >= *start {
-                Some(*next)
-            } else {
-                None
-            }
-        });
-        end == lengths.get(path).copied()
-    });
-    let mut reasons: BTreeMap<String, (usize, usize)> = store
-        .read_stage_table_rows(&scope, "crate-dependency-graph-table")?
-        .into_iter()
-        .map(|row| (row.stage_row_record_key, (0, 0)))
-        .collect();
-    let mut inactive = 0;
-    let span_count =
-        store.visit_stage_table_rows(&scope, "span-reference-text-table", &mut |row| {
-            let value: Value = serde_json::from_str(&row.stage_row_payload_text)
-                .map_err(build_pipeline_stage_error)?;
-            if value["site_unresolved_reason_kind"] == "cfg_inactive" {
-                inactive += 1;
-                reasons
-                    .entry(
-                        read_required_json_string(&value, "unit_compilation_identity_key")?
-                            .to_owned(),
-                    )
-                    .or_default()
-                    .0 += 1;
-            }
-            Ok(())
-        })?;
-    let fields = store.count_stage_table_rows(&scope, "field-signature-detail-table")?;
-    let mut build_script = 0;
-    let sites = store.visit_stage_table_rows(&scope, "body-site-reference-table", &mut |row| {
-        let value: Value = serde_json::from_str(&row.stage_row_payload_text)
-            .map_err(build_pipeline_stage_error)?;
-        if value["site_unresolved_reason_kind"] == "build_script" {
-            build_script += 1;
-            reasons
-                .entry(
-                    read_required_json_string(&value, "unit_compilation_identity_key")?.to_owned(),
-                )
-                .or_default()
-                .1 += 1;
+/// Empty-result detection for capped-list responses: `{total}` / `{total_rows, row_count}`
+/// envelopes win; otherwise the response is empty when none of `section_keys` holds a row.
+fn query_response_is_empty(response: &Value, section_keys: &[&str]) -> bool {
+    for count_key in ["total", "total_rows", "row_count"] {
+        if let Some(count) = response.get(count_key).and_then(Value::as_u64) {
+            return count == 0;
         }
-        Ok(())
-    })?;
-    let reasons:Vec<_>=reasons.into_iter().map(|(unit,(inactive,build_script))|
-        json!({"unit_compilation_identity_key":unit,"unit_unresolved_reason_counts":{"cfg_inactive":inactive,"build_script":build_script}})).collect();
-    let name_resolution_complete = stage_marker_rows
+    }
+    !section_keys
         .iter()
-        .any(|row| row.stage_row_record_key == "__marker__/name-resolution/__complete__");
-    Ok(
-        json!({"run_generation_digest_value":scope.run_generation_digest_value,
-        "source_file_record_count":files.len(),"syntax_span_record_count":span_count,
-        "signature_field_record_count":fields,"body_site_record_count":sites,
-        "source_tiling_identity_holds":tiling,"inactive_item_record_count":inactive,
-        "build_script_unresolved_count":build_script,
-        "crate_unresolved_reason_counts":reasons,
-        "stage_implementation_status_values":stage_implementation_status_values(name_resolution_complete),
-        "stage_publication_status_values":stage_publication_status}),
+        .any(|key| response.get(*key).is_some_and(json_contains_any_rows))
+}
+
+const INSPECT_SECTION_KEYS: [&str; 7] = [
+    "definitions",
+    "trait_impls",
+    "calls",
+    "mir_hazards",
+    "diagnostics",
+    "outline",
+    "symbols",
+];
+
+fn usage_text() -> String {
+    format!(
+        "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
+
+Usage:
+  parseltongue index [WORKSPACE] [--features F1,F2] [--all-features] [--package PKG] [--tests | --no-tests | --all-targets]
+                     [--cooldown-secs 300] [--force] [--no-hints]
+      Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <WORKSPACE>/.parseltongue/graph.duckdb
+      --tests        also index lib-test and integration-test targets (default for a single-package
+                     workspace or when --package is given; multi-crate workspaces default to --no-tests)
+      --no-tests     index lib/bin targets only
+      --all-targets  --tests plus bench targets
+  parseltongue reindex [WORKSPACE] [FLAGS...]
+      Manual immediate clean rebuild (bypasses cooldown; same flags as index)
+  parseltongue config [--cooldown-secs N] [WORKSPACE]
+      Show or persist per-repo index settings in <WORKSPACE>/.parseltongue/config.json (default cooldown: 300s)
+
+Focused read-only queries (one section each, JSON with {{total, returned, truncated}}; --limit default {focused_limit}, 0 = unbounded):
+{focused_verbs}  parseltongue lookup <SYMBOL> ...
+      Compatibility alias for `def` (also accepts the legacy --line N hint)
+
+Summary card, SQL, and schema:
+  parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag,outline] [--limit N]
+                       [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]
+      Compact context card: --limit per section (default 5, 0 = unbounded), --max-bytes (default 8192),
+      --workspace-only (default) hides dependency rows, --full lifts the per-section caps
+  parseltongue sql \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]
+      Read-only SQL against <WORKSPACE>/.parseltongue/graph.duckdb; --limit default {sql_limit} (0 = unbounded),
+      JSON reports {{row_count, total_rows, truncated}}; tsv prints a header line plus tab-separated rows
+  parseltongue schema [--json] [--hints | --no-hints] [WORKSPACE]
+      Print DuckDB tables, views, columns, and enum values (text card, or JSON with --json)
+
+Companion tools:
+  parseltongue cbm <TOOL> <ARGS...>
+      Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
+  parseltongue sop [--install [--repo [DIR] | --global]]
+      Read the embedded agent guide and worked CLI examples, or install it as an agent skill
+
+Flags:
+  --help, -h       Show this help
+  --version, -V    Show Parseltongue and companion tool versions
+  --licenses       Show third-party license attributions
+  --hints          Always attach sop_reminder / example_queries / agent_sop to a query response
+  --no-hints       Never attach guidance (same as PARSELTONGUE_HINTS=0)
+
+Hints policy: guidance is attached to index/reindex output and to empty query results only;
+non-empty query responses stay quiet unless --hints is passed. WORKSPACE defaults to `.`.
+
+Exit codes: 0 ok | 1 unrecovered build/tool failure | 2 malformed CLI/SQL | 3 not found | 4 DB/IO error
+",
+        env!("CARGO_PKG_VERSION"),
+        focused_limit = DEFAULT_FOCUSED_VERB_LIMIT,
+        sql_limit = DEFAULT_SQL_ROW_LIMIT,
+        focused_verbs = focused_verbs_usage_block(),
     )
 }
-fn compute_workspace_generation_digest(
-    store: &dyn StageTableStorePort,
-    scope: &StageRunScopeValue,
-) -> Result<String, StoreBackendFailureError> {
-    let mut digest = blake3::Hasher::new();
-    digest.update(b"parseltongue/0.1.0/m1-schema-1");
-    digest.update(include_bytes!(
-        "../../../docs/phase-20261111/parser-source-pin-manifest.json"
-    ));
-    [
-        "workspace-config-state-records",
-        "crate-dependency-graph-table",
-        "file-source-text-table",
-    ]
-    .into_iter()
-    .try_for_each(|table| {
-        store
-            .visit_stage_table_rows(scope, table, &mut |row| {
-                digest.update(&(row.stage_row_payload_text.len() as u64).to_le_bytes());
-                digest.update(row.stage_row_payload_text.as_bytes());
-                Ok(())
-            })
-            .map(|_| ())
-    })?;
-    Ok(digest.finalize().to_hex().to_string())
-}
-fn prepare_sysroot_staging_scope(
-    store: &dyn StageTableStorePort,
-    scope: &StageRunScopeValue,
-    cancel: &RunCancelFlagValue,
-    workers: usize,
-    sysroot_scope: SysrootSourceScopeKind,
-    mapping_final_stage_kind: MappingFinalStageKind,
-) -> Result<StageRunScopeValue, StoreBackendFailureError> {
-    let files = read_stage_json_records(store, scope, "file-source-text-table")?
-        .into_iter()
-        .map(|value| {
-            Ok((
-                read_required_json_string(&value, "file_source_absolute_path")?.to_owned(),
-                value,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, StoreBackendFailureError>>()?;
-    let requests = read_stage_json_records(store, scope, "syntax-file-work-requests")?;
-    let excluded = sysroot_scope != SysrootSourceScopeKind::Included;
-    let needed = requests.iter().try_fold(false, |needed, request| {
-        if needed || excluded {
-            return Ok(needed);
-        }
-        let path = read_required_json_string(request, "file_source_absolute_path")?;
-        let file = files
-            .get(path)
-            .ok_or_else(|| build_pipeline_stage_error("reached source missing"))?;
-        let bytes = store.read_file_content_bytes(read_required_json_string(
-            file,
-            "file_content_digest_full",
-        )?)?;
-        Ok::<_, StoreBackendFailureError>(check_sysroot_context_needed(
-            std::str::from_utf8(&bytes).map_err(build_pipeline_stage_error)?,
-        ))
-    })?;
-    let graph = store.read_stage_table_rows(scope, "crate-dependency-graph-table")?;
-    let contexts=graph.iter().filter_map(|row|{
-        let unit=serde_json::from_str::<Value>(&row.stage_row_payload_text);
-        match unit{
-            Ok(unit) if unit[MAPPED_TARGET_FLAG_FIELD]==true=>Some(Ok((row,unit))),
-            Ok(_)=>None,Err(error)=>Some(Err(build_pipeline_stage_error(error)))
-        }
-    }).map(|entry|{
-        let (row,unit)=entry?;
-        let path=read_required_json_string(&unit,"unit_source_root_path")?;
-        let file=files.get(path).ok_or_else(||build_pipeline_stage_error(format!("crate root missing: {path}")))?;
-        let bytes=store.read_file_content_bytes(read_required_json_string(file,"file_content_digest_full")?)?;
-        let request=serde_json::json!({"file_source_absolute_path":path,"unit_compilation_identity_key":row.stage_row_record_key,
-            "file_module_directory_path":read_file_module_directory(Path::new(path))?,"file_parse_context_kind":"items","file_expansion_provenance_chain":[]});
-        let flags=read_unit_prelude_configuration(&build_syntax_file_input(&request,&unit,bytes)?)?;
-        Ok((row.stage_row_record_key.clone(),flags))
-    }).collect::<Result<BTreeMap<_,_>,StoreBackendFailureError>>()?;
-    if !needed {
-        let graph = graph
-            .into_iter()
-            .map(|mut row| {
-                if let Some(flags) = contexts.get(&row.stage_row_record_key) {
-                    let mut value: Value = serde_json::from_str(&row.stage_row_payload_text)
-                        .map_err(build_pipeline_stage_error)?;
-                    value["unit_no_std_flag"] = json!(flags.unit_no_std_flag);
-                    value["unit_no_core_flag"] = json!(flags.unit_no_core_flag);
-                    value["unit_implicit_prelude_flag"] = json!(flags.unit_implicit_prelude_flag);
-                    row.stage_row_payload_text = value.to_string();
-                }
-                Ok(row)
-            })
-            .collect::<Result<Vec<_>, StoreBackendFailureError>>()?;
-        let graph = graph
-            .into_iter()
-            .chain(store.read_stage_table_rows(scope, "workspace-config-state-records")?)
-            .collect::<Vec<_>>();
-        write_pipeline_stage_unit(store, scope, "crate-graph", "workspace", &graph, cancel)?;
-        return Ok(scope.clone());
-    }
-    let graph = graph
-        .into_iter()
-        .chain(store.read_stage_table_rows(scope, "workspace-config-state-records")?)
-        .collect::<Vec<_>>();
-    let graph = extend_sysroot_crate_graph(&graph, &contexts)?;
-    let next = StageRunScopeValue {
-        run_generation_digest_value: format!(
-            "staging-sysroot/{}",
-            scope.stage_attempt_sequence_value
-        ),
-        stage_attempt_sequence_value: scope.stage_attempt_sequence_value.clone(),
-    };
-    write_pipeline_stage_unit(store, &next, "crate-graph", "workspace", &graph, cancel)?;
-    write_pipeline_stage_unit(store, &next, "crate-graph", "__complete__", &[], cancel)?;
-    ingest_workspace_source_files(&next, store, cancel)?;
-    write_pipeline_stage_unit(store, &next, "source-ingest", "__complete__", &[], cancel)?;
-    run_persisted_syntax_stage(
-        store,
-        &next,
-        cancel,
-        workers,
-        SyntaxStageOperationKind::Discovery,
-        mapping_final_stage_kind,
-    )?;
-    Ok(next)
-}
-struct WorkspacePipelineStorePorts<'a> {
-    stage: &'a dyn StageTableStorePort,
-    graph_input: &'a dyn HldGraphInputStorePort,
-    full_graph_input_store: &'a dyn FullGraphInputStorePort,
-    graph_publication: &'a dyn HldGraphPublicationPort,
-}
 
-#[derive(Debug, thiserror::Error)]
-enum WorkspaceMappingFailureError {
-    #[error(transparent)]
-    Namespace(#[from] parseltongue_duckdb_analysis_adapter::NamespaceAnalysisPhaseError),
-    #[error(transparent)]
-    ImplHeader(#[from] parseltongue_syntax_span_extractor::ImplHeaderSourceError),
-    #[error(transparent)]
-    Store(#[from] StoreBackendFailureError),
-}
-
-fn run_workspace_mapping_pipeline(
-    root: &Path,
-    store_path: &Path,
-    stores: WorkspacePipelineStorePorts<'_>,
-    cancel: &RunCancelFlagValue,
-    workers: usize,
-    final_stage: MappingFinalStageKind,
-    sysroot_scope: SysrootSourceScopeKind,
-) -> Result<Value, WorkspaceMappingFailureError> {
-    let WorkspacePipelineStorePorts {
-        stage: store,
-        graph_input: graph_input_store,
-        full_graph_input_store,
-        graph_publication: graph_publication_store,
-    } = stores;
-    let started = std::time::Instant::now();
-    let graph = load_workspace_crate_graph(root, &OfflineWorkspaceCommandRunner)?
-        .into_iter()
-        .map(|mut row| {
-            if row.stage_owned_table_name == "workspace-config-state-records" {
-                let mut value: Value = serde_json::from_str(&row.stage_row_payload_text)
-                    .map_err(build_pipeline_stage_error)?;
-                value["workspace_compiler_version_text"] = json!(read_parser_compiler_identity());
-                value["workspace_parser_source_record"] = serde_json::from_str(include_str!(
-                    "../../../docs/phase-20261111/parser-source-pin-manifest.json"
-                ))
-                .map_err(build_pipeline_stage_error)?;
-                value["workspace_sysroot_scope_kind"] = json!(match sysroot_scope {
-                    SysrootSourceScopeKind::Included => "included",
-                    SysrootSourceScopeKind::Excluded => "excluded",
-                    SysrootSourceScopeKind::Declarations => "declarations",
-                });
-                // REQ-RUST-065.0 D1 to D3: the run id below hashes this row, so it covers
-                // the bytes of `core` a `declarations` run reads.
-                if sysroot_scope == SysrootSourceScopeKind::Declarations {
-                    let library = sysroot_member_declaration_facade::build_sysroot_library_path(
-                        read_required_json_string(&value, "workspace_sysroot_directory_path")?,
-                    );
-                    value[sysroot_member_declaration_facade::SYSROOT_SOURCE_RECORD_NAME] =
-                        sysroot_member_declaration_facade::read_sysroot_source_record(&library)?;
-                }
-                value["workspace_required_stage_names"] =
-                    if matches!(final_stage, MappingFinalStageKind::NameResolution) {
-                        json!([
-                            "crate-graph",
-                            "source-ingest",
-                            "syntax-spans",
-                            "name-resolution"
-                        ])
-                    } else if final_stage == MappingFinalStageKind::FullItemDependencyGraph {
-                        json!([
-                            "crate-graph",
-                            "source-ingest",
-                            "syntax-spans",
-                            "syntax-namespace-input-records",
-                            "name-resolution",
-                            "item-effective-visibility-stage",
-                            "semantic-edge-evidence-stage"
-                        ])
-                    } else if final_stage == MappingFinalStageKind::OriginalTopLevelContainment {
-                        json!([
-                            "crate-graph",
-                            "source-ingest",
-                            "syntax-spans",
-                            "syntax-namespace-input-records",
-                            "name-resolution",
-                            "item-effective-visibility-stage",
-                            "semantic-edge-evidence-stage",
-                            "hld-current-materialization-stage"
-                        ])
-                    } else {
-                        json!(["crate-graph", "source-ingest", "syntax-spans"])
-                    };
-                if final_stage == MappingFinalStageKind::OriginalTopLevelContainment {
-                    value["workspace_mapping_scope_kind"] = json!("original-top-level-containment");
-                }
-                if final_stage == MappingFinalStageKind::FullItemDependencyGraph {
-                    value["workspace_mapping_scope_kind"] = json!("full-semantic");
-                    value["workspace_full_map_scope_kind"] =
-                        json!("original-items-partial-semantics");
-                    value["workspace_full_map_completeness_kind"] = json!("incomplete");
-                }
-                row.stage_row_payload_text = value.to_string();
-            }
-            Ok(row)
-        })
-        .collect::<Result<Vec<_>, StoreBackendFailureError>>()?;
-    eprintln!(
-        "stage=crate-graph elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    let nonce = format!(
-        "{}-{}-{:?}",
-        std::process::id(),
+fn version_text() -> String {
+    let cbm = resolve_vendor_binary_detailed(VendorTool::CodebaseMemoryMcp)
+        .map_or_else(|| "missing".to_string(), |r| r.format_provenance_label());
+    let ra = resolve_vendor_binary_detailed(VendorTool::RustAnalyzer)
+        .map_or_else(|| "missing".to_string(), |r| r.format_provenance_label());
+    format!(
+        "parseltongue {} (codebase-memory-mcp: {cbm}, rust-analyzer: {ra})\n",
         env!("CARGO_PKG_VERSION"),
-        std::time::SystemTime::now()
-    );
-    let scope = StageRunScopeValue {
-        run_generation_digest_value: "staging".into(),
-        stage_attempt_sequence_value: blake3::hash(nonce.as_bytes()).to_hex().to_string(),
-    };
-    write_pipeline_stage_unit(store, &scope, "crate-graph", "workspace", &graph, cancel)?;
-    write_pipeline_stage_unit(store, &scope, "crate-graph", "__complete__", &[], cancel)?;
-    drop(graph);
-    let started = std::time::Instant::now();
-    ingest_workspace_source_files(&scope, store, cancel)?;
-    eprintln!(
-        "stage=source-ingest elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    write_pipeline_stage_unit(store, &scope, "source-ingest", "__complete__", &[], cancel)?;
-    let started = std::time::Instant::now();
-    run_persisted_syntax_stage(
-        store,
-        &scope,
-        cancel,
-        workers,
-        SyntaxStageOperationKind::Discovery,
-        final_stage,
-    )?;
-    eprintln!(
-        "stage=source-closure elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    let scope = if matches!(
-        final_stage,
-        MappingFinalStageKind::NameResolution
-            | MappingFinalStageKind::OriginalTopLevelContainment
-            | MappingFinalStageKind::FullItemDependencyGraph
-    ) {
-        prepare_sysroot_staging_scope(store, &scope, cancel, workers, sysroot_scope, final_stage)?
-    } else {
-        scope
-    };
-    let generation = compute_workspace_generation_digest(store, &scope)?;
-    let started = std::time::Instant::now();
-    let scope = store.prepare_workspace_generation_scope(&scope, &generation, cancel)?;
-    eprintln!(
-        "stage=generation-preparation elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    let started = std::time::Instant::now();
-    run_persisted_syntax_stage(
-        store,
-        &scope,
-        cancel,
-        workers,
-        SyntaxStageOperationKind::Extraction,
-        final_stage,
-    )?;
-    eprintln!(
-        "stage=syntax-spans elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    let started = std::time::Instant::now();
-    if matches!(
-        final_stage,
-        MappingFinalStageKind::NameResolution
-            | MappingFinalStageKind::OriginalTopLevelContainment
-            | MappingFinalStageKind::FullItemDependencyGraph
-    ) {
-        persist_namespace_syntax_inputs(&scope, store, cancel)?;
-        namespace_pipeline_publication_facade::run_namespace_analysis_pipeline(
-            &scope,
-            store,
-            cancel,
-            &store_path.with_extension("duckdb-analysis-run-files"),
-        )?;
-    }
-    eprintln!(
-        "stage=name-resolution elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    if matches!(
-        final_stage,
-        MappingFinalStageKind::NameResolution
-            | MappingFinalStageKind::OriginalTopLevelContainment
-            | MappingFinalStageKind::FullItemDependencyGraph
-    ) {
-        let header_count = parseltongue_syntax_span_extractor::persist_impl_header_rows(
-            store, &scope, root, cancel,
-        )?;
-        eprintln!(
-            "stage=impl-header-source-records rows={header_count} coverage=header-paths-only"
-        );
-    }
-    if sysroot_scope == SysrootSourceScopeKind::Declarations {
-        let started = std::time::Instant::now();
-        let member_count =
-            sysroot_member_declaration_facade::persist_sysroot_member_rows(store, &scope, cancel)?;
-        eprintln!(
-            "stage={} rows={member_count} elapsed_seconds={:.3}",
-            sysroot_member_declaration_facade::SYSROOT_MEMBER_STAGE_NAME,
-            started.elapsed().as_secs_f64()
-        );
-    }
-    let started = std::time::Instant::now();
-    if final_stage == MappingFinalStageKind::OriginalTopLevelContainment {
-        hld_source_publication_facade::publish_original_source_hld(
-            &scope,
-            root,
-            store_path,
-            store,
-            graph_input_store,
-            graph_publication_store,
-            cancel,
-        )?;
-    } else {
-        if final_stage == MappingFinalStageKind::FullItemDependencyGraph {
-            full_graph_checkpoint_facade::publish_full_graph_checkpoint(
-                &scope,
-                root,
-                store_path,
-                store,
-                full_graph_input_store,
-                cancel,
-            )?;
-        }
-        store.publish_workspace_generation_manifest(
-            &scope,
-            &scope.run_generation_digest_value,
-            cancel,
-        )?;
-    }
-    eprintln!(
-        "stage=generation-publication elapsed_seconds={:.3}",
-        started.elapsed().as_secs_f64()
-    );
-    build_workspace_coverage_banner(store).map_err(Into::into)
+    )
 }
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let command = args
-        .first()
-        .ok_or("expected map-workspace-full-run or status-coverage-banner-show")?;
-    let mut flags = BTreeMap::new();
-    let mut index = 1;
-    while index < args.len() {
-        if args[index] == "--json" {
-            index += 1;
+
+fn default_db_path(dir: &Path) -> PathBuf {
+    dir.join(".parseltongue").join("graph.duckdb")
+}
+
+fn isolated_cargo_target_dir(workspace_root: &Path) -> PathBuf {
+    if let Ok(override_dir) = std::env::var("PARSELTONGUE_TARGET_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let canonical = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut hasher = DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    let digest = hasher.finish();
+    std::env::var_os("HOME")
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("parseltongue")
+                .join("target")
+                .join(format!("{digest:016x}"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("parseltongue-target-{digest:016x}")))
+}
+
+fn ensure_parseltongue_gitignore(dir: &Path) -> io::Result<()> {
+    let pt_dir = dir.join(".parseltongue");
+    std::fs::create_dir_all(&pt_dir)?;
+    let gitignore = pt_dir.join(".gitignore");
+    if !gitignore.exists() {
+        std::fs::write(gitignore, "*\n")?;
+    }
+    Ok(())
+}
+
+fn run_cbm_index_step(workspace_root: &Path) -> (bool, Option<String>) {
+    let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
+        return (
+            false,
+            Some("codebase-memory-mcp binary not found in vendor cache or PATH".to_string()),
+        );
+    };
+    let abs_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let output = Command::new(&cbm_bin)
+        .args(["cli", "index_repository", "--repo-path"])
+        .arg(&abs_root)
+        .args(["--mode", "full"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => (true, None),
+        Ok(out) => (
+            false,
+            Some(format!(
+                "codebase-memory-mcp index_repository failed (exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        ),
+        Err(err) => (
+            false,
+            Some(format!("failed launching codebase-memory-mcp: {err}")),
+        ),
+    }
+}
+
+/// Pick a real indexed symbol for example queries so guidance never shows a placeholder.
+fn load_snapshot_symbol_hint(db_path: &Path) -> Option<String> {
+    let doc = execute_readonly_sql_json_bounded(
+        db_path,
+        "SELECT owner_short FROM v2_call_edges WHERE owner_short <> '' ORDER BY file_path, line_start, owner_short LIMIT 1",
+        Some(1),
+    )
+    .ok()?;
+    doc["rows"][0]["owner_short"].as_str().map(str::to_string)
+}
+
+/// Attach `agent_sop`, `sop_reminder`, and `example_queries`. Callers decide *whether* guidance
+/// is due (index/reindex, empty results, `--hints`); `no_hints` is the hard off switch.
+fn attach_cli_guidance(
+    payload: &mut Value,
+    no_hints: bool,
+    db_path: &Path,
+    available_features: &[String],
+    inactive_code_files: &[String],
+    symbol_hint: Option<&str>,
+    file_hint: Option<&str>,
+) {
+    if no_hints {
+        return;
+    }
+    let snapshot_symbol = match symbol_hint {
+        Some(_) => None,
+        None => load_snapshot_symbol_hint(db_path),
+    };
+    let effective_symbol = symbol_hint.or(snapshot_symbol.as_deref());
+    let mut guidance = build_cli_guidance_payload(
+        available_features,
+        inactive_code_files,
+        effective_symbol,
+        file_hint,
+    );
+    if effective_symbol.is_none() {
+        // No real symbol to anchor on: drop placeholder-based examples instead of printing them.
+        guidance
+            .example_queries
+            .retain(|q| !q.contains(GUIDANCE_PLACEHOLDER_SYMBOL));
+    }
+    payload["agent_sop"] = Value::from(SOP_COMMAND);
+    payload["sop_reminder"] = Value::from(guidance.sop_reminder);
+    payload["example_queries"] = json!(guidance.example_queries);
+}
+
+fn load_snapshot_guidance_context(db_path: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(meta_rows) = read_snapshot_index_metadata(db_path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut features: Vec<String> = Vec::new();
+    let mut inactive: Vec<String> = Vec::new();
+    for m in meta_rows {
+        if let Ok(fs) = serde_json::from_str::<Vec<String>>(&m.available_features_json) {
+            features.extend(fs);
+        }
+        if let Ok(files) = serde_json::from_str::<Vec<String>>(&m.inactive_code_files_json) {
+            inactive.extend(files);
+        }
+    }
+    features.sort();
+    features.dedup();
+    inactive.sort();
+    inactive.dedup();
+    (features, inactive)
+}
+
+fn normalize_features_csv(features: &[String]) -> String {
+    if features.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<&str> = features.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.join(",")
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn compute_live_freshness_label(dir: &Path, db_path: &Path) -> &'static str {
+    let Ok(live_stamp) = compute_workspace_file_stamp(dir) else {
+        return SnapshotFreshnessState::Unavailable.as_str();
+    };
+    let Ok(records) = read_snapshot_index_metadata(db_path) else {
+        return SnapshotFreshnessState::Unavailable.as_str();
+    };
+    evaluate_workspace_metadata_freshness(&records, &live_stamp).as_str()
+}
+
+struct ParsedIndexArgs {
+    dir: PathBuf,
+    features: Vec<String>,
+    all_features: bool,
+    packages: Vec<String>,
+    force: bool,
+    ra_timeout_secs: u64,
+    cooldown_secs: Option<u64>,
+    no_hints: bool,
+    target_selection: IndexTargetSelection,
+}
+
+/// Explicit `--tests` / `--no-tests` / `--all-targets` request (`REQ-RUST-254.1` B).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IndexTargetSelection {
+    tests: bool,
+    no_tests: bool,
+    all_targets: bool,
+}
+
+/// Conservative `include_tests` default: explicit flags win; otherwise test targets are indexed
+/// only for single-package workspaces or when `--package` narrows the build.
+fn resolve_include_tests_default(
+    selection: IndexTargetSelection,
+    has_explicit_package: bool,
+    workspace_package_count: usize,
+) -> bool {
+    if selection.tests || selection.all_targets {
+        true
+    } else if selection.no_tests {
+        false
+    } else {
+        has_explicit_package || workspace_package_count <= 1
+    }
+}
+
+fn derive_cbm_project_name(workspace_root: &Path) -> String {
+    let abs = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    abs.display()
+        .to_string()
+        .trim_start_matches('/')
+        .replace(['/', '\\'], "-")
+}
+
+fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexArgs, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut features: Vec<String> = Vec::new();
+    let mut all_features = false;
+    let mut packages: Vec<String> = Vec::new();
+    let mut force = force_default;
+    let mut ra_timeout_secs: u64 = 60;
+    let mut cooldown_secs: Option<u64> = None;
+    let mut no_hints = false;
+    let mut target_selection = IndexTargetSelection::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tests" => {
+                target_selection.tests = true;
+                i += 1;
+            }
+            "--no-tests" => {
+                target_selection.no_tests = true;
+                i += 1;
+            }
+            "--all-targets" => {
+                target_selection.all_targets = true;
+                i += 1;
+            }
+            "--features" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --features".to_string());
+                };
+                if val.trim().is_empty() || val.split(',').any(|part| part.trim().is_empty()) {
+                    return Err("empty feature name for --features".into());
+                }
+                features.extend(
+                    val.split(',')
+                        .flat_map(str::split_whitespace)
+                        .map(String::from),
+                );
+                i += 2;
+            }
+            "--all-features" => {
+                all_features = true;
+                i += 1;
+            }
+            "--package" | "-p" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --package".to_string());
+                };
+                packages.push(val.trim().to_string());
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--ra-timeout-secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --ra-timeout-secs".to_string());
+                };
+                ra_timeout_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ra-timeout-secs value: {val}"))?;
+                i += 2;
+            }
+            "--cooldown-secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --cooldown-secs".to_string());
+                };
+                cooldown_secs = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --cooldown-secs value: {val}"))?,
+                );
+                i += 2;
+            }
+            "--no-hints" => {
+                no_hints = true;
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option for index: {arg}"));
+            }
+            positional => {
+                if dir.is_some() {
+                    return Err(format!("unexpected extra argument for index: {positional}"));
+                }
+                dir = Some(PathBuf::from(positional));
+                i += 1;
+            }
+        }
+    }
+    if target_selection.no_tests && (target_selection.tests || target_selection.all_targets) {
+        return Err("--no-tests cannot be combined with --tests or --all-targets".to_string());
+    }
+    Ok(ParsedIndexArgs {
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+        features,
+        all_features,
+        packages,
+        force,
+        ra_timeout_secs,
+        cooldown_secs,
+        no_hints,
+        target_selection,
+    })
+}
+
+fn is_non_target_source_path(file_path: &str) -> bool {
+    let norm = file_path.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    norm == "build.rs"
+        || norm.ends_with("/build.rs")
+        || norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("benches/")
+        || norm.contains("/benches/")
+        || norm.starts_with("examples/")
+        || norm.contains("/examples/")
+}
+
+fn analyzer_coverage(features: &[String]) -> &'static str {
+    if features.is_empty() {
+        "ok"
+    } else {
+        "default_features_only"
+    }
+}
+
+// Compiler shards coexist, but v2_diagnostics belongs to just one attempt.
+// Switch the shared rows and their provenance together, retaining compiler edges.
+fn refresh_cached_diagnostics(
+    output_path: &Path,
+    workspace_root: &Path,
+    timeout: std::time::Duration,
+    features: &[String],
+    cached: &V2IndexMetadataRecord,
+) -> Result<&'static str, V2StoreQueryError> {
+    let extracted = extract_build_ra_diagnostics(workspace_root, timeout, features)?;
+    let status = if extracted.timed_out {
+        "timed_out"
+    } else {
+        analyzer_coverage(features)
+    };
+    let mut store = V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(output_path)?;
+    let now_ms = current_epoch_ms();
+    store.set_ra_diagnostics(extracted.diagnostics);
+    store.upsert_index_metadata_record(V2IndexMetadataRecord {
+        indexed_at_epoch_ms: now_ms,
+        index_attempt_id: format!("attempt-{now_ms}"),
+        ra_diagnostics_status: status.into(),
+        ra_lsif_status: analyzer_coverage(features).into(),
+        ..cached.clone()
+    });
+    store.persist_indexed_dataset_snapshot(output_path)?;
+    Ok(status)
+}
+
+fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
+    let parsed = match parse_index_args(args, clean_reindex) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\n{}", usage_text());
+            return ExitCode::from(2);
+        }
+    };
+    let workspace_root = parsed.dir;
+    let features = parsed.features;
+    let all_features = parsed.all_features;
+    let packages = parsed.packages;
+    let force = parsed.force;
+    let ra_timeout_secs = parsed.ra_timeout_secs;
+    let persisted_config = read_workspace_index_config(&workspace_root).ok().flatten();
+    let cooldown_secs =
+        resolve_effective_cooldown_secs(parsed.cooldown_secs, persisted_config.as_ref());
+    let no_hints = parsed.no_hints || hints_disabled_by_env();
+    let target_selection = parsed.target_selection;
+    if !workspace_root.exists() {
+        let _ = writeln!(
+            io::stderr(),
+            "workspace directory not found: {}",
+            workspace_root.display()
+        );
+        return ExitCode::from(3);
+    }
+    if let Err(err) = ensure_parseltongue_gitignore(&workspace_root) {
+        let _ = writeln!(
+            io::stderr(),
+            "failed creating .parseltongue directory: {err}"
+        );
+        return ExitCode::from(4);
+    }
+
+    let output_path = default_db_path(&workspace_root);
+    let target_dir = isolated_cargo_target_dir(&workspace_root);
+    let start = Instant::now();
+    let collector = RustcThirMirCollector::new(&workspace_root, &target_dir);
+    if let Err(err) = collector.validate_workspace_features(&features, &packages) {
+        let _ = writeln!(io::stderr(), "{err}");
+        return ExitCode::from(2);
+    }
+    let available_features = collector.discover_workspace_features().unwrap_or_default();
+    let effective_features = if all_features {
+        available_features.clone()
+    } else {
+        features.clone()
+    };
+    let features_csv = normalize_features_csv(&effective_features);
+    let indexed_packages_csv = {
+        let mut pkgs = packages.clone();
+        pkgs.sort();
+        pkgs.dedup();
+        pkgs.join(",")
+    };
+    let live_stamp = compute_workspace_file_stamp(&workspace_root).ok();
+    let live_manifest_mtime_ns = compute_manifest_max_mtime_ns(&workspace_root);
+    let rustc_version = read_current_rustc_version();
+
+    let all_discovered =
+        match collector.discover_all_workspace_targets(&effective_features, &packages) {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                return ExitCode::from(1);
+            }
+        };
+    let workspace_package_count = collector.workspace_package_count().unwrap_or_else(|_| {
+        all_discovered
+            .iter()
+            .filter_map(|t| t.spec.package_name.as_deref())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    });
+    let include_tests = resolve_include_tests_default(
+        target_selection,
+        !packages.is_empty(),
+        workspace_package_count,
+    );
+    let all_targets = target_selection.all_targets;
+    let (targets, mut target_coverage) = parseltongue_v2_rustc_adapter::select_targets_for_index(
+        &all_discovered,
+        include_tests,
+        all_targets,
+        &effective_features,
+        false,
+    );
+    let targets_skipped = target_coverage
+        .iter()
+        .filter(|e| e.status.starts_with("skipped"))
+        .count();
+    let ra_timeout = std::time::Duration::from_secs(ra_timeout_secs);
+
+    if !force
+        && output_path.exists()
+        && let Some(ref stamp) = live_stamp
+        && let Ok(meta_rows) = read_snapshot_index_metadata(&output_path)
+        && let Some(latest) = meta_rows.iter().max_by_key(|m| m.indexed_at_epoch_ms)
+        && let Some(existing_meta) = meta_rows.iter().find(|m| {
+            m.features_csv == features_csv
+                && m.indexed_packages_csv == indexed_packages_csv
+                && m.include_tests == include_tests
+                && m.rustc_version == rustc_version
+                && parseltongue_v2_rustc_adapter::target_coverage_entries_from_json(
+                    &m.target_coverage_json,
+                ) == target_coverage
+        })
+    {
+        let unchanged = &existing_meta.file_stamp == stamp;
+        let cooldown = evaluate_reindex_cooldown_gate(
+            Some(existing_meta),
+            stamp,
+            live_manifest_mtime_ns,
+            current_epoch_ms(),
+            cooldown_secs,
+            force,
+            Vec::new(),
+        );
+        // Cooldown skips retain the last attempt's diagnostics. Do not mix a
+        // fresh extraction with stale compiler or analyzer facts.
+        let refresh = unchanged && latest.features_csv != features_csv;
+        if existing_meta.freshness == SnapshotFreshnessState::Current
+            && (unchanged || matches!(cooldown, V2CooldownEvaluationResult::SkipCooldown { .. }))
+            && (!refresh || (latest.file_stamp == *stamp && latest.ra_lsif_status != "unavailable"))
+        {
+            let (diagnostics_status, lsif_status) = if refresh {
+                match refresh_cached_diagnostics(
+                    &output_path,
+                    &workspace_root,
+                    ra_timeout,
+                    &effective_features,
+                    existing_meta,
+                ) {
+                    Ok(status) => (status, analyzer_coverage(&effective_features)),
+                    Err(err) => return report_query_error(&err),
+                }
+            } else {
+                (
+                    latest.ra_diagnostics_status.as_str(),
+                    latest.ra_lsif_status.as_str(),
+                )
+            };
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let inactive: Vec<String> =
+                serde_json::from_str(&existing_meta.inactive_code_files_json).unwrap_or_default();
+            let mut payload = json!({
+                "workspace_root": workspace_root.display().to_string(),
+                "output_db_path": output_path.display().to_string(),
+                "features": features_csv,
+                "available_features": available_features,
+                "reused": true,
+                "indexed_packages": packages,
+                "include_tests": include_tests,
+                "all_targets": all_targets,
+                "targets_discovered": targets.len(),
+                "targets_skipped": targets_skipped,
+                "rustc_status": if unchanged { "ok" } else { "stale" },
+                "ra_lsif_status": lsif_status,
+                "ra_diagnostics_refreshed": refresh,
+                "diagnostic_features_csv": if refresh { &features_csv } else { &latest.features_csv },
+                "ra_diagnostics_status": diagnostics_status,
+                "ra_diagnostics_timed_out": diagnostics_status == "timed_out",
+                "cooldown_skipped": !unchanged,
+                "freshness": evaluate_workspace_metadata_freshness(&meta_rows, stamp).as_str(),
+                "cbm_indexed": existing_meta.cbm_indexed,
+                "cbm_project_name": existing_meta.cbm_project_name,
+                "elapsed_ms": elapsed_ms,
+            });
+            if let V2CooldownEvaluationResult::SkipCooldown {
+                age_secs,
+                next_reindex_in_secs,
+                ..
+            } = cooldown
+            {
+                let modified_files: Vec<_> = collect_workspace_rs_files(&workspace_root)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|file| {
+                        workspace_root
+                            .join(file)
+                            .metadata()
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+                            .is_some_and(|mtime| {
+                                mtime.as_nanos() > existing_meta.file_stamp.max_mtime_ns
+                            })
+                    })
+                    .collect();
+
+                payload["age_secs"] = json!(age_secs);
+                payload["next_reindex_in_secs"] = json!(next_reindex_in_secs);
+                payload["modified_files"] = json!(modified_files);
+                if !no_hints {
+                    payload["hint"] = json!(
+                        "Run parseltongue reindex (or index --force) to bypass the cooldown immediately."
+                    );
+                }
+            }
+            attach_cli_guidance(
+                &mut payload,
+                no_hints,
+                &output_path,
+                &available_features,
+                &inactive,
+                None,
+                inactive.first().map(String::as_str),
+            );
+            write_json_response(payload);
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let had_existing_snapshot = output_path.exists();
+    let mut store = if !clean_reindex && had_existing_snapshot {
+        V2IndexedAdjacencyStore::load_indexed_dataset_snapshot(&output_path)
+            .unwrap_or_else(|_| V2IndexedAdjacencyStore::new())
+    } else {
+        V2IndexedAdjacencyStore::new()
+    };
+
+    store.prepare_target_snapshot_update(
+        &features_csv,
+        &target_coverage,
+        include_tests,
+        live_stamp.as_ref(),
+    );
+    let mut targets_succeeded = 0usize;
+    let mut targets_ra_overlay = 0usize;
+    let mut targets_failed = Vec::new();
+    let mut level1_calls = 0usize;
+    let mut level1_ra_overlay_edges = 0usize;
+    let mut level2_implicit_try = 0usize;
+    let mut level2_mir_lifecycle = 0usize;
+
+    let mut ra_sample_diagnostics: Vec<String> = Vec::new();
+    let mut ra_version: Option<String> = None;
+    let mut ra_fallback_error: Option<String> = None;
+
+    let ((cbm_indexed, cbm_error), ra_enrichment_res, ra_diag_res) = std::thread::scope(|scope| {
+        let ws_ref = &workspace_root;
+        let cbm_handle = scope.spawn(move || {
+            let _ = writeln!(io::stderr(), "[cbm] indexing {}", ws_ref.display());
+            let res = run_cbm_index_step(ws_ref);
+            let _ = writeln!(io::stderr(), "[cbm] done (indexed={})", res.0);
+            res
+        });
+        let ra_enrich_handle = scope.spawn(move || {
+            let _ = writeln!(io::stderr(), "[ra-lsif] enriching semantic symbols/refs");
+            let res = parseltongue_v2_rustc_adapter::extract_workspace_semantic_enrichment(ws_ref);
+            if let Ok(ref ok) = res {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[ra-lsif] done (symbols={}, refs={})",
+                    ok.symbols.len(),
+                    ok.references.len()
+                );
+            }
+            res
+        });
+        let selected_features = &effective_features;
+        let ra_diag_handle = scope.spawn(move || {
+            let _ = writeln!(io::stderr(), "[ra-diag] extracting workspace diagnostics");
+            let res = extract_build_ra_diagnostics(ws_ref, ra_timeout, selected_features);
+            if let Ok(ref ok) = res {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[ra-diag] done (diagnostics={}, timed_out={})",
+                    ok.diagnostics.len(),
+                    ok.timed_out
+                );
+            }
+            res
+        });
+
+        let total_targets = targets.len();
+        for (idx, spec) in targets.iter().enumerate() {
+            let _ = writeln!(
+                io::stderr(),
+                "[{}/{}] {}",
+                idx + 1,
+                total_targets,
+                spec.build_config_label
+            );
+            let crate_name = spec.package_name.as_deref().unwrap_or("workspace");
+            let build_cfg = BuildConfigIdentityKey(spec.build_config_label.clone());
+            let l1 = collector.collect_level1_thir_calls(std::slice::from_ref(spec));
+            let l2_try = collector.collect_level2_implicit_try(std::slice::from_ref(spec));
+            let l2_mir = collector.collect_level2_mir_lifecycle(std::slice::from_ref(spec));
+            match (l1, l2_try, l2_mir) {
+                (Ok(r1), Ok(r2), Ok(r3)) => {
+                    let r1 = filter_workspace_only_edges(r1);
+                    targets_succeeded += 1;
+                    level1_calls += r1.len();
+                    level2_implicit_try += r2.len();
+                    level2_mir_lifecycle += r3.len();
+                    let mut combined = r1;
+                    combined.extend(r2);
+                    combined.extend(r3);
+                    let _ = store.replace_build_config_edges(&build_cfg, crate_name, combined);
+                }
+                (e1, e2, e3) => {
+                    let err_detail = e1
+                        .err()
+                        .or_else(|| e2.err())
+                        .or_else(|| e3.err())
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown rustc collection error".to_string());
+
+                    // An overlay supplies partial evidence, never a successful compiler build.
+                    parseltongue_v2_rustc_adapter::mark_target_coverage_failed(
+                        &mut target_coverage,
+                        &spec.build_config_label,
+                        &err_detail,
+                    );
+                    targets_failed.push(format!("{}: {err_detail}", spec.build_config_label));
+                    store.mark_shard_as_prior_build(&build_cfg, crate_name);
+                }
+            }
+        }
+
+        if !targets_failed.is_empty() {
+            let overlay = RustAnalyzerExternalOverlay::new()
+                .collect_workspace_overlay_calls(
+                    &workspace_root,
+                    &BuildConfigIdentityKey("ra-overlay".into()),
+                )
+                .and_then(|extracted| {
+                    ra_version = Some(extracted.rust_analyzer_version);
+                    collector.group_failed_overlay_calls(extracted.edges, &target_coverage)
+                });
+            match overlay {
+                Ok(mut grouped) => {
+                    // One workspace LSIF pass, at most one shard per failed package.
+                    for failed in target_coverage.iter().filter(|entry| {
+                        entry.status == parseltongue_v2_rustc_adapter::TARGET_STATUS_FAILED
+                    }) {
+                        let Some(mut edges) = grouped.remove(&failed.package) else {
+                            continue;
+                        };
+                        let cfg = BuildConfigIdentityKey(format!(
+                            "ra-overlay:{}",
+                            failed.build_config_key
+                        ));
+                        for edge in &mut edges {
+                            edge.build_config = cfg.clone();
+                        }
+                        match store.replace_build_config_edges(&cfg, &failed.package, edges) {
+                            Ok(count) => {
+                                targets_ra_overlay += 1;
+                                level1_ra_overlay_edges += count;
+                            }
+                            Err(err) => ra_fallback_error = Some(err.to_string()),
+                        }
+                    }
+                }
+                Err(err) => ra_fallback_error = Some(err.to_string()),
+            }
+        }
+
+        let cbm_out = cbm_handle.join().unwrap_or_else(|_| {
+            (
+                false,
+                Some("codebase-memory-mcp thread panicked".to_string()),
+            )
+        });
+        let ra_out = ra_enrich_handle.join().ok().and_then(Result::ok);
+        let diag_out = ra_diag_handle.join().ok().and_then(Result::ok);
+        (cbm_out, ra_out, diag_out)
+    });
+
+    let mut ra_symbols_indexed = 0usize;
+    let mut ra_references_indexed = 0usize;
+    let ra_coverage = analyzer_coverage(&effective_features);
+    let ra_lsif_status = if let Some(enriched) = ra_enrichment_res {
+        if ra_version.is_none() && !enriched.rust_analyzer_version.is_empty() {
+            ra_version = Some(enriched.rust_analyzer_version);
+        }
+        ra_symbols_indexed = enriched.symbols.len();
+        ra_references_indexed = enriched.references.len();
+        store.set_ra_semantic_enrichment(enriched.symbols, enriched.references);
+        ra_coverage.to_string()
+    } else {
+        "unavailable".to_string()
+    };
+
+    let mut ra_diagnostics_indexed = 0usize;
+    let mut ra_diagnostics_timed_out = false;
+    let ra_diagnostics_status = if let Some(diag_ext) = ra_diag_res {
+        ra_diagnostics_timed_out = diag_ext.timed_out;
+        ra_diagnostics_indexed = diag_ext.diagnostics.len();
+        if !targets_failed.is_empty() {
+            ra_sample_diagnostics =
+                parseltongue_v2_rustc_adapter::sample_workspace_diagnostic_messages(
+                    &diag_ext.diagnostics,
+                );
+        }
+        store.set_ra_diagnostics(diag_ext.diagnostics);
+        if ra_diagnostics_timed_out {
+            "timed_out".to_string()
+        } else {
+            ra_coverage.to_string()
+        }
+    } else {
+        "unavailable".to_string()
+    };
+
+    let rustc_diagnostics_indexed = if !targets_failed.is_empty() {
+        let rustc_diags =
+            collector.collect_rustc_json_diagnostics(&effective_features, &packages, all_features);
+        let count = rustc_diags.len();
+        store.append_diagnostic_records(rustc_diags);
+        count
+    } else {
+        0
+    };
+
+    // Drop stale feature shards only AFTER current-target compilation succeeds (REQ-RUST-232.3)
+    let dropped_stale_feature_shards = if !clean_reindex && targets_succeeded > 0 {
+        if let Some(ref stamp) = live_stamp {
+            store.drop_stale_feature_shards(stamp, &features_csv)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let feature_coverage = collector.feature_coverage_json(&target_coverage, &all_discovered);
+    let rs_files = collect_workspace_rs_files(&workspace_root).unwrap_or_default();
+    let inactive_code_files = collector.inactive_member_files(
+        rs_files
+            .into_iter()
+            .filter(|path| !is_non_target_source_path(path)),
+        &feature_coverage,
+    );
+    let inactive_code_files_json =
+        serde_json::to_string(&inactive_code_files).unwrap_or_else(|_| "[]".to_string());
+
+    let mut trait_impls = materialize_workspace_trait_impls(
+        &workspace_root,
+        store.all_edges(),
+        store.ra_symbol_records(),
+        store.ra_reference_records(),
+    );
+    merge_zero_call_macro_impls(
+        &mut trait_impls,
+        &collector.collect_cached_thir_impl_items(),
+    );
+    let trait_impls_indexed = trait_impls.len();
+    store.set_trait_impls(trait_impls);
+
+    if let Some(ref err) = cbm_error {
+        let _ = writeln!(io::stderr(), "warning: {err}");
+    }
+
+    if let Some(ref ra_err) = ra_fallback_error {
+        let _ = writeln!(
+            io::stderr(),
+            "rust-analyzer fallback failed: {ra_err}\nInstall rust-analyzer (`rustup component add rust-analyzer`) or set PARSELTongue_RA_BIN."
+        );
+    }
+
+    let now_ms = current_epoch_ms();
+    let coverage = store.query_build_coverage_summary().unwrap_or_default();
+    let targets_prior_preserved = coverage
+        .iter()
+        .filter(|row| row.evidence_source == EvidenceProvenanceKind::PriorBuildSnapshot)
+        .count();
+    let rustc_status = match (targets_succeeded, targets_failed.is_empty()) {
+        (0, false) => "failed",
+        (0, true) => "unavailable",
+        (_, false) => "partial",
+        (_, true) => "ok",
+    };
+    let snapshot_freshness =
+        if targets_succeeded > 0 && targets_failed.is_empty() && targets_prior_preserved == 0 {
+            SnapshotFreshnessState::Current
+        } else if targets_prior_preserved > 0 || targets_succeeded > 0 || targets_ra_overlay > 0 {
+            SnapshotFreshnessState::Stale
+        } else {
+            SnapshotFreshnessState::Unavailable
+        };
+    let should_persist = targets_succeeded > 0
+        || targets_ra_overlay > 0
+        || targets_prior_preserved > 0
+        || rustc_diagnostics_indexed > 0
+        || ra_diagnostics_indexed > 0;
+    let post_stamp = compute_workspace_file_stamp(&workspace_root)
+        .ok()
+        .or(live_stamp);
+    let post_manifest_mtime_ns = compute_manifest_max_mtime_ns(&workspace_root);
+    if should_persist && let Some(stamp) = post_stamp {
+        store.upsert_index_metadata_record(V2IndexMetadataRecord {
+            features_csv: features_csv.clone(),
+            file_stamp: stamp,
+            rustc_version,
+            git_rev: read_optional_git_revision(&workspace_root),
+            index_attempt_id: format!("attempt-{now_ms}"),
+            indexed_at_epoch_ms: now_ms,
+            cbm_indexed,
+            freshness: snapshot_freshness,
+            available_features_json: serde_json::to_string(&available_features)
+                .unwrap_or_else(|_| "[]".to_string()),
+            indexed_packages_csv: indexed_packages_csv.clone(),
+            cbm_project_name: if cbm_indexed {
+                Some(derive_cbm_project_name(&workspace_root))
+            } else {
+                None
+            },
+            ra_lsif_status: ra_lsif_status.clone(),
+            ra_diagnostics_status: ra_diagnostics_status.clone(),
+            manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
+            inactive_code_files_json: inactive_code_files_json.clone(),
+            target_coverage_json: feature_coverage,
+            effective_features_json: serde_json::to_string(&effective_features)
+                .unwrap_or_else(|_| "[]".to_string()),
+            include_tests,
+        });
+    }
+
+    if should_persist && let Err(err) = store.persist_indexed_dataset_snapshot(&output_path) {
+        let _ = writeln!(io::stderr(), "{err}");
+        return ExitCode::from(4);
+    }
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let level2_status = if targets_ra_overlay == 0 && targets_failed.is_empty() {
+        "complete"
+    } else if targets_succeeded > 0 {
+        "partial_unavailable"
+    } else {
+        "unavailable"
+    };
+    let build_coverage_json: Vec<Value> = coverage
+        .iter()
+        .map(|c| {
+            json!({
+                "build_config": c.build_config.as_str(),
+                "crate_name": c.crate_name,
+                "edge_count": c.edge_count,
+                "evidence_source": c.evidence_source.as_str(),
+            })
+        })
+        .collect();
+    let mut payload = json!({
+        "workspace_root": workspace_root.display().to_string(),
+        "output_db_path": output_path.display().to_string(),
+        "features": features_csv,
+        "available_features": available_features,
+        "indexed_packages": packages,
+        "include_tests": include_tests,
+        "all_targets": all_targets,
+        "inactive_code_files": inactive_code_files,
+        "dropped_stale_feature_shards": dropped_stale_feature_shards,
+        "rustc_diagnostics_indexed": rustc_diagnostics_indexed,
+        "ra_lsif_status": ra_lsif_status,
+        "ra_diagnostics_status": ra_diagnostics_status,
+        "reused": false,
+        "cooldown_skipped": false,
+        "freshness": snapshot_freshness.as_str(),
+        "cbm_indexed": cbm_indexed,
+        "cbm_project_name": if cbm_indexed { Some(derive_cbm_project_name(&workspace_root)) } else { None },
+        "cbm_error": cbm_error,
+        "targets_discovered": targets.len(),
+        "targets_skipped": targets_skipped,
+        "rustc_status": rustc_status,
+        "targets_succeeded": targets_succeeded,
+        "targets_ra_overlay": targets_ra_overlay,
+        "targets_prior_preserved": targets_prior_preserved,
+        "targets_failed": targets_failed,
+        "level1_calls": level1_calls,
+        "level1_ra_overlay_edges": level1_ra_overlay_edges,
+        "level2_implicit_try": level2_implicit_try,
+        "level2_mir_lifecycle": level2_mir_lifecycle,
+        "level2_status": level2_status,
+        "rust_analyzer_version": ra_version,
+        "trait_impls_indexed": trait_impls_indexed,
+        "ra_symbols_indexed": ra_symbols_indexed,
+        "ra_references_indexed": ra_references_indexed,
+        "ra_diagnostics_indexed": ra_diagnostics_indexed,
+        "ra_diagnostics_timed_out": ra_diagnostics_timed_out,
+        "ra_fallback_error": ra_fallback_error,
+        "ra_diagnostics_count": ra_diagnostics_indexed,
+        "ra_sample_diagnostics": ra_sample_diagnostics,
+        "build_coverage": build_coverage_json,
+        "elapsed_ms": elapsed_ms,
+    });
+    attach_cli_guidance(
+        &mut payload,
+        no_hints,
+        &output_path,
+        &available_features,
+        &inactive_code_files,
+        None,
+        inactive_code_files.first().map(String::as_str),
+    );
+    write_json_response(payload);
+
+    if targets_succeeded == 0 && targets_ra_overlay == 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_cbm_command(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        let _ = writeln!(
+            io::stderr(),
+            "missing arguments for parseltongue cbm <TOOL> <ARGS...>"
+        );
+        return ExitCode::from(2);
+    }
+    let has_cbm_override = std::env::var_os("PARSELTongue_CBM_BIN").is_some()
+        || std::env::var_os("PARSELTONGUE_CBM_BIN").is_some();
+    if !has_cbm_override
+        && let Some(first_arg) = args.first()
+        && let Err(msg) = validate_cbm_tool_name(first_arg)
+    {
+        let _ = writeln!(io::stderr(), "{msg}");
+        return ExitCode::from(2);
+    }
+    let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
+        let _ = writeln!(
+            io::stderr(),
+            "codebase-memory-mcp binary not found in vendor cache or PATH"
+        );
+        return ExitCode::from(1);
+    };
+    let status = Command::new(&cbm_bin)
+        .arg("cli")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(s) => {
+            let code = s.code().unwrap_or(1);
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "failed executing codebase-memory-mcp: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn map_store_error_exit_code(err: &V2StoreQueryError) -> ExitCode {
+    match err {
+        V2StoreQueryError::DatasetNotFound { .. } => ExitCode::from(3),
+        V2StoreQueryError::ParseFailure { .. } | V2StoreQueryError::InvalidRequest { .. } => {
+            ExitCode::from(2)
+        }
+        V2StoreQueryError::IoFailure { .. } | V2StoreQueryError::ProducerCommandFailure { .. } => {
+            ExitCode::from(4)
+        }
+    }
+}
+
+/// Split `[--hints] [--no-hints]` handling shared by every read-only query command.
+#[derive(Default)]
+struct HintFlags {
+    hints: bool,
+    no_hints: bool,
+}
+
+impl HintFlags {
+    /// Consume `--hints` / `--no-hints`; returns `true` when `arg` was one of them.
+    fn consume(&mut self, arg: &str) -> bool {
+        match arg {
+            "--hints" => self.hints = true,
+            "--no-hints" => self.no_hints = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn resolve(&self) -> Result<HintsMode, String> {
+        resolve_hints_mode(self.hints, self.no_hints, hints_disabled_by_env())
+    }
+}
+
+fn take_flag_value<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(idx + 1)
+        .map(String::as_str)
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn normalize_workspace_file_filter(opts: &mut V2QueryOptions, dir: &Path) {
+    let Some(file) = opts.file_filter.as_deref().map(Path::new) else {
+        return;
+    };
+    if file.is_absolute()
+        && let Ok(root) = dir.canonicalize()
+        && let Ok(relative) = file.strip_prefix(root)
+    {
+        opts.file_filter = Some(relative.to_string_lossy().into_owned());
+    }
+}
+
+fn parse_count_flag(value: &str, flag: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {flag} value (must be a non-negative integer): {value}"))
+}
+
+fn parse_choice_flag(value: &str, flag: &str, allowed: &[&str]) -> Result<String, String> {
+    if allowed.contains(&value) {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "invalid {flag} value `{value}` (expected {})",
+            allowed.join("|")
+        ))
+    }
+}
+
+fn is_file_like_query(query: &str) -> bool {
+    query.ends_with(".rs") || query.contains('/')
+}
+
+/// Reserve the newline and prefer query evidence over optional guidance.
+fn fit_final_inspect_response(payload: &mut Value) {
+    let Some(limit) = payload
+        .pointer("/byte_budget/max_bytes")
+        .and_then(Value::as_u64)
+    else {
+        return;
+    };
+    if limit == 0 || payload.to_string().len() < limit as usize {
+        return;
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        for key in ["example_queries", "agent_sop", "sop_reminder"] {
+            obj.remove(key);
+        }
+    }
+    payload["byte_budget"]["trimmed"] = json!(true);
+    if payload.to_string().len() >= limit as usize {
+        *payload = json!({"byte_budget":{"max_bytes":limit,"trimmed":true}});
+        if payload.to_string().len() >= limit as usize {
+            *payload = json!({});
+        }
+    }
+}
+
+/// Attach guidance when the hints policy asks for it, add live freshness, and print the response.
+fn emit_query_response(
+    mut payload: Value,
+    dir: &Path,
+    db_path: &Path,
+    hints: HintsMode,
+    result_is_empty: bool,
+    symbol_hint: Option<&str>,
+    file_hint: Option<&str>,
+) -> ExitCode {
+    if payload.is_object() && payload.get("freshness").is_none() {
+        payload["freshness"] = Value::from(compute_live_freshness_label(dir, db_path));
+    }
+    if payload.is_object() && should_emit_query_guidance(hints, result_is_empty) {
+        // Workspace feature names alone are not evidence about a missing symbol.
+        let (avail, inactive) = if result_is_empty {
+            (Vec::new(), Vec::new())
+        } else {
+            load_snapshot_guidance_context(db_path)
+        };
+        attach_cli_guidance(
+            &mut payload,
+            false,
+            db_path,
+            &avail,
+            &inactive,
+            symbol_hint,
+            file_hint,
+        );
+    }
+    fit_final_inspect_response(&mut payload);
+    write_json_response(payload);
+    ExitCode::SUCCESS
+}
+
+fn report_query_error(err: &V2StoreQueryError) -> ExitCode {
+    let _ = writeln!(io::stderr(), "{err}");
+    map_store_error_exit_code(err)
+}
+
+const HAZARD_KIND_CHOICES: [&str; 6] = ["try", "drop", "guard", "vtable", "slice", "panic"];
+const DIAG_SEVERITY_CHOICES: [&str; 4] = ["error", "warning", "weak_warning", "hint"];
+const INSPECT_SECTION_CHOICES: [&str; 7] = [
+    "defs", "impls", "calls", "hazards", "cfg", "diag", "outline",
+];
+
+/// The focused single-section query verbs (`REQ-RUST-253.1` A).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FocusedVerb {
+    Def,
+    Lookup,
+    Callers,
+    Callees,
+    Impls,
+    Hazards,
+    Cfg,
+    Diag,
+    Refs,
+    Outline,
+}
+
+struct FocusedVerbSpec {
+    verb: FocusedVerb,
+    name: &'static str,
+    positional: &'static str,
+    positional_required: bool,
+    /// Verb-specific flags accepted in addition to `--hints` / `--no-hints`.
+    flags: &'static [&'static str],
+    summary: &'static str,
+}
+
+const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
+    FocusedVerbSpec {
+        verb: FocusedVerb::Def,
+        name: "def",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--include-deps", "--limit"],
+        summary: "Definitions of a symbol (workspace-only unless --include-deps)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Callers,
+        name: "callers",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--limit"],
+        summary: "Incoming compiler-resolved call edges (trait/type queries resolve member methods)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Callees,
+        name: "callees",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--limit", "--internal-only"],
+        summary: "Outgoing compiler-resolved call edges (--internal-only filters stdlib/external)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Impls,
+        name: "impls",
+        positional: "<TRAIT_OR_TYPE>",
+        positional_required: true,
+        flags: &["--file", "--limit", "--full"],
+        summary: "Trait, inherent, and macro-expanded impls (--full adds method lists)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Hazards,
+        name: "hazards",
+        positional: "<SYMBOL_OR_FILE>",
+        positional_required: true,
+        flags: &["--file", "--kind", "--limit", "--full"],
+        summary: "Level-2 MIR hazards: implicit `?`, drops, live guards, vtables, slice ops, panic/abort (1-hop delegated)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Cfg,
+        name: "cfg",
+        positional: "[SYMBOL_OR_FILE]",
+        positional_required: false,
+        flags: &["--file", "--feature", "--limit"],
+        summary: "#[cfg] / feature-gate status for a symbol, file, or --feature <NAME>",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Diag,
+        name: "diag",
+        positional: "[FILE]",
+        positional_required: false,
+        flags: &["--severity", "--include-inactive", "--limit"],
+        summary: "rustc + rust-analyzer diagnostics (a lone directory argument is the WORKSPACE)",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Refs,
+        name: "refs",
+        positional: "<SYMBOL>",
+        positional_required: true,
+        flags: &["--file", "--include-deps", "--limit"],
+        summary: "Reference sites of a symbol",
+    },
+    FocusedVerbSpec {
+        verb: FocusedVerb::Outline,
+        name: "outline",
+        positional: "<FILE>",
+        positional_required: true,
+        flags: &["--limit"],
+        summary: "Symbols and line spans of one file (zero call edges)",
+    },
+];
+
+/// `lookup` stays a compatibility alias for `def` and keeps its legacy `--line` hint.
+const LOOKUP_ALIAS_SPEC: FocusedVerbSpec = FocusedVerbSpec {
+    verb: FocusedVerb::Lookup,
+    name: "lookup",
+    positional: "<SYMBOL>",
+    positional_required: true,
+    flags: &["--file", "--include-deps", "--limit", "--line"],
+    summary: "Compatibility alias for `def`",
+};
+
+fn focused_flag_synopsis(flag: &str) -> String {
+    match flag {
+        "--file" => "[--file PATH]".to_string(),
+        "--feature" => "[--feature NAME]".to_string(),
+        "--limit" => "[--limit N]".to_string(),
+        "--line" => "[--line N]".to_string(),
+        "--kind" => format!("[--kind {}]", HAZARD_KIND_CHOICES.join("|")),
+        "--severity" => format!("[--severity {}]", DIAG_SEVERITY_CHOICES.join("|")),
+        boolean => format!("[{boolean}]"),
+    }
+}
+
+fn focused_verb_synopsis(spec: &FocusedVerbSpec) -> String {
+    let flags: Vec<String> = spec
+        .flags
+        .iter()
+        .map(|f| focused_flag_synopsis(f))
+        .collect();
+    format!(
+        "parseltongue {} {} {} [--hints | --no-hints] [WORKSPACE]",
+        spec.name,
+        spec.positional,
+        flags.join(" ")
+    )
+}
+
+fn focused_verbs_usage_block() -> String {
+    let mut out = String::new();
+    for spec in &FOCUSED_VERB_SPECS {
+        out.push_str(&format!(
+            "  {}\n      {}\n",
+            focused_verb_synopsis(spec),
+            spec.summary
+        ));
+    }
+    out
+}
+
+struct ParsedFocusedQuery {
+    query: Option<String>,
+    dir: PathBuf,
+    opts: V2QueryOptions,
+    hints: HintsMode,
+    line_hint: Option<u32>,
+}
+
+fn parse_focused_verb_args(
+    spec: &FocusedVerbSpec,
+    args: &[String],
+) -> Result<ParsedFocusedQuery, String> {
+    let mut opts = V2QueryOptions::default();
+    let mut explicit_limit = None;
+    let mut hint_flags = HintFlags::default();
+    let mut line_hint: Option<u32> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if hint_flags.consume(arg) {
+            i += 1;
             continue;
         }
-        let value = args.get(index + 1).ok_or("missing flag value")?;
-        if !matches!(
-            args[index].as_str(),
-            "--workspace-root-path-value"
-                | "--workspace-store-file-path"
-                | "--worker-thread-count-value"
-                | "--mapping-final-stage-kind"
-                | "--sysroot-source-scope-kind"
-                | "--stage-owned-table-name"
-                | "--stage-row-filter-value"
-                | "--primary-semantic-input-path"
-                | "--secondary-semantic-input-path"
-                | "--agreement-store-file-path"
-        ) {
-            return Err(format!("unknown flag {}", args[index]).into());
+        if !arg.starts_with('-') {
+            positionals.push(arg);
+            i += 1;
+            continue;
         }
-        flags.insert(args[index].clone(), value.clone());
-        index += 2;
-    }
-    let path = flags
-        .get("--workspace-store-file-path")
-        .ok_or("missing --workspace-store-file-path")?;
-    let exporting = matches!(
-        command.as_str(),
-        "export-published-stage-rows" | "export-mapped-unit-manifest" | "oracle-edge-differ-run"
-    );
-    if (command == "status-coverage-banner-show" || exporting) && !Path::new(path).is_file() {
-        return Err("workspace store does not exist".into());
-    }
-    let store = TursoWorkspaceStoreAdapter::open_turso_workspace_store(path)?;
-    if !exporting {
-        store.initialize_workspace_stage_schema()?;
-    }
-    let result = match command.as_str() {
-        "oracle-edge-differ-run" => {
-            let output = flags
-                .get("--agreement-store-file-path")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    Path::new(path).with_file_name("oracle-edge-agreement-store.db")
-                });
-            let parent = output.parent().unwrap_or_else(|| Path::new("."));
-            let normalized = parent.canonicalize()?.join(
-                output
-                    .file_name()
-                    .ok_or("agreement store filename missing")?,
-            );
-            if normalized == Path::new(path).canonicalize()? {
-                return Err("comparison cannot mutate source store".into());
-            }
-            let agreement = TursoWorkspaceStoreAdapter::open_turso_workspace_store(
-                output.to_str().ok_or("agreement store path is not UTF-8")?,
-            )?;
-            agreement.initialize_workspace_stage_schema()?;
-            oracle_path_comparison_facade::run_oracle_agreement_comparison(
-                &store,
-                Path::new(
-                    flags
-                        .get("--primary-semantic-input-path")
-                        .ok_or("missing PRIMARY input")?,
-                ),
-                Path::new(
-                    flags
-                        .get("--secondary-semantic-input-path")
-                        .ok_or("missing SECONDARY input")?,
-                ),
-                &agreement,
-                &RunCancelFlagValue::default(),
-            )?
+        if !spec.flags.contains(&arg) {
+            return Err(format!("unknown option for {}: {arg}", spec.name));
         }
-        "status-coverage-banner-show" => build_workspace_coverage_banner(&store)?,
-        "export-mapped-unit-manifest" => {
-            published_stage_export_facade::read_published_unit_manifest(&store)?
-        }
-        "export-published-stage-rows" => {
-            let table = flags
-                .get("--stage-owned-table-name")
-                .ok_or("missing --stage-owned-table-name")?;
-            let stdout = std::io::stdout();
-            let mut output = BufWriter::new(stdout.lock());
-            published_stage_export_facade::write_published_stage_rows(
-                &store,
-                table,
-                flags.get("--stage-row-filter-value").map(String::as_str),
-                &mut output,
-            )?;
-            output.flush()?;
-            return Ok(());
-        }
-        "map-workspace-full-run" => {
-            let root = Path::new(
-                flags
-                    .get("--workspace-root-path-value")
-                    .ok_or("missing --workspace-root-path-value")?,
-            )
-            .canonicalize()?;
-            let workers: usize = flags
-                .get("--worker-thread-count-value")
-                .map(String::as_str)
-                .unwrap_or("4")
-                .parse()?;
-            if workers == 0 {
-                return Err("worker count must be positive".into());
-            }
-            let cancel = RunCancelFlagValue::default();
-            let signal = cancel.clone();
-            ctrlc::set_handler(move || signal.request_stage_work_cancellation())?;
-            let final_stage = match flags.get("--mapping-final-stage-kind").map(String::as_str) {
-                None | Some("name-resolution") => MappingFinalStageKind::NameResolution,
-                Some("syntax-spans") => MappingFinalStageKind::SyntaxSpans,
-                Some("original-top-level-containment") => {
-                    MappingFinalStageKind::OriginalTopLevelContainment
+        match arg {
+            "--include-deps" => opts.include_deps = true,
+            "--full" => opts.full = true,
+            "--include-inactive" => opts.include_inactive = true,
+            "--internal-only" => opts.internal_only = true,
+            valued => {
+                let value = take_flag_value(args, i, valued)?;
+                match valued {
+                    "--file" => opts.file_filter = Some(value.to_string()),
+                    "--feature" => opts.feature_filter = Some(value.to_string()),
+                    "--limit" => explicit_limit = Some(parse_count_flag(value, valued)?),
+                    "--kind" => {
+                        opts.kind_filter =
+                            Some(parse_choice_flag(value, valued, &HAZARD_KIND_CHOICES)?);
+                    }
+                    "--severity" => {
+                        opts.severity_filter =
+                            Some(parse_choice_flag(value, valued, &DIAG_SEVERITY_CHOICES)?);
+                    }
+                    "--line" => {
+                        line_hint = Some(
+                            value
+                                .parse::<u32>()
+                                .map_err(|_| format!("invalid --line number: {value}"))?,
+                        );
+                    }
+                    other => return Err(format!("unknown option for {}: {other}", spec.name)),
                 }
-                Some("full-item-dependency-graph") => {
-                    MappingFinalStageKind::FullItemDependencyGraph
-                }
-                Some(_) => return Err("unknown mapping final stage".into()),
-            };
-            let sysroot_scope = parse_sysroot_scope_flag(
-                flags.get("--sysroot-source-scope-kind").map(String::as_str),
-            )?;
-            run_workspace_mapping_pipeline(
-                &root,
-                Path::new(path),
-                WorkspacePipelineStorePorts {
-                    stage: &store,
-                    graph_input: &store,
-                    full_graph_input_store: &store,
-                    graph_publication: &store,
-                },
-                &cancel,
-                workers,
-                final_stage,
-                sysroot_scope,
-            )?
+                i += 1;
+            }
         }
-        _ => return Err(format!("unknown command {command}").into()),
+        i += 1;
+    }
+    let hints = hint_flags.resolve()?;
+
+    opts.limit = explicit_limit.unwrap_or(if opts.full {
+        0
+    } else {
+        DEFAULT_FOCUSED_VERB_LIMIT
+    });
+    let (query, dir) = match (spec.positional_required, positionals.as_slice()) {
+        (true, []) => {
+            return Err(format!(
+                "missing {} for {}",
+                spec.positional.trim_matches(['<', '>']),
+                spec.name
+            ));
+        }
+        (false, []) => (None, None),
+        // `diag .` / `cfg --feature alloc /path/to/ws`: a lone existing directory is the workspace.
+        (false, [only]) if Path::new(only).is_dir() => (None, Some(*only)),
+        (_, [query]) => (Some(*query), None),
+        (_, [query, dir]) => (Some(*query), Some(*dir)),
+        (_, [_, _, extra, ..]) => {
+            return Err(format!(
+                "unexpected extra argument for {}: {extra}",
+                spec.name
+            ));
+        }
     };
-    println!("{}", serde_json::to_string_pretty(&result)?);
-    Ok(())
+    if spec.verb == FocusedVerb::Cfg && query.is_none() && opts.feature_filter.is_none() {
+        return Err("missing SYMBOL_OR_FILE or --feature NAME for cfg".to_string());
+    }
+    let dir = PathBuf::from(dir.unwrap_or("."));
+    normalize_workspace_file_filter(&mut opts, &dir);
+    Ok(ParsedFocusedQuery {
+        query: query.map(str::to_string),
+        dir,
+        opts,
+        hints,
+        line_hint,
+    })
+}
+
+fn focused_response_is_empty(verb: FocusedVerb, response: &Value) -> bool {
+    match verb {
+        FocusedVerb::Diag
+            if response
+                .get("hidden_inactive_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0 =>
+        {
+            false
+        }
+        FocusedVerb::Outline
+            if response.get("file_active").and_then(Value::as_bool) == Some(false) =>
+        {
+            false
+        }
+        FocusedVerb::Callees
+            if response
+                .get("filtered_external_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0 =>
+        {
+            false
+        }
+        FocusedVerb::Cfg
+            if response
+                .get("cfg_status")
+                .and_then(|s| s.get("file_active"))
+                .and_then(Value::as_bool)
+                == Some(false)
+                || response
+                    .get("cfg_status")
+                    .and_then(|s| s.get("cfg_gates"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|g| !g.is_empty()) =>
+        {
+            false
+        }
+        FocusedVerb::Cfg if response.get("total").is_none() => {
+            response.get("cfg_status").is_none_or(|status| {
+                status.is_null() || status.as_object().is_some_and(serde_json::Map::is_empty)
+            })
+        }
+        _ => query_response_is_empty(
+            response,
+            &[
+                "definitions",
+                "incoming",
+                "outgoing",
+                "trait_impls",
+                "mir_hazards",
+                "diagnostics",
+                "feature_sites",
+                "references",
+                "symbols",
+            ],
+        ),
+    }
+}
+
+/// Merge the legacy v2.0.2 ranked-lookup keys (`match_quality`, `rows`, ...) into a `def`
+/// response so existing `lookup` consumers keep working. Returns whether the legacy payload
+/// carried any rows.
+fn merge_legacy_lookup_keys(
+    payload: &mut Value,
+    db_path: &Path,
+    symbol: &str,
+    parsed: &ParsedFocusedQuery,
+) -> bool {
+    let request = V2SymbolLookupRequest {
+        symbol: symbol.to_string(),
+        file_filter: parsed.opts.file_filter.clone(),
+        line_hint: parsed.line_hint,
+        limit: if parsed.opts.limit == 0 {
+            usize::from(u16::MAX)
+        } else {
+            parsed.opts.limit
+        },
+    };
+    let Ok(Value::Object(legacy)) = execute_ranked_symbol_lookup(db_path, &request) else {
+        return false;
+    };
+    let has_rows = legacy
+        .get("rows")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    if let Some(target) = payload.as_object_mut() {
+        for (key, value) in legacy {
+            target.entry(key).or_insert(value);
+        }
+    }
+    has_rows
+}
+
+fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode {
+    let parsed = match parse_focused_verb_args(spec, args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(
+                io::stderr(),
+                "{msg}\nusage: {}",
+                focused_verb_synopsis(spec)
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let dir = parsed.dir.as_path();
+    let db_path = default_db_path(dir);
+    let opts = &parsed.opts;
+    let query = parsed.query.as_deref();
+    let symbol = query.unwrap_or_default();
+    let result = match spec.verb {
+        FocusedVerb::Def | FocusedVerb::Lookup => execute_symbol_defs(&db_path, dir, symbol, opts),
+        FocusedVerb::Callers => execute_symbol_callers(&db_path, dir, symbol, opts),
+        FocusedVerb::Callees => execute_symbol_callees(&db_path, dir, symbol, opts),
+        FocusedVerb::Impls => execute_symbol_impls(&db_path, dir, symbol, opts),
+        FocusedVerb::Hazards => execute_symbol_hazards(&db_path, dir, symbol, opts),
+        FocusedVerb::Cfg => execute_cfg_status_query(&db_path, dir, symbol, opts),
+        FocusedVerb::Diag => execute_diagnostics_query(&db_path, dir, query, opts),
+        FocusedVerb::Refs => execute_symbol_refs(&db_path, dir, symbol, opts),
+        FocusedVerb::Outline => execute_file_outline(&db_path, dir, symbol, opts),
+    };
+    let mut payload = match result {
+        Ok(payload) => payload,
+        Err(err) => return report_query_error(&err),
+    };
+    // The adapter stubs never open the snapshot; a missing dataset must still be exit 3.
+    if !db_path.exists() {
+        return report_query_error(&V2StoreQueryError::DatasetNotFound {
+            detail: format!(
+                "snapshot not found: {} (run `parseltongue index` first)",
+                db_path.display()
+            ),
+        });
+    }
+    let mut result_is_empty = focused_response_is_empty(spec.verb, &payload);
+    if spec.verb == FocusedVerb::Lookup
+        && merge_legacy_lookup_keys(&mut payload, &db_path, symbol, &parsed)
+    {
+        result_is_empty = false;
+    }
+    let (symbol_hint, file_hint) = match query {
+        Some(q) if is_file_like_query(q) => (None, Some(q)),
+        Some(q) => (Some(q), opts.file_filter.as_deref()),
+        None => (None, None),
+    };
+    emit_query_response(
+        payload,
+        dir,
+        &db_path,
+        parsed.hints,
+        result_is_empty,
+        symbol_hint,
+        file_hint,
+    )
+}
+
+fn parse_inspect_sections(csv: &str) -> Result<Vec<String>, String> {
+    let sections: Vec<String> = csv
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sections.is_empty() {
+        return Err(format!(
+            "--sections needs at least one of {}",
+            INSPECT_SECTION_CHOICES.join(",")
+        ));
+    }
+    if let Some(bad) = sections
+        .iter()
+        .find(|s| !INSPECT_SECTION_CHOICES.contains(&s.as_str()))
+    {
+        return Err(format!(
+            "unknown inspect section `{bad}` (expected a CSV of {})",
+            INSPECT_SECTION_CHOICES.join(",")
+        ));
+    }
+    Ok(sections)
+}
+
+const INSPECT_USAGE: &str = "parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections CSV] [--limit N] [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]";
+
+fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
+    let mut opts = V2QueryOptions::default();
+    let mut explicit_limit = None;
+    let mut hint_flags = HintFlags::default();
+    let mut workspace_only_flag = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if hint_flags.consume(arg) {
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--workspace-only" => workspace_only_flag = true,
+            "--include-deps" => opts.include_deps = true,
+            "--full" => opts.full = true,
+            "--file" | "--sections" | "--limit" | "--max-bytes" => {
+                let value = take_flag_value(args, i, arg)?;
+                match arg {
+                    "--file" => opts.file_filter = Some(value.to_string()),
+                    "--sections" => opts.sections = Some(parse_inspect_sections(value)?),
+                    "--limit" => explicit_limit = Some(parse_count_flag(value, arg)?),
+                    _ => opts.max_bytes = parse_count_flag(value, arg)?,
+                }
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option for inspect: {flag}"));
+            }
+            positional => positionals.push(positional),
+        }
+        i += 1;
+    }
+    if workspace_only_flag && opts.include_deps {
+        return Err("--workspace-only and --include-deps are mutually exclusive".to_string());
+    }
+    let hints = hint_flags.resolve()?;
+    opts.limit = explicit_limit.unwrap_or(if opts.full { 0 } else { opts.limit });
+    if matches!(opts.max_bytes, 1 | 2) {
+        return Err(
+            "--max-bytes must allow at least 3 bytes for JSON and newline, or 0 for unlimited"
+                .into(),
+        );
+    }
+    let (query, dir) = match positionals.as_slice() {
+        [] => return Err("missing symbol or file for inspect".to_string()),
+        [query] => (*query, "."),
+        [query, dir] => (*query, *dir),
+        [_, _, extra, ..] => {
+            return Err(format!("unexpected extra argument for inspect: {extra}"));
+        }
+    };
+    normalize_workspace_file_filter(&mut opts, Path::new(dir));
+    Ok(ParsedFocusedQuery {
+        query: Some(query.to_string()),
+        dir: PathBuf::from(dir),
+        opts,
+        hints,
+        line_hint: None,
+    })
+}
+
+fn run_inspect_command(args: &[String]) -> ExitCode {
+    let parsed = match parse_inspect_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\nusage: {INSPECT_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let dir = parsed.dir.as_path();
+    let db_path = default_db_path(dir);
+    let query = parsed.query.as_deref().unwrap_or_default();
+    match execute_unified_symbol_inspect_with_options(&db_path, dir, query, &parsed.opts) {
+        // The adapter emits {} when even the budget marker would exceed the cap.
+        Ok(card) if card.as_object().is_some_and(|obj| obj.is_empty()) => {
+            write_json_response(card);
+            ExitCode::SUCCESS
+        }
+        Ok(card) => {
+            let result_is_empty = !INSPECT_SECTION_KEYS
+                .iter()
+                .any(|key| card.get(*key).is_some_and(json_contains_any_rows));
+            let (symbol_hint, file_hint) = if is_file_like_query(query) {
+                (None, Some(query))
+            } else {
+                (Some(query), parsed.opts.file_filter.as_deref())
+            };
+            emit_query_response(
+                card,
+                dir,
+                &db_path,
+                parsed.hints,
+                result_is_empty,
+                symbol_hint,
+                file_hint,
+            )
+        }
+        Err(err) => report_query_error(&err),
+    }
+}
+
+const SCHEMA_USAGE: &str = "parseltongue schema [--json] [--hints | --no-hints] [WORKSPACE]";
+
+fn run_schema_command(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut hint_flags = HintFlags::default();
+    let mut dir: Option<&str> = None;
+    for arg in args {
+        let arg = arg.as_str();
+        if hint_flags.consume(arg) {
+            continue;
+        }
+        match arg {
+            "--json" => json_mode = true,
+            flag if flag.starts_with('-') => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "unknown option for schema: {flag}\nusage: {SCHEMA_USAGE}"
+                );
+                return ExitCode::from(2);
+            }
+            positional if dir.is_none() => dir = Some(positional),
+            extra => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "unexpected extra argument for schema: {extra}\nusage: {SCHEMA_USAGE}"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let hints = match hint_flags.resolve() {
+        Ok(mode) => mode,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\nusage: {SCHEMA_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let dir = PathBuf::from(dir.unwrap_or("."));
+    let db_path = default_db_path(&dir);
+    if json_mode {
+        return match inspect_database_schema_json(&db_path) {
+            // A schema card is never an "empty result": guidance only with --hints.
+            Ok(doc) => emit_query_response(doc, &dir, &db_path, hints, false, None, None),
+            Err(err) => report_query_error(&err),
+        };
+    }
+    match inspect_database_schema_summary(&db_path) {
+        Ok(text) => {
+            let _ = write!(io::stdout(), "{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => report_query_error(&err),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SqlOutputFormat {
+    Json,
+    Tsv,
+}
+
+struct ParsedSqlArgs {
+    query: String,
+    dir: PathBuf,
+    /// `None` = unbounded (`--limit 0`).
+    limit: Option<usize>,
+    format: SqlOutputFormat,
+    hints: HintsMode,
+}
+
+const SQL_USAGE: &str = "parseltongue sql \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]";
+
+fn parse_sql_args(args: &[String]) -> Result<ParsedSqlArgs, String> {
+    let mut limit = DEFAULT_SQL_ROW_LIMIT;
+    let mut format = SqlOutputFormat::Json;
+    let mut hint_flags = HintFlags::default();
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if hint_flags.consume(arg) {
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--limit" => {
+                limit = parse_count_flag(take_flag_value(args, i, arg)?, arg)?;
+                i += 1;
+            }
+            "--format" => {
+                format = match take_flag_value(args, i, arg)? {
+                    "json" => SqlOutputFormat::Json,
+                    "tsv" => SqlOutputFormat::Tsv,
+                    other => {
+                        return Err(format!(
+                            "invalid --format value `{other}` (expected json|tsv)"
+                        ));
+                    }
+                };
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option for sql: {flag}"));
+            }
+            positional => positionals.push(positional),
+        }
+        i += 1;
+    }
+    let hints = hint_flags.resolve()?;
+    let (query, dir) = match positionals.as_slice() {
+        [] => return Err("missing SQL query".to_string()),
+        [query] => (*query, "."),
+        [query, dir] => (*query, *dir),
+        [_, _, extra, ..] => return Err(format!("unexpected extra argument for sql: {extra}")),
+    };
+    Ok(ParsedSqlArgs {
+        query: query.to_string(),
+        dir: PathBuf::from(dir),
+        limit: (limit > 0).then_some(limit),
+        format,
+        hints,
+    })
+}
+
+/// Guarantee the `{row_count, total_rows, truncated}` envelope and the row bound regardless of
+/// how much bounding the adapter already applied (idempotent on an already-bounded payload).
+fn enforce_sql_row_bound(payload: &mut Value, limit: Option<usize>) {
+    let as_count =
+        |v: &Value| -> Option<usize> { v.as_u64().and_then(|n| usize::try_from(n).ok()) };
+    let fetched = payload
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let total_rows = payload
+        .get("total_rows")
+        .and_then(as_count)
+        .unwrap_or(fetched)
+        .max(fetched);
+    let returned = limit.map_or(fetched, |cap| fetched.min(cap));
+    if returned < fetched
+        && let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut)
+    {
+        rows.truncate(returned);
+    }
+    let adapter_truncated = payload
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    payload["row_count"] = Value::from(returned);
+    payload["total_rows"] = Value::from(total_rows);
+    payload["truncated"] = Value::from(adapter_truncated || returned < total_rows);
+}
+
+fn render_tsv_cell(cell: &Value) -> String {
+    let raw = match cell {
+        Value::Null => return String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Render a SQL JSON payload as a header line plus one tab-separated line per row.
+fn render_sql_tsv(payload: &Value) -> String {
+    let columns: Vec<&str> = payload
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|cols| cols.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut out = columns
+        .iter()
+        .map(|c| render_tsv_cell(&Value::from(*c)))
+        .collect::<Vec<_>>()
+        .join("\t");
+    out.push('\n');
+    for row in payload
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let line = columns
+            .iter()
+            .map(|c| render_tsv_cell(row.get(*c).unwrap_or(&Value::Null)))
+            .collect::<Vec<_>>()
+            .join("\t");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn run_sql_command(args: &[String]) -> ExitCode {
+    let parsed = match parse_sql_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}\nusage: {SQL_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let dir = parsed.dir.as_path();
+    let db_path = default_db_path(dir);
+    let mut payload = match execute_readonly_sql_json_bounded(
+        &db_path,
+        &parsed.query,
+        Some(parsed.limit.unwrap_or(0)),
+    ) {
+        Ok(payload) => payload,
+        Err(err) => return report_query_error(&err),
+    };
+    enforce_sql_row_bound(&mut payload, parsed.limit);
+    let result_is_empty = payload["total_rows"].as_u64() == Some(0);
+    match parsed.format {
+        SqlOutputFormat::Json => emit_query_response(
+            payload,
+            dir,
+            &db_path,
+            parsed.hints,
+            result_is_empty,
+            None,
+            None,
+        ),
+        SqlOutputFormat::Tsv => {
+            let _ = write!(io::stdout(), "{}", render_sql_tsv(&payload));
+            // TSV stdout stays pure data; envelope facts and guidance go to stderr.
+            if payload["truncated"].as_bool() == Some(true) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "truncated: showing {} of {} rows (use --limit 0 for all)",
+                    payload["row_count"],
+                    payload["total_rows"]
+                );
+            }
+            if should_emit_query_guidance(parsed.hints, result_is_empty) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "hint: run `{SOP_COMMAND}` or `parseltongue schema` for tables, views, and worked queries"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn format_installable_skill_markdown() -> String {
+    format!(
+        "---\nname: parseltongue-rust-navigation\ndescription: Use Parseltongue v2 with rustc THIR/MIR, rust-analyzer, and Codebase Memory to investigate Rust callers, trait impls, feature-gated modules, and Level-2 MIR hazards.\n---\n\n{}",
+        SOP.trim_start()
+    )
+}
+
+fn run_sop_command(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        let _ = write!(io::stdout(), "{SOP}");
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) != Some("--install") {
+        let _ = writeln!(
+            io::stderr(),
+            "usage: {SOP_COMMAND} [--install [--repo [DIR] | --global]]"
+        );
+        return ExitCode::from(2);
+    }
+
+    let mut global = false;
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--global" => {
+                global = true;
+                i += 1;
+            }
+            "--repo" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    repo_dir = Some(PathBuf::from(next));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "unknown option for sop --install: {other}\nusage: {SOP_COMMAND} [--install [--repo [DIR] | --global]]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let base_dir = if global {
+        let Some(home) = std::env::var_os("HOME") else {
+            let _ = writeln!(io::stderr(), "HOME is not set; cannot install global skill");
+            return ExitCode::from(1);
+        };
+        PathBuf::from(home)
+    } else {
+        repo_dir.unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    let skill_dir = base_dir
+        .join(".agents")
+        .join("skills")
+        .join("parseltongue-rust-navigation");
+    if let Err(err) = std::fs::create_dir_all(&skill_dir) {
+        let _ = writeln!(
+            io::stderr(),
+            "failed creating skill directory {}: {err}",
+            skill_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+    let skill_path = skill_dir.join("SKILL.md");
+    let tmp_path = skill_dir.join(".SKILL.md.tmp");
+    let content = format_installable_skill_markdown();
+    if let Err(err) = std::fs::write(&tmp_path, content) {
+        let _ = writeln!(
+            io::stderr(),
+            "failed writing temporary skill file {}: {err}",
+            tmp_path.display()
+        );
+        return ExitCode::from(1);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &skill_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = writeln!(
+            io::stderr(),
+            "failed installing skill file {}: {err}",
+            skill_path.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    write_json_response(json!({
+        "installed": true,
+        "scope": if global { "global" } else { "repo" },
+        "path": skill_path.display().to_string(),
+    }));
+    ExitCode::SUCCESS
+}
+
+fn run_config_command(args: &[String]) -> ExitCode {
+    let mut set_cooldown_secs: Option<u64> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cooldown-secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(io::stderr(), "missing value for --cooldown-secs");
+                    return ExitCode::from(2);
+                };
+                let Ok(parsed) = val.parse::<u64>() else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "invalid --cooldown-secs value (must be non-negative integer seconds): {val}"
+                    );
+                    return ExitCode::from(2);
+                };
+                set_cooldown_secs = Some(parsed);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                let _ = writeln!(io::stderr(), "unknown option for config: {other}");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if dir.is_some() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "unexpected extra argument for config: {positional}"
+                    );
+                    return ExitCode::from(2);
+                }
+                dir = Some(PathBuf::from(positional));
+                i += 1;
+            }
+        }
+    }
+    let workspace_root = dir.unwrap_or_else(|| PathBuf::from("."));
+    if !workspace_root.exists() {
+        let _ = writeln!(
+            io::stderr(),
+            "workspace directory not found: {}",
+            workspace_root.display()
+        );
+        return ExitCode::from(3);
+    }
+    if let Some(secs) = set_cooldown_secs {
+        let cfg = V2WorkspaceIndexConfig {
+            cooldown_secs: secs,
+        };
+        match write_workspace_index_config(&workspace_root, &cfg) {
+            Ok(path) => {
+                write_json_response(json!({
+                    "config_path": path.display().to_string(),
+                    "cooldown_secs": cfg.cooldown_secs,
+                    "source": "config_file",
+                }));
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                return ExitCode::from(4);
+            }
+        }
+    }
+    match read_workspace_index_config(&workspace_root) {
+        Ok(Some(cfg)) => {
+            write_json_response(json!({
+                "config_path": workspace_root.join(".parseltongue").join("config.json").display().to_string(),
+                "cooldown_secs": cfg.cooldown_secs,
+                "source": "config_file",
+            }));
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            write_json_response(json!({
+                "config_path": workspace_root.join(".parseltongue").join("config.json").display().to_string(),
+                "cooldown_secs": DEFAULT_INDEX_COOLDOWN_SECS,
+                "source": "default",
+            }));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            ExitCode::from(4)
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> ExitCode {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        let _ = write!(io::stderr(), "{}", usage_text());
+        return ExitCode::from(2);
+    };
+    match cmd {
+        "--help" | "-h" | "help" => {
+            let _ = write!(io::stdout(), "{}", usage_text());
+            ExitCode::SUCCESS
+        }
+        "--version" | "-V" => {
+            let _ = write!(io::stdout(), "{}", version_text());
+            ExitCode::SUCCESS
+        }
+        "--licenses" => {
+            let _ = write!(io::stdout(), "{}", third_party_licenses_text());
+            ExitCode::SUCCESS
+        }
+        "sop" => run_sop_command(&args[1..]),
+        "index" => run_index_command(&args[1..], false),
+        "reindex" => run_index_command(&args[1..], true),
+        "config" => run_config_command(&args[1..]),
+        "inspect" => run_inspect_command(&args[1..]),
+        "lookup" => run_focused_verb_command(&LOOKUP_ALIAS_SPEC, &args[1..]),
+        "cbm" => run_cbm_command(&args[1..]),
+        "schema" => run_schema_command(&args[1..]),
+        "sql" => run_sql_command(&args[1..]),
+        other => {
+            if let Some(spec) = FOCUSED_VERB_SPECS.iter().find(|spec| spec.name == other) {
+                return run_focused_verb_command(spec, &args[1..]);
+            }
+            let _ = writeln!(
+                io::stderr(),
+                "unknown subcommand `{other}`\n\n{}",
+                usage_text()
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let status = dispatch(&args);
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "Agent guide: run `{SOP_COMMAND}` (docs/parseltongue-sop/SOP.md)."
+    );
+    if args.as_slice() != ["sop"] && std::env::var("PARSELTONGUE_SOP").as_deref() == Ok("full") {
+        let _ = write!(stderr, "{SOP}");
+    }
+    status
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod coverage_banner_contract_tests {
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct PublicationBannerStoreStub {
-        published_scope: Option<StageRunScopeValue>,
-        table_rows: BTreeMap<String, Vec<StageTableRowRecord>>,
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_string()).collect()
     }
 
-    impl StageTableStorePort for PublicationBannerStoreStub {
-        fn initialize_workspace_stage_schema(&self) -> Result<(), StoreBackendFailureError> {
-            Ok(())
-        }
-
-        fn write_stage_table_unit(
-            &self,
-            _request: &StageUnitWriteRequest<'_>,
-            _cancel: &RunCancelFlagValue,
-        ) -> Result<usize, StoreBackendFailureError> {
-            Ok(0)
-        }
-
-        fn read_stage_table_rows(
-            &self,
-            scope: &StageRunScopeValue,
-            table: &str,
-        ) -> Result<Vec<StageTableRowRecord>, StoreBackendFailureError> {
-            if self.published_scope.as_ref() != Some(scope) {
-                return Err(build_pipeline_stage_error(
-                    "unexpected test publication scope",
-                ));
-            }
-            Ok(self.table_rows.get(table).cloned().unwrap_or_default())
-        }
-
-        fn write_file_content_bytes(
-            &self,
-            _digest: &str,
-            _bytes: &[u8],
-        ) -> Result<bool, StoreBackendFailureError> {
-            Ok(true)
-        }
-
-        fn read_file_content_bytes(
-            &self,
-            _digest: &str,
-        ) -> Result<Vec<u8>, StoreBackendFailureError> {
-            Ok(Vec::new())
-        }
-
-        fn publish_workspace_generation_manifest(
-            &self,
-            scope: &StageRunScopeValue,
-            generation: &str,
-            _cancel: &RunCancelFlagValue,
-        ) -> Result<StageRunScopeValue, StoreBackendFailureError> {
-            Ok(StageRunScopeValue {
-                run_generation_digest_value: generation.into(),
-                stage_attempt_sequence_value: scope.stage_attempt_sequence_value.clone(),
-            })
-        }
-
-        fn read_workspace_publication_scope(
-            &self,
-        ) -> Result<Option<StageRunScopeValue>, StoreBackendFailureError> {
-            Ok(self.published_scope.clone())
-        }
-    }
-
-    /// REQ-RUST-024.11
     #[test]
-    fn test_source_publication_status_pending() {
-        let published_scope = StageRunScopeValue {
-            run_generation_digest_value: "source-only-generation".into(),
-            stage_attempt_sequence_value: "published-attempt".into(),
+    fn test_resolve_include_tests_default_is_conservative() {
+        let none = IndexTargetSelection::default();
+        let tests = IndexTargetSelection {
+            tests: true,
+            ..none
         };
-        let file_row = StageTableRowRecord {
-            stage_owned_table_name: "file-source-text-table".into(),
-            stage_row_record_key: "source-file".into(),
-            stage_row_payload_text: json!({
-                "file_source_absolute_path": "/source-only/src/lib.rs",
-                "file_source_byte_count": 17
-            })
-            .to_string(),
+        let no_tests = IndexTargetSelection {
+            no_tests: true,
+            ..none
         };
-        let marker_rows = ["crate-graph", "source-ingest"]
-            .into_iter()
-            .map(|stage| StageTableRowRecord {
-                stage_owned_table_name: "stage-run-generation-records".into(),
-                stage_row_record_key: format!("__marker__/{stage}/__complete__"),
-                stage_row_payload_text: r#"{"status":"complete"}"#.into(),
-            })
-            .collect();
-        let store = PublicationBannerStoreStub {
-            published_scope: Some(published_scope),
-            table_rows: BTreeMap::from([
-                ("file-source-text-table".into(), vec![file_row]),
-                ("stage-run-generation-records".into(), marker_rows),
+        let all_targets = IndexTargetSelection {
+            all_targets: true,
+            ..none
+        };
+        // Explicit flags always win.
+        assert!(resolve_include_tests_default(tests, false, 12));
+        assert!(resolve_include_tests_default(all_targets, false, 12));
+        assert!(!resolve_include_tests_default(no_tests, true, 1));
+        // Defaults: single package or explicit --package => tests; multi-crate => no tests.
+        assert!(resolve_include_tests_default(none, false, 1));
+        assert!(resolve_include_tests_default(none, false, 0));
+        assert!(resolve_include_tests_default(none, true, 12));
+        assert!(!resolve_include_tests_default(none, false, 2));
+    }
+
+    #[test]
+    fn test_parse_index_args_target_selection_flags() {
+        let parsed = parse_index_args(&strings(&["--tests", "ws"]), false).unwrap();
+        assert!(parsed.target_selection.tests);
+        assert_eq!(parsed.dir, PathBuf::from("ws"));
+        let parsed = parse_index_args(&strings(&["--all-targets", "--tests"]), true).unwrap();
+        assert!(parsed.target_selection.all_targets && parsed.force);
+        let parsed = parse_index_args(&strings(&["--no-tests"]), false).unwrap();
+        assert!(parsed.target_selection.no_tests && !parsed.target_selection.tests);
+        assert_eq!(
+            parse_index_args(&[], false).unwrap().target_selection,
+            IndexTargetSelection::default()
+        );
+        assert!(parse_index_args(&strings(&["--tests", "--no-tests"]), false).is_err());
+        assert!(parse_index_args(&strings(&["--no-tests", "--all-targets"]), false).is_err());
+    }
+
+    #[test]
+    fn test_hints_policy_matrix() {
+        assert_eq!(
+            resolve_hints_mode(false, false, false),
+            Ok(HintsMode::OnEmpty)
+        );
+        assert_eq!(
+            resolve_hints_mode(true, false, false),
+            Ok(HintsMode::Always)
+        );
+        assert_eq!(resolve_hints_mode(false, true, false), Ok(HintsMode::Never));
+        assert_eq!(resolve_hints_mode(true, false, true), Ok(HintsMode::Never));
+        assert!(resolve_hints_mode(true, true, false).is_err());
+
+        assert!(!should_emit_query_guidance(HintsMode::OnEmpty, false));
+        assert!(should_emit_query_guidance(HintsMode::OnEmpty, true));
+        assert!(should_emit_query_guidance(HintsMode::Always, false));
+        assert!(!should_emit_query_guidance(HintsMode::Never, true));
+    }
+
+    #[test]
+    fn test_query_response_emptiness_detection() {
+        assert!(query_response_is_empty(
+            &json!({"total": 0, "incoming": []}),
+            &["incoming"]
+        ));
+        assert!(!query_response_is_empty(
+            &json!({"total": 3, "incoming": []}),
+            &["incoming"]
+        ));
+        assert!(!query_response_is_empty(
+            &json!({"calls": {"incoming": [], "outgoing": [1]}}),
+            &["calls"]
+        ));
+        assert!(query_response_is_empty(
+            &json!({"calls": {"incoming": [], "outgoing": []}, "query": "x"}),
+            &["calls"]
+        ));
+        assert!(focused_response_is_empty(
+            FocusedVerb::Cfg,
+            &json!({"cfg_status": {}})
+        ));
+        assert!(!focused_response_is_empty(
+            FocusedVerb::Cfg,
+            &json!({"cfg_status": {"active": true}})
+        ));
+    }
+
+    #[test]
+    fn test_parse_focused_verb_args_flags_and_positionals() {
+        let hazards = FOCUSED_VERB_SPECS
+            .iter()
+            .find(|s| s.name == "hazards")
+            .unwrap();
+        let parsed = parse_focused_verb_args(
+            hazards,
+            &strings(&[
+                "--kind", "guard", "run", "--file", "src/a.rs", "--limit", "0", "--full", "ws",
             ]),
-        };
+        )
+        .unwrap();
+        assert_eq!(parsed.query.as_deref(), Some("run"));
+        assert_eq!(parsed.dir, PathBuf::from("ws"));
+        assert_eq!(parsed.opts.kind_filter.as_deref(), Some("guard"));
+        assert_eq!(parsed.opts.file_filter.as_deref(), Some("src/a.rs"));
+        assert_eq!(parsed.opts.limit, 0);
+        assert!(parsed.opts.full);
+        assert_eq!(parsed.hints, HintsMode::OnEmpty);
 
-        let banner = build_workspace_coverage_banner(&store).unwrap();
+        let def = &FOCUSED_VERB_SPECS[0];
+        let parsed = parse_focused_verb_args(def, &strings(&["alert"])).unwrap();
+        assert_eq!(parsed.opts.limit, DEFAULT_FOCUSED_VERB_LIMIT);
+        assert_eq!(parsed.dir, PathBuf::from("."));
+        assert!(!parsed.opts.include_deps);
+        assert!(parse_focused_verb_args(def, &strings(&["alert", "--line", "3"])).is_err());
+        let lookup =
+            parse_focused_verb_args(&LOOKUP_ALIAS_SPEC, &strings(&["alert", "--line", "3"]))
+                .unwrap();
+        assert_eq!(lookup.line_hint, Some(3));
 
-        assert_eq!(banner["source_file_record_count"], 1);
-        assert_eq!(banner["syntax_span_record_count"], 0);
-        assert_eq!(banner["source_tiling_identity_holds"], true);
+        let diag = FOCUSED_VERB_SPECS
+            .iter()
+            .find(|s| s.name == "diag")
+            .unwrap();
+        let parsed = parse_focused_verb_args(diag, &strings(&["--include-inactive"])).unwrap();
+        assert!(parsed.query.is_none() && parsed.opts.include_inactive);
+        let parsed = parse_focused_verb_args(diag, &strings(&["src/lib.rs"])).unwrap();
+        assert_eq!(parsed.query.as_deref(), Some("src/lib.rs"));
+        let parsed = parse_focused_verb_args(diag, &strings(&["."])).unwrap();
+        assert!(parsed.query.is_none());
+        assert_eq!(parsed.dir, PathBuf::from("."));
+    }
+
+    #[test]
+    fn test_parse_inspect_args_defaults_and_overrides() {
+        let parsed = parse_inspect_args(&strings(&["alert"])).unwrap();
+        assert_eq!(parsed.opts.limit, 5);
+        assert_eq!(parsed.opts.max_bytes, 8192);
+        assert!(!parsed.opts.include_deps && !parsed.opts.full);
+        assert!(parsed.opts.sections.is_none());
+
+        let parsed = parse_inspect_args(&strings(&[
+            "alert",
+            "--sections",
+            "Defs, calls",
+            "--limit",
+            "0",
+            "--max-bytes",
+            "1024",
+            "--include-deps",
+            "--full",
+            "--hints",
+            "ws",
+        ]))
+        .unwrap();
         assert_eq!(
-            banner["stage_implementation_status_values"]["syntax-spans"],
-            "complete"
+            parsed.opts.sections,
+            Some(vec!["defs".to_string(), "calls".to_string()])
         );
+        assert_eq!((parsed.opts.limit, parsed.opts.max_bytes), (0, 1024));
+        assert!(parsed.opts.include_deps && parsed.opts.full);
+        assert_eq!(parsed.hints, HintsMode::Always);
+        assert!(parse_inspect_args(&strings(&["alert", "--sections", "nope"])).is_err());
+    }
+
+    #[test]
+    fn test_sql_args_row_bound_and_tsv_rendering() {
+        let parsed = parse_sql_args(&strings(&["SELECT 1"])).unwrap();
+        assert_eq!(parsed.limit, Some(DEFAULT_SQL_ROW_LIMIT));
+        assert_eq!(parsed.format, SqlOutputFormat::Json);
+        let parsed =
+            parse_sql_args(&strings(&["SELECT 1", "--limit", "0", "--format", "tsv"])).unwrap();
+        assert_eq!(parsed.limit, None);
+        assert_eq!(parsed.format, SqlOutputFormat::Tsv);
+
+        let mut raw =
+            json!({"columns": ["a"], "rows": [{"a": 1}, {"a": 2}, {"a": 3}], "row_count": 3});
+        enforce_sql_row_bound(&mut raw, Some(2));
         assert_eq!(
-            banner["stage_publication_status_values"],
-            json!({
-                "crate-graph": "complete",
-                "source-ingest": "complete",
-                "syntax-spans": "pending",
-                "name-resolution": "pending"
-            })
+            raw,
+            json!({"columns": ["a"], "rows": [{"a": 1}, {"a": 2}], "row_count": 2, "total_rows": 3, "truncated": true})
         );
+        // Idempotent on an adapter-bounded payload.
+        let before = raw.clone();
+        enforce_sql_row_bound(&mut raw, Some(2));
+        assert_eq!(raw, before);
+        let mut unbounded = json!({"columns": ["a"], "rows": [{"a": 1}], "row_count": 1});
+        enforce_sql_row_bound(&mut unbounded, None);
+        assert_eq!(unbounded["truncated"], false);
+        assert_eq!(unbounded["total_rows"], 1);
+
+        let tsv = render_sql_tsv(&json!({
+            "columns": ["a", "b"],
+            "rows": [{"a": "x\ty", "b": null}, {"a": 1, "b": [1, 2]}],
+        }));
+        assert_eq!(tsv, "a\tb\nx\\ty\t\n1\t[1,2]\n");
+    }
+
+    #[test]
+    fn test_usage_text_documents_every_focused_verb() {
+        let usage = usage_text();
+        for spec in &FOCUSED_VERB_SPECS {
+            assert!(
+                usage.contains(&focused_verb_synopsis(spec)),
+                "{}",
+                spec.name
+            );
+            for flag in spec.flags {
+                assert!(focused_verb_synopsis(spec).contains(flag));
+            }
+        }
+        assert!(!usage.contains(GUIDANCE_PLACEHOLDER_SYMBOL));
     }
 }

@@ -1,0 +1,66 @@
+diff --git a/src/expand.rs b/src/expand.rs
+index 53918cb..1196993 100644
+--- a/src/expand.rs
++++ b/src/expand.rs
+@@ -353,16 +353,17 @@ fn transform_block(context: Context, sig: &mut Signature, block: &mut Block) {
+         .enumerate()
+         .map(|(i, arg)| match arg {
+             FnArg::Receiver(Receiver {
++                attrs,
+                 self_token,
+                 mutability,
+                 ..
+             }) => {
+                 let ident = Ident::new("__self", self_token.span);
+                 self_span = Some(self_token.span);
+-                quote!(let #mutability #ident = #self_token;)
++                (attrs, quote!(let #mutability #ident = #self_token;))
+             }
+             FnArg::Typed(arg) => {
+-                if let Pat::Ident(PatIdent {
++                let decl = if let Pat::Ident(PatIdent {
+                     ident, mutability, ..
+                 }) = &*arg.pat
+                 {
+@@ -381,9 +382,14 @@ fn transform_block(context: Context, sig: &mut Signature, block: &mut Block) {
+                     } else {
+                         quote!(let #pat = #ident;)
+                     }
+-                }
++                };
++                (&arg.attrs, decl)
+             }
+         })
++        .map(|(attrs, decl)| {
++            let cfgs = attrs.iter().filter(|attr| attr.path.is_ident("cfg"));
++            quote!(#(#cfgs)* #decl)
++        })
+         .collect::<Vec<_>>();
+ 
+     if let Some(span) = self_span {
+diff --git a/tests/test.rs b/tests/test.rs
+index 9dcc673..3f37f1c 100644
+--- a/tests/test.rs
++++ b/tests/test.rs
+@@ -35,6 +35,10 @@ trait Trait {
+ 
+     async fn selfmut(&mut self) {}
+ 
++    async fn cfg_param(&self, #[cfg(any())] missing: u8, #[cfg(all())] present: u8) -> u8 {
++        present
++    }
++
+     async fn required() -> Self::Assoc;
+ 
+     async fn elided_lifetime(_x: &str) {}
+@@ -68,6 +72,10 @@ impl Trait for Struct {
+ 
+     async fn selfmut(&mut self) {}
+ 
++    async fn cfg_param(&self, #[cfg(any())] missing: u8, #[cfg(all())] present: u8) -> u8 {
++        present
++    }
++
+     async fn required() -> Self::Assoc {}
+ 
+     async fn elided_lifetime(_x: &str) {}

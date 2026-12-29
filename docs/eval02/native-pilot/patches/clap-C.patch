@@ -1,0 +1,44 @@
+diff --git a/src/output/help.rs b/src/output/help.rs
+index 3ebac62..ee244bd 100644
+--- a/src/output/help.rs
++++ b/src/output/help.rs
+@@ -500,7 +500,14 @@ impl<'help, 'app, 'parser, 'writer> Help<'help, 'app, 'parser, 'writer> {
+             let pvs = a
+                 .default_vals
+                 .iter()
+-                .map(|&pvs| pvs.to_string_lossy())
++                .map(|val| {
++                    let val = val.to_string_lossy();
++                    if val.is_empty() || val.chars().any(|c| c.is_whitespace() || c.is_control()) {
++                        Cow::Owned(format!("{:?}", val))
++                    } else {
++                        val
++                    }
++                })
+                 .collect::<Vec<_>>()
+                 .join(" ");
+ 
+diff --git a/tests/help.rs b/tests/help.rs
+index ce2e3fe..4d23786 100644
+--- a/tests/help.rs
++++ b/tests/help.rs
+@@ -1376,6 +1376,19 @@ fn hidden_default_val() {
+     ));
+ }
+ 
++#[test]
++fn help_escapes_whitespace_defaults() {
++    let mut app = App::new("test").arg(
++        Arg::new("separator")
++            .long("separator")
++            .default_values(&["\n", " ", "plain"]),
++    );
++    let mut help = Vec::new();
++    app.write_help(&mut help).unwrap();
++    let help = String::from_utf8(help).unwrap();
++    assert!(help.contains(r#"[default: "\n" " " plain]"#), "{}", help);
++}
++
+ fn issue_1112_setup() -> App<'static> {
+     App::new("test")
+         .author("Kevin K.")

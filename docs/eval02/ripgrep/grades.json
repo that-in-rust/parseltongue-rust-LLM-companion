@@ -1,0 +1,52 @@
+{
+  "instance": "burntsushi__ripgrep-2209",
+  "base_commit": "4dc6c73c5a9203c5a8a89ce2161feca542329812",
+  "dataset_sha256": "92abca7cb527b41a9f66d03a26ce441ff7319e3a49f985998fd56be4bb9b08b2",
+  "grading": "native Cargo, SWE-bench task test patch",
+  "os": "Darwin",
+  "architecture": "arm64",
+  "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+  "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+  "fail_to_pass": [
+    "regression::r2208"
+  ],
+  "pass_to_pass": [],
+  "results": [
+    {
+      "submission": "unchanged",
+      "result": "FAILED",
+      "cargo_exit": 101,
+      "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "submission": "readme-only",
+      "result": "FAILED",
+      "cargo_exit": 101,
+      "patch_sha256": "c80b0f0bffe644119a7fbf8d31ed321bf38a1f075641714d0bdb30d4d549e995"
+    },
+    {
+      "submission": "reference",
+      "result": "ok",
+      "cargo_exit": 0,
+      "patch_sha256": "84e86c16481a9eb12fdea679c2faa612d819f529e68a0521e5985178323ac676"
+    },
+    {
+      "submission": "A",
+      "result": "ok",
+      "cargo_exit": 0,
+      "patch_sha256": "4bee52f03742a5840c8723fe101eaf81e9557e73ab104a3542e089c954190346"
+    },
+    {
+      "submission": "B",
+      "result": "ok",
+      "cargo_exit": 0,
+      "patch_sha256": "81b728d3e71a404ef224710df7ddd9bf2e0aed6d736d78319d7d6ba486f9e70a"
+    },
+    {
+      "submission": "C",
+      "result": "ok",
+      "cargo_exit": 0,
+      "patch_sha256": "abf243616090228b7b44c3d5857504f8c3f06061f5ccd386e57583ade5034401"
+    }
+  ]
+}

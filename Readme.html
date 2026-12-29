@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parseltongue: the Rust compiler layer for Codebase Memory MCP</title>
+<style>
+:root{--ink:#111827;--muted:#4b5563;--line:#e5e7eb;--accent:#4f46e5;--soft:#eef2ff;--code:#0f172a}
+*{box-sizing:border-box}
+body{margin:0;font:18px/1.6 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#fff}
+main{max-width:980px;margin:0 auto;padding:48px 28px 96px}
+h1{font-size:56px;line-height:1.05;margin:0 0 12px;letter-spacing:-.02em}
+h2{font-size:32px;line-height:1.2;margin:72px 0 16px;padding-top:28px;border-top:3px solid var(--accent);letter-spacing:-.01em}
+h3{font-size:22px;margin:36px 0 10px}
+p,li{color:var(--ink)}
+a{color:var(--accent)}
+hr{display:none}
+code{font:0.88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f3f4f6;padding:.1em .35em;border-radius:4px}
+pre{background:var(--code);color:#e5e7eb;padding:18px 20px;border-radius:10px;overflow-x:auto;font-size:15px;line-height:1.5}
+pre code{background:none;padding:0;color:inherit;font-size:inherit}
+table{border-collapse:collapse;width:100%;margin:16px 0;font-size:17px}
+th,td{border:1px solid var(--line);padding:10px 14px;text-align:left;vertical-align:top}
+th{background:#f9fafb}
+blockquote.note{margin:18px 0;padding:12px 18px;background:var(--soft);border-left:4px solid var(--accent);border-radius:0 8px 8px 0}
+blockquote.note p,blockquote.note ul{margin:4px 0}
+.diagram{margin:22px 0;padding:18px;border:1px solid var(--line);border-radius:10px;text-align:center;overflow-x:auto;background:#fff}
+.diagram svg{max-width:100%;height:auto}
+.c-grep{--c:#6b7280;--cs:#f3f4f6}.c-cbm{--c:#0f766e;--cs:#e6f4f1}.c-pt{--c:#4f46e5;--cs:#eef2ff}.c-ra{--c:#b45309;--cs:#fdf2e3}.c-n{--c:#374151;--cs:#fff}
+.viz{margin:26px 0;font-size:16px;line-height:1.45}
+.box{border:2px solid var(--c);background:var(--cs);border-radius:12px;padding:12px 16px}
+.box ul{margin:6px 0 8px;padding-left:20px}.box li{margin:2px 0}
+.kick{font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--c)}
+.ttl{font-size:18px;font-weight:700;margin:3px 0 6px}
+.qq{color:var(--muted);font-style:italic;margin-top:6px}
+.mono,.pill,.rows{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.mono{font-size:14px;background:#fff;border-radius:6px;padding:6px 10px}
+.center{text-align:center}
+.row3{display:grid;grid-template-columns:1fr 34px 1fr 34px 1fr;align-items:stretch}
+.arr{display:flex;align-items:center;justify-content:center;color:#9ca3af;font-size:22px;font-weight:700;padding:0 2px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.pill{display:inline-block;font-size:14px;padding:3px 10px;border-radius:999px;background:#fff;border:1.5px solid var(--c)}
+.mg{display:flex;align-items:center;gap:6px;margin:8px 0;flex-wrap:wrap}.mg .stack{display:flex;flex-direction:column;gap:6px}
+.tag{display:inline-block;font-size:12px;font-weight:700;padding:2px 8px;border-radius:6px;background:var(--c,#4f46e5);color:#fff}.tag-g{background:#6b7280}
+.badge{display:inline-block;margin-top:4px;font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#fff;background:var(--c);border-radius:6px;padding:3px 9px}
+.forks{display:flex;justify-content:space-around;color:var(--muted);font-weight:700;font-size:14px;margin:6px 0}
+.panel{border:1px solid var(--line);border-top:4px solid var(--c);border-radius:12px;padding:14px 16px;background:#fff}
+.panel h4{margin:0 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--c)}
+table.rows{border-collapse:collapse;font-size:14px;width:100%;margin:0}
+table.rows th{background:var(--c);color:#fff;font-weight:600;border:none;padding:6px 10px}
+table.rows td{border:none;border-bottom:1px solid #e5e7eb;padding:6px 10px;background:#fff}
+.flow{display:flex;align-items:center;flex-wrap:wrap;gap:2px;border-left:6px solid var(--c);background:var(--cs);border-radius:10px;padding:14px 16px}
+.step{display:inline-block;background:#fff;border:1.5px solid var(--c);border-radius:8px;padding:7px 10px;text-align:center}
+.step small,.db small{display:block;color:var(--muted);font-size:12.5px}
+.db{background:#fff;border:1.5px solid var(--c);border-radius:50%/16px;padding:12px 16px;text-align:center;font-weight:600}
+.flow .foot{flex-basis:100%;color:var(--muted);font-size:14px;margin-top:8px}
+.pipe{display:grid;grid-template-columns:repeat(5,1fr);column-gap:22px;row-gap:8px}
+.pipe .cap{font-size:13px;color:var(--muted);text-align:center;border-bottom:2px dashed #d1d5db;padding-bottom:4px}
+.pipe .st{position:relative;background:#111827;color:#fff;border-radius:10px;padding:10px 8px;text-align:center;font-weight:600;font-size:15px}
+.pipe .st small{display:block;font-weight:400;color:#cbd5e1;font-size:12.5px}
+.pipe .st:not(.last)::after{content:"→";position:absolute;right:-19px;top:50%;transform:translateY(-50%);color:#9ca3af;font-size:20px}
+.pipe .rd{text-align:center;font-size:14px;color:var(--muted)}.pipe .rd b{display:block;color:var(--c)}.pipe .rd::before{content:"▲";display:block;color:var(--c)}
+.arch .down,.arch .downs{text-align:center;color:#9ca3af;font-weight:700;margin:6px 0;font-size:15px}
+.arch .step{font-size:16px}.arch .grid3 .step,.arch .grid3 .db{display:block}
+.dq{display:grid;grid-template-columns:1fr 40px 300px;align-items:center;margin:8px 0}.dq .qtext{font-style:italic}.dq .step{font-weight:600}
+.then{margin-top:12px;text-align:center;background:#111827;color:#fff;border-radius:8px;padding:8px;font-weight:600}
+@media(max-width:760px){.row3,.grid2,.grid3,.pipe,.dq{grid-template-columns:1fr}.arr{transform:rotate(90deg)}}
+@media print{h2{break-before:page}pre,.diagram,.viz,table,blockquote{break-inside:avoid}main{max-width:none}}
+</style>
+</head>
+<body>
+<main>
+<h1>Parseltongue</h1>
+<p><strong>The Rust compiler layer for <a href="https://github.com/DeusData/codebase-memory-mcp">Codebase Memory MCP</a>.</strong></p>
+<p>AI coding agents work better when they have a map of the code. Codebase Memory builds that map. Parseltongue adds what only the Rust compiler knows, and ships with Codebase Memory inside, in one binary.</p>
+<blockquote class="note">
+<p><strong>Note.</strong> Version v2.0.3, with v2.0.4 work in progress on <code>main</code>. Built during my AI residency at Lossfunk. You do not need to know Rust to read this page.</p>
+</blockquote>
+<p><strong>The story in four lines</strong></p>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>In one line</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Situation</strong></td>
+<td>AI agents now edit large codebases. To do it well they need a map of the code.</td>
+</tr>
+<tr>
+<td><strong>Complication</strong></td>
+<td>In Rust, part of what a program does is decided by the compiler and never written in the source. A map made from source cannot show it.</td>
+</tr>
+<tr>
+<td><strong>Question</strong></td>
+<td>Can we hand agents the compiler&#39;s own answers, without making them run the compiler every time they have a question?</td>
+</tr>
+<tr>
+<td><strong>Answer</strong></td>
+<td>Parseltongue: ask the compiler once, store its answers in a small database next to the Codebase Memory map.</td>
+</tr>
+</tbody></table>
+<hr>
+<h2>1. Situation: agents need a map</h2>
+<p>An AI agent that fixes a bug does not read the whole codebase. It looks things up. The better its lookups, the fewer files it reads and the fewer wrong edits it makes.</p>
+<p>There are three levels of lookup:</p>
+<div class="viz row3">
+<div class="box c-grep"><div class="kick">Level 1 · grep</div><div class="ttl">finds text</div><div class="qq">"Where is this word?"</div></div><span class="arr">→</span>
+<div class="box c-cbm"><div class="kick">Level 2 · a code graph</div><div class="ttl">knows structure</div><div class="qq">"How is the code wired?"</div></div><span class="arr">→</span>
+<div class="box c-pt"><div class="kick">Level 3 · compiler-grade analysis</div><div class="ttl">knows what the compiler knows</div><div class="qq">"What will this build really do?"</div></div>
+</div><p>Level 3 is static analysis done the way the Rust compiler does it. Parseltongue uses two engines for it. Code that builds, we build, and record what the real compiler decided. Code that does not build yet, we analyse with rust-analyzer, a library that simulates the compiler.</p>
+<div class="viz engines">
+<div class="box c-pt center"><div class="kick">Level 3 · compiler-grade static analysis</div><div class="ttl">Does this code build?</div></div>
+<div class="forks"><span>YES ↙</span><span>↘ NO · half-edited, broken</span></div>
+<div class="grid2">
+<div class="box c-pt"><div class="kick">rustc · the real compiler</div><div class="ttl">We build it and record what it decided</div><ul><li>exact calls in each build</li><li>code the compiler inserts</li></ul><div class="badge">Deeper truths</div></div>
+<div class="box c-ra"><div class="kick">rust-analyzer · a compiler simulator</div><div class="ttl">Reads Rust the way the compiler would, without finishing a build</div><ul><li>names, types, references</li><li>error messages, the calls it can resolve</li></ul><div class="badge">Best available answer, labelled as such</div></div>
+</div></div><blockquote class="note">
+<p><strong>Note.</strong> rust-analyzer runs on code that builds too, for names and references across files. Every stored fact says which engine produced it.</p>
+</blockquote>
+<h3>Codebase Memory: the map agents already use</h3>
+<p><a href="https://github.com/DeusData/codebase-memory-mcp">Codebase Memory MCP</a> (CBM for short) is one of the most popular code tools for AI agents. In under a year it has gathered close to <strong>50,000 stars</strong> and over <strong>4,000 forks</strong> on GitHub. Developers recommend it to each other and run it beside their coding agents every day.</p>
+<p>What it does, in one line: <strong>it reads your code with tree-sitter, turns it into facts, and keeps those facts.</strong></p>
+<ul>
+<li><strong>Tree-sitter facts.</strong> tree-sitter is the parser behind code highlighting and navigation in GitHub and editors like Neovim and Zed. CBM uses it to pull facts out of every file: this is a function, this calls that, this imports that.</li>
+<li><strong>A type-aware pass on top.</strong> Its &quot;Hybrid LSP&quot; layer works out which function a call really points to, the way an editor&#39;s &quot;Go to definition&quot; does.</li>
+<li><strong>Persisted, not recomputed.</strong> The facts live in a local graph database. The next question, and the next session, starts from the map instead of from zero.</li>
+<li><strong>Built for agents, private by default.</strong> Agents query it through MCP, the standard way agents talk to tools. It runs on your machine: no server, no API key.</li>
+<li><strong>Research behind it.</strong> Its design is written up in a paper on <a href="https://arxiv.org/abs/2603.27277">arXiv</a>.</li>
+</ul>
+<p>Parseltongue exists because CBM is this good. We did not want to build another map. We wanted to add one layer to the best one.</p>
+<hr>
+<h2>2. Complication: in Rust, the source is not the whole program</h2>
+<p>Rust is a language used for systems that must not fail: browsers, databases, operating systems. To make that possible, the Rust compiler does a lot of work on the programmer&#39;s behalf. Two examples matter here:</p>
+<ul>
+<li><strong>Build switches.</strong> Rust code can be marked &quot;only include this when a switch is on&quot;. The same source file produces different programs depending on the switches.</li>
+<li><strong>Inserted code.</strong> The compiler adds steps the programmer never typed, such as releasing a lock when a function ends.</li>
+</ul>
+<p>A map drawn from source text cannot show either. Here is the smallest example we could find.</p>
+<h3>One tiny program</h3>
+<p>A pager. When something breaks at night it either wakes a person up, or just writes a log line. A switch called <code>live</code>, chosen when the program is built, decides which.</p>
+<pre><code class="language-rust">fn alert() {
+    #[cfg(feature = &quot;live&quot;)]        // keep the next line only when the switch is ON
+    page();                         // wake someone up
+    #[cfg(not(feature = &quot;live&quot;))]   // keep the next line only when the switch is OFF
+    log_only();                     // just write a log line
+}
+</code></pre>
+<p>The question an engineer or agent needs answered: <strong>&quot;In the build we are shipping, does <code>alert</code> wake anyone up?&quot;</strong></p>
+<h3>Three tools, three answers</h3>
+<div class="viz grid3">
+<div class="box c-grep"><div class="kick">grep</div><div class="ttl">finds text</div><div class="mono">5:&nbsp;&nbsp;page();<br>7:&nbsp;&nbsp;log_only();</div><div class="qq">"Both words appear inside alert."</div></div>
+<div class="box c-cbm"><div class="kick">Codebase Memory</div><div class="ttl">understands structure</div><div class="mg"><span class="pill c-cbm">alert</span><span class="arr">⇉</span><span class="stack"><span class="pill c-cbm">page</span><span class="pill c-cbm">log_only</span></span></div><div class="qq">"alert is a function. It can call these two."</div></div>
+<div class="box c-pt"><div class="kick">Parseltongue</div><div class="ttl">asks the Rust compiler</div><div class="mg"><span class="tag">OFF</span><span class="pill c-pt">alert</span><span class="arr">→</span><span class="pill c-pt">log_only</span></div><div class="mg"><span class="tag">ON</span><span class="pill c-pt">alert</span><span class="arr">→</span><span class="pill c-pt">page</span></div><div class="qq">"Switch OFF or ON: alert calls exactly one. Here is which."</div></div>
+</div><blockquote class="note">
+<p><strong>Note.</strong> Nobody is wrong. grep is right that both words are there. CBM is right that both calls are in the source, and it tells you they are calls between functions, which grep cannot. Parseltongue adds the last fact: which one is in the program you ship.</p>
+</blockquote>
+<h3>Why the answers differ: three architectures</h3>
+<p>The three tools give different answers because they read different things. Follow the path a Rust program takes from text to running program, and see where each tool listens in.</p>
+<div class="viz pipe">
+<div class="cap">what the programmer wrote</div><div class="cap" style="grid-column:2/6">what the Rust compiler does, step by step</div>
+<div class="st">source text</div><div class="st">syntax tree<small>grammar</small></div><div class="st">switches applied<small>names and types settled</small></div><div class="st">inserted code<small>drops, unlocks, error handling</small></div><div class="st last">program</div>
+<div class="rd c-grep"><b>grep</b>reads letters</div><div class="rd c-cbm"><b>Codebase Memory</b>reads grammar and types</div><div class="rd c-pt"><b>Parseltongue</b>reads what the compiler decided</div><div class="rd c-pt"><b>Parseltongue</b>reads what the compiler added</div><div></div>
+</div><p><strong>grep: search the text, every time.</strong></p>
+<div class="viz flow c-grep"><div class="step">your question</div><span class="arr">→</span><div class="step">scan every file<small>for matching letters</small></div><span class="arr">→</span><div class="step">matching lines</div><div class="foot">Nothing is stored. The next question starts from zero.</div></div><p><strong>Codebase Memory: read once, build a map, answer from the map.</strong></p>
+<div class="viz flow c-cbm"><div class="step">all files<small>any language</small></div><span class="arr">→</span><div class="step">parse grammar<small>tree-sitter</small></div><span class="arr">→</span><div class="step">work out who calls whom<small>its type-aware pass</small></div><span class="arr">→</span><div class="db">graph on disk<small>things + arrows</small></div><span class="arr">→</span><div class="step">answers</div><div class="foot">Read once, answer many times from the map.</div></div><p><strong>Parseltongue: let the compiler build it, record what the compiler decided.</strong></p>
+<div class="viz flow c-pt"><div class="step">Rust project<small>+ chosen switches</small></div><span class="arr">→</span><div class="step">run the compiler<small>or rust-analyzer</small></div><span class="arr">→</span><div class="step">read resolved calls<small>and inserted code</small></div><span class="arr">→</span><div class="db">rows on disk<small>build + proof</small></div><span class="arr">→</span><div class="step">answers</div><div class="foot">Let the compiler do the work once, then answer from its record.</div></div><table>
+<thead>
+<tr>
+<th></th>
+<th>grep</th>
+<th>Codebase Memory</th>
+<th>Parseltongue</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Reads</strong></td>
+<td>Letters</td>
+<td>Grammar and structure</td>
+<td>The compiler&#39;s decisions, or rust-analyzer&#39;s if the code does not build</td>
+</tr>
+<tr>
+<td><strong>Works on</strong></td>
+<td>Any text</td>
+<td>Almost every popular language</td>
+<td>Rust only</td>
+</tr>
+<tr>
+<td><strong>Stores</strong></td>
+<td>Nothing</td>
+<td>A graph of things and arrows</td>
+<td>Rows with build and proof</td>
+</tr>
+<tr>
+<td><strong>Needs the code to compile</strong></td>
+<td>No</td>
+<td>No</td>
+<td>No. It builds what builds and simulates the rest</td>
+</tr>
+<tr>
+<td><strong>Knows which build</strong></td>
+<td>No</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><strong>Sees code the compiler inserts</strong></td>
+<td>No</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+</tbody></table>
+<blockquote class="note">
+<p><strong>Notes.</strong></p>
+<ul>
+<li>Each tool is the right one for its layer. grep is unbeatable for &quot;find this exact word&quot;. CBM is unbeatable for &quot;show me how this codebase is wired&quot;, in any language, even when the code is broken.</li>
+<li>CBM is smarter than a plain grammar reader: it has its own type-aware pass that works out which function a call refers to. It does this without running the compiler, which is why it is fast and works everywhere.</li>
+<li>Parseltongue pays a price for its depth: it is Rust-only and it needs a build. That is why it is a layer on top of CBM and not a replacement.</li>
+</ul>
+</blockquote>
+<h3>What the stored data looks like</h3>
+<p>Both tools save what they learn as rows. These are the real rows for the pager program.</p>
+<p><strong>Codebase Memory stores things and arrows between them.</strong></p>
+<div class="viz grid2">
+<div class="panel c-cbm"><h4>Things (nodes)</h4><table class="rows"><thead><tr><th>kind</th><th>name</th><th>file</th><th>lines</th></tr></thead><tbody><tr><td>Function</td><td>main</td><td>src/main.rs</td><td>1-1</td></tr><tr><td>Function</td><td>alert</td><td>src/main.rs</td><td>3-8</td></tr><tr><td>Function</td><td>page</td><td>src/main.rs</td><td>10-10</td></tr><tr><td>Function</td><td>log_only</td><td>src/main.rs</td><td>11-11</td></tr></tbody></table></div>
+<div class="panel c-cbm"><h4>Arrows (edges)</h4><table class="rows"><thead><tr><th>from</th><th>relation</th><th>to</th></tr></thead><tbody><tr><td>main.rs</td><td>DEFINES</td><td>alert</td></tr><tr><td>main</td><td>CALLS</td><td>alert</td></tr><tr><td>alert</td><td>CALLS</td><td>page</td></tr><tr><td>alert</td><td>CALLS</td><td>log_only</td></tr></tbody></table></div>
+</div><p>Read it as: &quot;there is a function called <code>alert</code> on lines 3 to 8, and it calls <code>page</code> and <code>log_only</code>&quot;. CBM stored 18 things and 20 arrows for this tiny project, including the files, the folder and the settings in <code>Cargo.toml</code>. Four of each are shown.</p>
+<p><strong>Parseltongue stores one row per call the compiler actually kept, per build.</strong></p>
+<div class="viz panel c-pt"><h4>Parseltongue rows (v2_edges)</h4><table class="rows"><thead><tr><th>build</th><th>caller</th><th>calls</th><th>file</th><th>line</th><th>proof</th></tr></thead><tbody><tr><td><span class="tag tag-g">default</span></td><td>main</td><td>alert</td><td>src/main.rs</td><td>1</td><td>rustc_thir</td></tr><tr><td><span class="tag tag-g">default</span></td><td>alert</td><td><b>log_only</b></td><td>src/main.rs</td><td>7</td><td>rustc_thir</td></tr><tr><td><span class="tag ">live</span></td><td>main</td><td>alert</td><td>src/main.rs</td><td>1</td><td>rustc_thir</td></tr><tr><td><span class="tag ">live</span></td><td>alert</td><td><b>page</b></td><td>src/main.rs</td><td>5</td><td>rustc_thir</td></tr></tbody></table></div><p>Read it as: &quot;in the <code>live</code> build, <code>alert</code> calls <code>page</code> on line 5, and the Rust compiler is the witness&quot;. These are all four rows in the database. Column names are shortened here; the real ones are <code>build_config</code>, <code>owner_short</code>, <code>target_short</code>, <code>file_path</code>, <code>line_start</code>, <code>evidence_source</code>.</p>
+<blockquote class="note">
+<p><strong>Notes.</strong></p>
+<ul>
+<li>The two extra columns are the whole idea: <strong>build</strong> (which program is this true for) and <strong>proof</strong> (who says so).</li>
+<li><code>rustc_thir</code> means the row came from the Rust compiler after it resolved every name and type.</li>
+<li>CBM&#39;s rows are broader: files, folders, settings, any language. Parseltongue&#39;s rows are narrower and deeper: Rust only, checked by the compiler.</li>
+</ul>
+</blockquote>
+<hr>
+<h2>3. Question</h2>
+<p>The compiler already knows all of this. But asking it is slow, it has to be asked again for every question, and it answers nothing when the code is half-edited and does not compile.</p>
+<p><strong>Can we give agents the compiler&#39;s answers as rows they can look up instantly, next to the CBM map they already use?</strong></p>
+<hr>
+<h2>4. Answer: Parseltongue</h2>
+<div class="viz arch">
+<div class="center"><div class="step c-n">Coding agent or Rust programmer</div></div><div class="down">↓</div>
+<div class="center"><div class="step c-pt"><b>parseltongue</b> · one binary · <code>parseltongue index</code></div></div><div class="down">↓ runs all three at the same time ↓</div>
+<div class="grid3">
+<div class="box c-cbm"><div class="kick">Codebase Memory</div><div class="ttl">tree-sitter map</div>files, functions, calls</div>
+<div class="box c-pt"><div class="kick">Does it build?</div><div class="ttl">yes → rustc</div>exact calls per build, inserted code<div class="ttl" style="margin-top:8px">no → rust-analyzer stands in</div>the calls it can resolve</div>
+<div class="box c-ra"><div class="kick">rust-analyzer, always</div><div class="ttl">editor-grade facts</div>names, types, references, errors</div>
+</div>
+<div class="grid3 downs"><div>↓</div><div>↓</div><div>↓</div></div>
+<div class="grid3"><div class="db c-cbm">CBM graph<small>its own store</small></div><div class="db c-pt" style="grid-column:2/4">graph.duckdb<small>one row per fact, with build and engine</small></div></div>
+<div class="grid3 downs"><div>↓</div><div style="grid-column:2/4">↓</div></div>
+<div class="grid3"><div class="step c-cbm"><code>parseltongue cbm ...</code></div><div class="step c-pt" style="grid-column:2/4"><code>parseltongue inspect / sql</code></div></div>
+</div><blockquote class="note">
+<p><strong>Notes.</strong></p>
+<ul>
+<li>One command, <code>parseltongue index</code>, runs all three at the same time.</li>
+<li>CBM keeps its own graph. Parseltongue does not copy or change it. <code>parseltongue cbm ...</code> hands the command straight to CBM.</li>
+<li>rust-analyzer is the engine behind Rust support in code editors. It simulates the first half of the compiler (names and types) without finishing a build, so it works on broken code. Parseltongue always runs it for names, references and errors, and uses it in place of the compiler for any part that does not build.</li>
+<li>Every row records which engine produced it: <code>rustc_thir</code> or <code>rustc_mir</code> for the real compiler, <code>ra_lsif</code> or <code>ra-hir</code> for rust-analyzer, and <code>prior-build</code> for a fact kept from the last good build.</li>
+<li>Everything is stored on your machine and can be queried without running the compiler again.</li>
+</ul>
+</blockquote>
+<h3>Which tool for which question</h3>
+<div class="viz panel c-n"><h4>What do I need to know?</h4>
+<div class="dq"><div class="qtext">"Where is it? Who might call it?"</div><span class="arr">→</span><div class="step c-cbm">Codebase Memory</div></div>
+<div class="dq"><div class="qtext">"Which call is in this build?"</div><span class="arr">→</span><div class="step c-pt">Parseltongue · inspect / sql</div></div>
+<div class="dq"><div class="qtext">"What happens that the source does not show?"</div><span class="arr">→</span><div class="step c-pt">Parseltongue · compiler rows</div></div>
+<div class="dq"><div class="qtext">"Who implements this interface?"</div><span class="arr">→</span><div class="step c-pt">Parseltongue · inspect</div></div>
+<div class="then">Then: edit, and run the tests</div></div><blockquote class="note">
+<p><strong>Note.</strong> Start with CBM. Reach for Parseltongue when the answer depends on the build or on something the compiler inserted. Tests still decide whether the change is right.</p>
+</blockquote>
+<hr>
+<h2>5. Demo</h2>
+<p>Two demos on tiny programs in this repository. Each takes about a minute. The output is what v2.0.3 printed, trimmed to the relevant columns.</p>
+<h3>Demo A: same function, different build, different call</h3>
+<pre><code class="language-sh">cd docs/fixtures/pager
+
+parseltongue index .                    # the default build
+parseltongue index . --features live    # the build with the switch on
+
+# Ask Codebase Memory
+parseltongue cbm trace_path --project &lt;cbm-project-name&gt; \
+    --function-name alert --direction outbound --depth 1
+
+# Ask Parseltongue
+parseltongue sql &quot;SELECT build_config, owner_short, target_short, evidence_source
+                  FROM v2_edges WHERE owner_short = &#39;alert&#39; ORDER BY build_config&quot; .
+</code></pre>
+<p>Codebase Memory:</p>
+<pre><code class="language-text">function: alert
+callees: 2
+  src.main.page
+  src.main.log_only
+</code></pre>
+<p>Parseltongue:</p>
+<pre><code class="language-text">build_config               owner   target     evidence_source
+default:pager:bin:pager    alert   log_only   rustc_thir
+live:pager:bin:pager       alert   page       rustc_thir
+</code></pre>
+<p>Running the program confirms it:</p>
+<pre><code class="language-text">cargo run                   prints  LOG ONLY
+cargo run --features live   prints  PAGE
+</code></pre>
+<blockquote class="note">
+<p><strong>Note.</strong> <code>parseltongue index</code> prints the CBM project name as <code>cbm_project_name</code>.</p>
+</blockquote>
+<h3>Demo B: the unlock nobody wrote</h3>
+<p>A worker takes a lock (a &quot;one at a time&quot; ticket), checks the job, and returns.</p>
+<pre><code class="language-rust">// docs/fixtures/one-slot/src/worker.rs
+pub fn run_job(slot: &amp;Mutex&lt;()&gt;, valid: bool) -&gt; &amp;&#39;static str {
+    let Ok(_ticket) = slot.try_lock() else {   // take the ticket
+        return &quot;busy&quot;;
+    };
+    if !valid {
+        return &quot;rejected&quot;;                     // leave early
+    }
+    &quot;accepted&quot;                                 // leave normally
+}                                              // line 11
+</code></pre>
+<p>The word &quot;unlock&quot; does not appear in this file. So when is the ticket given back?</p>
+<div class="viz grid3">
+<div class="box c-grep"><div class="kick">grep "unlock"</div><div class="ttl">no matches</div></div>
+<div class="box c-cbm"><div class="kick">Codebase Memory</div><div class="ttl">run_job: 0 callees</div><div class="qq">Correct: the source has no call that releases the lock.</div></div>
+<div class="box c-pt"><div class="kick">Parseltongue</div><table class="rows"><thead><tr><th>relation</th><th>target</th><th>line</th></tr></thead><tbody><tr><td>implicit_drop</td><td>MutexGuard</td><td>11</td></tr><tr><td>implicit_drop</td><td>MutexGuard</td><td>11</td></tr><tr><td>unwind_cleanup</td><td>MutexGuard</td><td>11</td></tr></tbody></table></div>
+</div><pre><code class="language-sh">cd docs/fixtures/one-slot
+parseltongue index .
+parseltongue sql &quot;SELECT relation, owner_short, target_short, line_start
+                  FROM v2_edges
+                  WHERE relation IN (&#39;implicit_drop&#39;,&#39;unwind_cleanup&#39;)
+                    AND target_short = &#39;MutexGuard&#39;&quot; .
+</code></pre>
+<blockquote class="note">
+<p><strong>Notes.</strong></p>
+<ul>
+<li><code>MutexGuard</code> is the ticket. <code>implicit_drop</code> means &quot;the compiler gives it back here&quot;. <code>unwind_cleanup</code> means &quot;and also here if the program crashes mid-way&quot;.</li>
+<li>All three rows point at line 11, the closing brace. The compiler releases the lock on every way out of the function.</li>
+<li>This is the kind of fact behind real bugs: a lock held longer than the programmer thought.</li>
+</ul>
+</blockquote>
+<hr>
+<h2>6. Commands</h2>
+<pre><code class="language-sh">parseltongue index [DIR] [--features F1,F2]   # build the database
+parseltongue reindex [DIR]                    # rebuild it now, after an edit
+parseltongue inspect &lt;SYMBOL_OR_FILE&gt; [DIR]   # one summary of a symbol or file (--file PATH to narrow)
+parseltongue sql &quot;&lt;QUERY&gt;&quot; [DIR]              # read-only SQL on the database
+parseltongue schema [DIR]                     # tables, columns and allowed values
+parseltongue cbm &lt;ARGS...&gt;                    # pass a command straight to Codebase Memory
+parseltongue sop                              # the built-in guide for coding agents
+</code></pre>
+<p>Build from source:</p>
+<pre><code class="language-sh">cargo build --release --bin parseltongue
+</code></pre>
+<blockquote class="note">
+<p><strong>Note.</strong> A source build uses the <code>codebase-memory-mcp</code> and <code>rust-analyzer</code> found on your <code>PATH</code>. The release binaries carry both inside.</p>
+</blockquote>
+<hr>
+<h2>7. Where this is going: into the Codebase Memory ecosystem</h2>
+<p>The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a separate product.</p>
+<table>
+<thead>
+<tr>
+<th>Today</th>
+<th>Next</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>CBM ships inside the Parseltongue binary</td>
+<td>Parseltongue as the Rust layer CBM users can switch on</td>
+</tr>
+<tr>
+<td><code>parseltongue cbm</code> passes commands through, and the database records the CBM project name</td>
+<td>One answer that merges both stores</td>
+</tr>
+<tr>
+<td>Agents learn when to use which tool from <code>parseltongue sop</code></td>
+<td>Compiler rows that CBM itself can read</td>
+</tr>
+</tbody></table>
+<p>Plan: <a href="docs/v204/backlog.md">v2.0.4 backlog</a> · Agent guide: <a href="docs/parseltongue-sop/SOP.md">SOP</a></p>
+<hr>
+<h2>8. Benchmarks</h2>
+<p><em>To be added.</em></p>
+<hr>
+<p>License: MIT</p>
+
+</main>
+</body>
+</html>

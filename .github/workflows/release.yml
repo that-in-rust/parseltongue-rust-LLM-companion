@@ -1,0 +1,122 @@
+name: Release Single Binaries (macOS & Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to upload binaries to (e.g. v2.0.0)'
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  CBM_VERSION: v0.12.1
+  RA_VERSION: 2026-12-07
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build ${{ matrix.platform }} single binary
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            asset_name: parseltongue-macos-arm64
+            cbm_asset: codebase-memory-mcp-darwin-arm64.tar.gz
+            ra_asset: rust-analyzer-aarch64-apple-darwin.gz
+            smoke_test: true
+
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            asset_name: parseltongue-macos-x86_64
+            cbm_asset: codebase-memory-mcp-darwin-amd64.tar.gz
+            ra_asset: rust-analyzer-x86_64-apple-darwin.gz
+            smoke_test: false
+
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            asset_name: parseltongue-linux-x86_64
+            cbm_asset: codebase-memory-mcp-linux-amd64-portable.tar.gz
+            ra_asset: rust-analyzer-x86_64-unknown-linux-gnu.gz
+            smoke_test: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-build-target-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Fetch pinned companion binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vendor-stage/cbm vendor-stage/ra
+          curl -fsSL "https://github.com/DeusData/codebase-memory-mcp/releases/download/${CBM_VERSION}/${{ matrix.cbm_asset }}" -o vendor-stage/cbm.tar.gz
+          tar -xzf vendor-stage/cbm.tar.gz -C vendor-stage/cbm
+          CBM_BIN=$(find vendor-stage/cbm -type f -name 'codebase-memory-mcp' | head -n 1)
+          test -f "$CBM_BIN"
+          chmod +x "$CBM_BIN"
+
+          curl -fsSL "https://github.com/rust-lang/rust-analyzer/releases/download/${RA_VERSION}/${{ matrix.ra_asset }}" -o vendor-stage/ra.gz
+          gunzip -c vendor-stage/ra.gz > vendor-stage/ra/rust-analyzer
+          chmod +x vendor-stage/ra/rust-analyzer
+
+          echo "PARSELTongue_BUNDLE_CBM_PATH=$(pwd)/${CBM_BIN}" >> "$GITHUB_ENV"
+          echo "PARSELTongue_BUNDLE_RA_PATH=$(pwd)/vendor-stage/ra/rust-analyzer" >> "$GITHUB_ENV"
+
+      - name: Build single self-contained release binary
+        run: cargo build --release --features bundle-vendor-bins --bin parseltongue --target ${{ matrix.target }}
+
+      - name: Strip binary
+        run: strip target/${{ matrix.target }}/release/parseltongue
+
+      - name: Smoke-test standalone single binary
+        if: matrix.smoke_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/parseltongue"
+          TMP_HOME=$(mktemp -d)
+          OUT=$(HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" --version)
+          echo "$OUT"
+          echo "$OUT" | grep -q "codebase-memory-mcp: embedded, rust-analyzer: embedded"
+          HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" cbm list_projects
+
+      - name: Stage release asset
+        shell: bash
+        run: |
+          cp target/${{ matrix.target }}/release/parseltongue target/${{ matrix.target }}/release/${{ matrix.asset_name }}
+
+      - name: Upload single binary to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: target/${{ matrix.target }}/release/${{ matrix.asset_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
