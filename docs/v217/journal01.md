@@ -150,3 +150,22 @@ That is the missing order.
 - **`~/work/shop`:** `rebuild_workspace_code_graph` indexed CBM (`home-ubuntu-work-shop`, 24 nodes, 40 edges); `show_workspace_architecture_map` succeeded without `--project`; `check_function_mir_hazards Shop::save` reported held lock at line 22, implicit drop/unwind at line 23, and panic at line 21 in `hazard_summary`.
 - **`~/work/mr` (mini-redis):** `rebuild_workspace_code_graph` indexed CBM (`home-ubuntu-work-mr`, 354 nodes, 1,254 edges); `check_function_mir_hazards Db::set --kind guard` surfaced `lock proved released before call at src/db.rs:217: Notify::notify_one` in `hazard_summary` and `lock_guards_released`.
 - **Gates:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and full workspace `cargo test` all green.
+
+## 2026-12-30 — Release, README and the next product question
+
+**Decision.** v2.1.7 shipped for Linux x86-64 and both macOS architectures. Amul asked to publish the revised README and move the discussion to v2.1.8. The README now starts with the mini-redis lock question.
+
+**Verified with the Linux release.** A fresh index of the checked-in mini-redis fixture reported the guard held at the insertion on line 184 and released before the notification on line 217. In the pager fixture, the same SQL query returned `log_only` for the default build and `page` for the live build. The agent guide installed into a temporary repository.
+
+**A limitation in v2.1.7.** In a separate scratch crate, `file.sync_all()?` produced an `implicit_try` row. Discarding the result with `let _ = file.sync_all()` produced an `implicit_drop` of `Result`. Both functions contained a subsequent `reply_saved()` call. A harder pair used these conditions.
+
+```rust
+if file.sync_all().is_ok()  { reply_saved(); }
+if !file.sync_all().is_ok() { reply_saved(); }
+```
+
+Each function had the same six relation/target pairs in `v2_edges` after excluding owner and location. Both called `sync_all`, `is_ok` and `reply_saved`, with two drops and one unwind cleanup. Only the second replies on failure. Counting calls and drops loses the deciding branch.
+
+**Correction to the backlog draft.** In `guard_flow.rs`, `analyze` skips bodies without guard-like types and `Block::push` stops parsing successors at `unwind`. A general path query needs collection across function bodies, labelled branches and explicit coverage for omitted edges. A normal call return can carry `Err`. The query also needs to connect the returned value to its check.
+
+**Proposal for discussion.** Start with one function and one build. Can a success reply be reached without a successful prerequisite? Return a source-linked path for a skipped, ignored or failed prerequisite. Distinguish a covered negative result from an unknown outcome when helpers, dispatch or missing evidence prevent a conclusion. The first acceptance case would require opposite answers for the two conditions above. Cross-function traversal, a full failure cleanup report and snapshot comparison remain open scope decisions.
