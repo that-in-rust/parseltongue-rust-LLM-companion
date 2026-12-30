@@ -1846,16 +1846,16 @@ pub fn build_cli_guidance_payload(
     example_queries.push(inspect_cmd);
 
     example_queries.push(format!(
-        "parseltongue sql \"SELECT trait_name, impl_type, impl_kind, overridden_methods_json, inherited_default_methods_json FROM v2_trait_impls WHERE impl_type LIKE '%{sym_sql}%' LIMIT 20\" ."
+        "parseltongue run_readonly_sql_query \"SELECT trait_name, impl_type, impl_kind, overridden_methods_json, inherited_default_methods_json FROM v2_trait_impls WHERE impl_type LIKE '%{sym_sql}%' LIMIT 20\" ."
     ));
     example_queries.push(
-        "parseltongue sql \"SELECT owner, relation, target_short, file_path, line_start FROM v2_mir_control_flow WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','negative_guard_released_before_call','vtable_unsize') LIMIT 20\" .".to_string(),
+        "parseltongue run_readonly_sql_query \"SELECT owner, relation, target_short, file_path, line_start FROM v2_mir_control_flow WHERE relation IN ('implicit_try','implicit_drop','unwind_cleanup','live_guard_at_call','negative_guard_released_before_call','vtable_unsize') LIMIT 20\" .".to_string(),
     );
     example_queries.push(
-        "parseltongue sql \"SELECT file_path, line_start, severity, code, message, evidence_source FROM v2_diagnostics ORDER BY severity, file_path, line_start LIMIT 20\" .".to_string(),
+        "parseltongue run_readonly_sql_query \"SELECT file_path, line_start, severity, code, message, evidence_source FROM v2_diagnostics ORDER BY severity, file_path, line_start LIMIT 20\" .".to_string(),
     );
     example_queries.push(format!(
-        "parseltongue sql \"SELECT owner, target_short, file_path, line_start FROM v2_call_edges WHERE target_short = '{sym_sql}' LIMIT 20\" ."
+        "parseltongue run_readonly_sql_query \"SELECT owner, target_short, file_path, line_start FROM v2_call_edges WHERE target_short = '{sym_sql}' LIMIT 20\" ."
     ));
 
     parseltongue_core_row_types::CliGuidancePayload {
