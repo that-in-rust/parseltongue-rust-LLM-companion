@@ -50,7 +50,7 @@ Pick the explicit four-word command that matches the question. Each compiler que
 | Question | Four-word command |
 |---|---|
 | How is the workspace structured at a high level? (CBM) | `parseltongue show_workspace_architecture_map [WORKSPACE] [--aspects A,B] [--format tree\|json]` |
-| Search symbols or code graph broadly? (CBM) | `parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--limit N]` |
+| Search symbols or code graph broadly? (CBM) | `parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--limit N] --format json` |
 | Trace multi-hop call or data-flow paths? (CBM) | `parseltongue trace_workspace_call_path <FN> [WORKSPACE] [--direction inbound\|outbound\|both] [--depth N]` |
 | Where is it defined? | `parseltongue find_symbol_exact_definition <SYMBOL> [--file PATH] [--include-deps] [--limit N] .` |
 | Who calls it? | `parseltongue list_symbol_incoming_callers <SYMBOL> [--file PATH] [--limit N] .` |
@@ -124,7 +124,7 @@ parseltongue rebuild_workspace_code_graph [WORKSPACE] [--features F1,F2] [--pack
 parseltongue manage_workspace_index_config [--cooldown-secs N] [WORKSPACE]
 
 parseltongue show_workspace_architecture_map [WORKSPACE] [--aspects A,B] [--path PREFIX] [--format tree|json]
-parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]
+parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N] [--format tree|json]
 parseltongue search_workspace_source_text <TEXT> [WORKSPACE] [--regex] [--file-pattern P] [--limit N] [--callers] [--strict]
 parseltongue show_symbol_source_snippet <QUALIFIED_NAME> [WORKSPACE] [--start-line N] [--max-lines N] [--strict]
 parseltongue show_session_query_history [WORKSPACE] [--session ID] [--limit N]

@@ -312,10 +312,13 @@ pub fn parse_search_graph_args(args: &[String]) -> Result<(PathBuf, Vec<String>)
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--label" | "--file-pattern" | "--qn-pattern" | "--query" | "--limit" => {
+            "--label" | "--file-pattern" | "--qn-pattern" | "--query" | "--limit" | "--format" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(format!("missing value for {}", args[i]));
                 };
+                if args[i] == "--format" && !matches!(val.as_str(), "tree" | "json") {
+                    return Err("--format must be tree or json".into());
+                }
                 forwarded.push(args[i].clone());
                 forwarded.push(val.clone());
                 i += 2;
@@ -351,14 +354,14 @@ pub fn parse_search_graph_args(args: &[String]) -> Result<(PathBuf, Vec<String>)
     Ok((workspace, final_args))
 }
 
-/// `parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]`
+/// `parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N] [--format tree|json]`
 pub fn run_search_workspace_code_graph(args: &[String]) -> ExitCode {
     let (workspace, forwarded) = match parse_search_graph_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             let _ = writeln!(
                 io::stderr(),
-                "{msg}\nusage: parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]"
+                "{msg}\nusage: parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N] [--format tree|json]"
             );
             return ExitCode::from(2);
         }

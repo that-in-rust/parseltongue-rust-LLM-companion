@@ -2,7 +2,7 @@
 
 **Review what a Rust edit changes about locks, drops and calls.** Parseltongue gives coding agents a local CLI for querying compiler evidence at the source line where it matters.
 
-**v2.1.7** · [Install](#install) · [Try it on Rayon](#quickstart) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
+**[Install v2.1.7](#install)** · [Try it on Rayon](#quickstart) · [Search and review with v2.1.8-dev](#from-a-proposed-api-to-its-callers) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
 
 ## Did this refactor move a wake-up inside the lock?
 
@@ -20,7 +20,7 @@ parseltongue check_function_mir_hazards Registry::inject_broadcast --kind guard
 
 Rust drops the guard when its scope ends. Parseltongue reads the compiler's mid-level intermediate representation (MIR) to show which calls run under that guard. In this review, the question becomes **should workers be notified while the mutex is held?** Measuring contention would take a runtime test.
 
-> **Known v2.1.7 bug.** In a second local experiment, we reacquired the same mutex and kept the new guard in `Some(...)`. The CLI still printed “lock proved released” while `try_lock()` returned `WouldBlock` immediately before notification. Check for reacquisition and moves into containers before relying on a release report, even on a fresh build.
+> **Version matters.** In a second experiment we reacquired the mutex and put the guard in `Some(...)`. v2.1.7 reported “lock proved released” even though `try_lock()` returned `WouldBlock` immediately before notification. **v2.1.8-dev** tracks that move and reported the lock held in the same experiment.
 
 ## Install
 
@@ -46,7 +46,7 @@ parseltongue --version
 
 ## Quickstart
 
-Run the example in a fresh directory with Git, Cargo and `jq`. The CLI returns JSON. Here `jq` selects just the notification from 15 guard entries.
+Run the example in a fresh directory with Git, Cargo and `jq`. Both versions support these steps. Here `jq` selects just the notification from 15 guard entries.
 
 ```sh
 git clone --depth 1 --branch v1.11.0 https://github.com/rayon-rs/rayon.git
@@ -97,22 +97,57 @@ When the check prints `true`, repeat the guard query. The entry for line 487 now
 
 </details>
 
-## Source search and query history (v2.1.8-dev)
+## From a proposed API to its callers
 
-These commands require a [build from source](#build-from-source). In the indexed Rayon checkout, start with the expression from the assertion.
+**v2.1.8-dev** · [Build from source](#build-from-source), then run the quickstart on unmodified Rayon v1.11.0.
+
+Can Rayon send a broadcast to idle workers only? Start with the proposed API name from [Rayon issue #1163](https://github.com/rayon-rs/rayon/issues/1163). The first search returns `no_text_matches` and suggests searching the graph for `broadcast`.
 
 ```sh
 export PARSELTONGUE_SESSION=rayon-review
-parseltongue search_workspace_source_text 'injected_jobs.len()' --callers --strict
-parseltongue show_symbol_source_snippet inject_broadcast
-parseltongue show_session_query_history --session rayon-review
+parseltongue search_workspace_source_text broadcast_idle | jq '{empty_reason, next_questions}'
+graph=$(parseltongue search_workspace_code_graph broadcast . --format json)
+printf '%s\n' "$graph" | jq -r '
+  .groups[] | .qn_prefix as $prefix | .rows[] |
+  select(.[1] == "Method") | $prefix + "." + .[0]'
 ```
 
-The first query found lines 466 and 481 in one method and three compiler-resolved callers. The second offers two methods with the same short name. Pass the first query's `matches[0].qualified_name` to go directly to the right one. Each `next_questions[].argv` can run as a Parseltongue argument list. Use `--no-hints` to suppress suggestions.
+Both `ScopeBase` and `Registry` have an `inject_broadcast` method. Read the registry method to see how jobs enter worker queues. Its first assertion requires exactly one job per thread.
 
-Use `--strict` on index, rebuild, focused queries, inspect, text search and snippets. A stale or failed build exits 1. A missing snapshot exits 3 with an indexing suggestion. Check `caller_status` for ambiguity and `empty_reason` for a missing symbol. This build also tracks a guard moved into `Some` and subsequently moved again.
+```sh
+method=$(printf '%s\n' "$graph" | jq -er '
+  .groups[] | select(.qn_prefix | endswith(".Registry")) |
+  .qn_prefix as $prefix | .rows[] | select(.[0] == "inject_broadcast") |
+  $prefix + "." + .[0]')
+parseltongue show_symbol_source_snippet "$method" | jq -r .source
+```
 
-By default, workspace queries and builds append a JSON line with UTC time, session, command, arguments, duration, exit status, outcome and available counts and freshness to `.parseltongue/logs/parseltongue-logYYYYMMDDHHSS.log`. Set `PARSELTONGUE_LOG=0` to skip logging. History shows the latest 20 events in chronological order by default.
+**Who relies on that assumption?** Search for the expression in the assertion. If you already have it from a panic or diff, start here.
+
+```sh
+hit=$(parseltongue search_workspace_source_text 'injected_jobs.len()' --callers --strict)
+printf '%s\n' "$hit" | jq '{freshness, caller_status, matches, callers: [.callers.incoming[]?.owner]}'
+```
+
+On Rayon, Codebase Memory grouped lines **466 and 481** under `Registry::inject_broadcast`. Rust's compiler identified **three callers** in this build — `broadcast_in`, `spawn_broadcast_in` and the scope implementation of `inject_broadcast`. Passing fewer jobs directly to the registry would trip the assertion on line 466. Review all three callers before changing that contract.
+
+The result offers two follow-ups. Read the exact method using `matches[0].qualified_name`, then check the lock at the notification on line 487. An agent can pass each `next_questions[].argv` directly to Parseltongue. The [six-query replay](docs/v218/PRD.md#replay-the-core-acceptance-check) executes the suggestions and verifies the results. Use `--no-hints` to hide suggestions.
+
+```sh
+parseltongue show_symbol_source_snippet "$(printf '%s\n' "$hit" | jq -er '.matches[0].qualified_name')" | jq -r .source
+parseltongue check_function_mir_hazards Registry::inject_broadcast . \
+  --file rayon-core/src/registry.rs --kind guard --strict |
+  jq -r '.hazard_summary[] | select(contains("notify_worker_latch_is_set"))'
+parseltongue show_session_query_history --session rayon-review --limit 6
+```
+
+**Check the evidence.** With `--callers`, look for `caller_status: "resolved"`. Parseltongue attaches callers only when a complete search identifies one current Rust definition at the matching file and lines. For `ambiguous`, narrow the search with `--file-pattern`. For `unresolved_definition`, inspect the file outline. A missing symbol returns `symbol_not_found`. A known symbol with zero indexed callers returns `no_indexed_callers`.
+
+Use `--strict` on index, rebuild, focused queries, inspect, text search and snippets. A stale or failed build exits 1. A missing snapshot exits 3 with an indexing suggestion.
+
+### Local query history
+
+By default, workspace queries and builds append one JSON event to `.parseltongue/logs/parseltongue-logYYYYMMDDHHSS.log`. Each event includes the full UTC timestamp, session, command, arguments, duration, exit status, outcome and available counts and freshness. The logger redacts arguments that match credential patterns. Set `PARSELTONGUE_LOG=0` to skip logging. History shows the latest 20 events in chronological order by default.
 
 ## Agent setup
 
@@ -151,6 +186,8 @@ flowchart TD
     RC --> G2[(".parseltongue/graph.duckdb")]
     RA --> G2
     G1 --> Q1["show_workspace_architecture_map<br/>search_workspace_code_graph<br/>trace_workspace_call_path"]
+    G1 --> S["search_workspace_source_text --callers<br/>(v2.1.8-dev)"]
+    G2 -->|Unique current Rust definition| S
     G2 --> Q2["inspect_symbol_full_context<br/>check_function_mir_hazards<br/>run_readonly_sql_query"]
 ```
 
@@ -175,7 +212,7 @@ Run `parseltongue --help` for argument order and options. Workspace queries defa
 | Command | What it does |
 |---|---|
 | `show_workspace_architecture_map [ARGS...]` | High-level workspace architecture summary via CBM. |
-| `search_workspace_code_graph PATTERN [ARGS...]` | Search symbols, files, and graph nodes via CBM. |
+| `search_workspace_code_graph PATTERN [ARGS...]` | Search symbols, files, and graph nodes via CBM. Use `--format json` for machine-readable results in v2.1.8-dev. |
 | `search_workspace_source_text TEXT [--regex] [--file-pattern P] [--callers]` | Find expressions and comments with source locations. Optionally resolve Rust callers in a current build (v2.1.8-dev). |
 | `show_symbol_source_snippet QUALIFIED_NAME [--start-line N] [--max-lines N]` | Read a matched symbol or choose between matching short names (v2.1.8-dev). |
 | `trace_workspace_call_path FUNCTION_NAME [ARGS...]` | Trace inbound/outbound call paths via CBM. |
@@ -217,15 +254,22 @@ Focused queries default to 20 rows (`--limit 0` for all). `inspect_symbol_full_c
 
 ## Build from source
 
-Use a Rust toolchain with edition 2024 support and a C++ toolchain for DuckDB. Source builds use `codebase-memory-mcp` and `rust-analyzer` from your `PATH`.
+For **v2.1.8-dev**, use a Rust toolchain with edition 2024 support and a C++ toolchain for DuckDB. Source builds use [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) (`codebase-memory-mcp`) and `rust-analyzer` from your `PATH`. Run these commands from the Parseltongue checkout on `main`, then use the same shell for the Rayon quickstart.
 
 ```sh
-cargo build --locked --release -p parseltongue-cli-dispatcher-binary
+cargo build --locked -p parseltongue-cli-dispatcher-binary
+export PATH="$PWD/target/debug:$PATH"
+parseltongue --version
+```
+
+### Development checks
+
+```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-[Executable spec](docs/v217/a01-v217-four-word-cli-and-cbm-executable-specs.md) · [Agent guide](docs/parseltongue-sop/SOP.md) · [Development journal](docs/v217/journal01.md)
+[v2.1.8 executable spec](docs/v218/PRD.md) · [Agent guide](docs/parseltongue-sop/SOP.md) · [Development journal](journals/v218-query-navigation-progress.md)
 
 Built during my AI residency at Lossfunk. MIT OR Apache-2.0.

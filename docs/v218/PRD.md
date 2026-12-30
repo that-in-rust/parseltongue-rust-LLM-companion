@@ -1,7 +1,7 @@
 # Parseltongue v2.1.8 PRD · From a failing assertion to its callers
 
 **Draft for Amul · 31 December 2026 · Rust work mode — Spec, Delivery, Reliability**
-Evidence comes from the 2.1.8-dev working tree based on `a3426e05b`. The published baseline is v2.1.7.
+Evidence comes from the 2.1.8-dev working tree. The published baseline is v2.1.7.
 
 ## What the developer needs
 
@@ -15,7 +15,7 @@ In v2.1.7, the agent had to leave the CLI to find literal expressions or invoke 
 
 | What the agent knows | What it asks | What it learns |
 |---|---|---|
-| The proposed API name | `search_workspace_source_text broadcast_idle` | Zero hits. The CLI suggests `search_workspace_code_graph broadcast .`. |
+| The proposed API name | `search_workspace_source_text broadcast_idle` | Zero hits. The CLI suggests `search_workspace_code_graph broadcast . --format json`. |
 | The broader term | Search for `broadcast`, inspect the queueing method and read its assertions | The method checks `assert_eq!(self.num_threads(), injected_jobs.len());`. The choice to investigate queueing is the agent’s. |
 | The expression | `search_workspace_source_text 'injected_jobs.len()' --callers --strict` | Lines 466 and 481 in `rayon-core/src/registry.rs` belong to one method, `Registry::inject_broadcast`. |
 | The owning method | Execute the returned snippet and guard questions | Read the enclosing method and verify that the original code releases the lock before notifying workers at line 487. |
@@ -25,7 +25,7 @@ The review now has a concrete constraint. Passing fewer jobs into the existing m
 
 ## Executable requirements
 
-The existing 20 four-word commands remain available. Three additions bring the total to 23. Commands below use the current workspace by default. The CLI returns JSON on stdout and diagnostics on stderr.
+The existing 20 four-word commands remain available. Three additions bring the total to 23. Commands below use the current workspace by default. The three new commands return JSON on stdout and diagnostics on stderr.
 
 ### REQ-RUST-283.1 · Guard ownership
 
@@ -81,13 +81,13 @@ The UTC filename contains hour and second, omitting minutes as requested. Severa
 
 **WHEN** a source search identifies one owner, **THEN** the CLI SHALL offer a snippet and, for a current Rust candidate, a caller or guard question appropriate to the evidence already returned.
 **WHEN** a name is ambiguous, **THEN** the CLI SHALL offer distinct qualified choices when available.
-**WHEN** a complete literal search misses and contains an identifier, **THEN** the CLI SHALL return `empty_reason=no_text_matches` and a broader graph question.
+**WHEN** a complete literal search misses and contains an identifier, **THEN** the CLI SHALL return `empty_reason=no_text_matches` and a broader graph question that requests JSON. Direct graph searches default to tree output.
 **WHEN** hints are enabled, **THEN** each question SHALL carry an executable argument array excluding the binary. `--no-hints` SHALL suppress these questions.
 
 Example from the actual miss, with arguments passed directly to the executable.
 
 ```json
-{"question":"Which symbols contain broadcast?","argv":["search_workspace_code_graph","broadcast","."]}
+{"question":"Which symbols contain broadcast?","argv":["search_workspace_code_graph","broadcast",".","--format","json"]}
 ```
 
 ## Rust design
@@ -107,7 +107,7 @@ Example from the actual miss, with arguments passed directly to the executable.
 | 285.1 | `test_strict_build_status_checks`, `test_explain_missing_strict_snapshot` · CLI | Current, stale, broken and absent fixtures match the exit table | Passed for tested verbs. |
 | 286.1 | `test_search_then_inspect_callers` · deterministic CBM plus real Rust | One correct caller on fixture, none attached for ambiguous, raw or mismatched hits | Passed. Rayon returned three callers. Regex with `*.rs` found both lines, `*.toml` found zero, and a two-line snippet covered 466–467. |
 | 287.1 | `test_log_concurrent_query_history` · process integration | Four writers, valid filename, session isolation, limit, redaction, opt-out and unwritable destination | Passed. A separate two-file test sorted by event timestamp and counted two malformed lines. |
-| 288.1 | `test_search_then_inspect_callers` plus Rayon replay · CLI | Run returned arguments directly, recover from a miss and check both follow-ups | Passed. The short name offered two choices. `--no-hints` suppressed questions for search and snippet. |
+| 288.1 | `test_follow_empty_search_suggestion`, `test_search_then_inspect_callers` plus Rayon replay · CLI | Run returned arguments directly, recover from a miss and check both follow-ups | Passed. The graph returned JSON, the short name offered two choices and `--no-hints` suppressed questions for search and snippet. |
 
 ### Replay the core acceptance check
 
@@ -124,17 +124,34 @@ def ask(*args):
 
 miss = ask("search_workspace_source_text", "broadcast_idle")
 assert miss["empty_reason"] == "no_text_matches"
-assert miss["next_questions"][0]["argv"] == ["search_workspace_code_graph", "broadcast", "."]
+graph = ask(*miss["next_questions"][0]["argv"])
+methods = [
+    group["qn_prefix"] + "." + name
+    for group in graph["groups"]
+    for name, kind, *_ in group["rows"]
+    if name == "inject_broadcast" and kind == "Method"
+]
+assert len(methods) == 2
+registry, = [name for name in methods if name.endswith(".Registry.inject_broadcast")]
+source = ask("show_symbol_source_snippet", registry)
+assert "assert_eq!(self.num_threads(), injected_jobs.len());" in source["source"]
 hit = ask("search_workspace_source_text", "injected_jobs.len()", "--callers", "--strict")
 assert hit["freshness"] == "current" and hit["caller_status"] == "resolved"
 assert hit["matches"][0]["matches"] == [466, 481]
+assert hit["matches"][0]["qualified_name"] == registry
 assert hit["callers"]["total"] == 3
+assert {row["owner"] for row in hit["callers"]["incoming"] if row["evidence_source"] == "rustc_thir"} == {
+    "rayon_core::broadcast::broadcast_in",
+    "rayon_core::broadcast::spawn_broadcast_in",
+    "rayon_core::scope::{impl#2}::inject_broadcast",
+}
 body, guards = [ask(*question["argv"]) for question in hit["next_questions"]]
 assert "injected_jobs.len()" in body["source"]
 assert "lock proved released before call at rayon-core/src/registry.rs:487" in str(guards["hazard_summary"])
-history = ask("show_session_query_history", "--session", "rayon-review", "--limit", "4")
+history = ask("show_session_query_history", "--session", "rayon-review", "--limit", "6")
 assert [e["command"] for e in history["events"]] == [
-    "search_workspace_source_text", "search_workspace_source_text",
+    "search_workspace_source_text", "search_workspace_code_graph",
+    "show_symbol_source_snippet", "search_workspace_source_text",
     "show_symbol_source_snippet", "check_function_mir_hazards",
 ]
 PY
@@ -144,9 +161,9 @@ PY
 
 **STUB → RED** — The v2.1.7 baseline lost wrapped ownership, returned unrelated references and rejected the new commands and strict flags. The missing-snapshot test also caught empty stdout.
 
-**GREEN → REFACTOR** — Carry the moved guard, enforce qualified lookup, validate the source-to-compiler join and record outcomes at dispatch. The five navigation tests and twelve guard-flow tests passed locally.
+**GREEN → REFACTOR** — Carry the moved guard, enforce qualified lookup, validate the source-to-compiler join and record outcomes at dispatch. A sixth navigation test caught a text tree in the recovery path. The suggested graph command now requests JSON.
 
-**VERIFY** — Formatting, Clippy, the Rayon replay and the 24 tests in the four affected suites passed. Two checks failed on the first workspace run. The guide test rejected a valid four-word command and a nested Cargo override changed the frozen mini-redis crate IDs. Both passed on rerun. See the [verification journal](../../journals/v218-query-navigation-progress.md) for the exact conditions.
+**VERIFY** — All 222 workspace tests passed, including 25 across the guide, CLI, navigation and guard suites. Formatting, Clippy and the six-query Rayon replay passed. The first workspace run exposed an outdated guide assertion and a nested Cargo override that changed the frozen mini-redis crate IDs. Both checks passed on rerun. See the [verification journal](../../journals/v218-query-navigation-progress.md) for the exact conditions.
 
 ```sh
 cargo fmt --all -- --check
@@ -162,4 +179,4 @@ git diff --check
 - **Agent adoption.** Give a fresh agent the issue alone. Record whether it finds the assertion, names the three callers and checks the lock without prompting. Compare with ordinary search using the same task. The scripted replay measures correctness only.
 - **Later scope.** Keep Apache Iggy transport, automatic before/after comparisons, additional CBM wrappers and MIR execution-order analysis in the backlog.
 
-**Next action** — Verify the full suite in one run and check the Linux and macOS single binaries. Release tagging is a separate decision.
+**Next action** — Amul can decide when to tag v2.1.8 after reviewing the [single-binary checks on main](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/actions/workflows/verify-single-binary.yml) and search latency.

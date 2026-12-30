@@ -303,7 +303,10 @@ fn build_search_navigation_result(
             .split(|c: char| !c.is_alphanumeric())
             .find(|s| !s.is_empty());
         if let Some(term) = term {
-            next.push(json!({"question":format!("Which symbols contain {term}?"),"argv":["search_workspace_code_graph",term,dir]}));
+            next.push(json!({
+                "question": format!("Which symbols contain {term}?"),
+                "argv": ["search_workspace_code_graph", term, dir, "--format", "json"]
+            }));
         }
     }
     if request.callers {

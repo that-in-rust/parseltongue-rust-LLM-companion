@@ -148,7 +148,7 @@ Usage (explicit four-word commands):
 Wide-map queries (Codebase Memory, auto-linked to workspace snapshot):
   parseltongue show_workspace_architecture_map [WORKSPACE] [--aspects A,B] [--path PREFIX] [--format tree|json]
       High-level workspace architecture summary via Codebase Memory
-  parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]
+  parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N] [--format tree|json]
       Find symbols by name pattern. For expressions and error messages, use source text search.
   parseltongue search_workspace_source_text <TEXT> [WORKSPACE] [--regex] [--file-pattern P] [--limit N] [--callers] [--strict]
       Search literal code and comments. --callers checks a unique Rust match against the current build.

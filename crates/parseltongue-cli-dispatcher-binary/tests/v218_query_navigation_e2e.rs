@@ -17,6 +17,12 @@ fn workspace() -> tempfile::TempDir {
     fs::write(root.join("cbm"), r#"#!/bin/sh
 case "$2" in
 index_repository) echo '{"project":"demo","nodes":10,"edges":4,"status":"indexed"}' ;;
+search_graph)
+    case "$*" in *"--name-pattern wake"*) ;; *) exit 1 ;; esac
+    case "$*" in
+    *"--format json"*) echo '{"total":1,"returned":1,"groups":[{"file":"src/lib.rs","rows":[["wake","Method"]]}]}' ;;
+    *) echo 'results: 1' ;;
+    esac ;;
 search_code)
     case "$*" in *"demo"*) ;; *) exit 1 ;; esac
     case "$*" in
@@ -54,6 +60,15 @@ fn run(root: &Path, args: &[&str], code: i32) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn first_follow_up_args(response: &Value) -> Vec<&str> {
+    response["next_questions"][0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect()
 }
 
 #[test]
@@ -134,6 +149,19 @@ fn test_strict_build_status_checks() {
 }
 
 #[test]
+fn test_follow_empty_search_suggestion() {
+    let tmp = workspace();
+    let miss = run(
+        tmp.path(),
+        &["search_workspace_source_text", "wake_absent"],
+        0,
+    );
+    assert_eq!(miss["empty_reason"], "no_text_matches");
+    let graph = run(tmp.path(), &first_follow_up_args(&miss), 0);
+    assert_eq!(graph["groups"][0]["rows"][0][0], "wake");
+}
+
+#[test]
 fn test_search_then_inspect_callers() {
     let tmp = workspace();
     let root = tmp.path();
@@ -147,13 +175,7 @@ fn test_search_then_inspect_callers() {
         hit["matches"][0]["qualified_name"],
         "demo.src.lib.Store.wake"
     );
-    let next = &hit["next_questions"][0]["argv"];
-    let args: Vec<_> = next
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
+    let args = first_follow_up_args(&hit);
     assert_eq!(args[0], "show_symbol_source_snippet");
     assert!(
         run(root, &args, 0)["source"]
