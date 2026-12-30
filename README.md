@@ -1,36 +1,28 @@
 # Parseltongue
 
-**A Rust CLI that lets coding agents query what the compiler saw.**
+**Review what a Rust edit changes about locks, drops and calls.** Parseltongue gives coding agents a local CLI for querying compiler evidence at the source line where it matters.
 
-Index a Cargo workspace once. Then ask which calls made it into a build, where a lock is held, or what Rust drops on an early return. Parseltongue saves compiler and rust-analyzer results in a local DuckDB database. The release binary also includes [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) for searching the wider code graph.
+**v2.1.7** · [Install](#install) · [Try it on Rayon](#quickstart) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
 
-**v2.1.7** · [Install](#install) · [Quickstart](#quickstart) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
+## Did this refactor move a wake-up inside the lock?
 
-## Does mini-redis release the lock before waking a task?
+Rayon queues a job for each worker, releases a mutex, then notifies the workers. In a local experiment, we moved one closing brace so the notification loop ran inside the lock. [Original Rayon code](https://github.com/rayon-rs/rayon/blob/7af20d7692d5decbcb4adcaa079cd607e3e50814/rayon-core/src/registry.rs#L465-L489)
 
-In `Db::set`, waking the background task while holding the mutex could leave the task waiting for the same lock. The [implementation](test-fixtures/fixture-3/mini-redis/src/db.rs#L209-L217) calls `drop(state)` on line 212. To check what the compiler sees, run this from a checkout of this repository after [installing Parseltongue](#install).
+| What we checked | Rayon v1.11.0 | Local edit |
+|---|---|---|
+| Broadcast tests in `rayon-core` | 23 passed | 23 passed |
+| Internal call sites in `Registry::inject_broadcast` | 3 | Same 3 |
+| **Broadcast mutex at the notification on line 487** | **Released** | **Held** |
 
 ```sh
-cd test-fixtures/fixture-3/mini-redis
-parseltongue index_workspace_code_graph . --no-tests
-parseltongue check_function_mir_hazards Db::set --kind guard
+parseltongue check_function_mir_hazards Registry::inject_broadcast --kind guard
 ```
 
-The guard is **held during insertion** and **released before notification**. Two entries from the JSON response show the relevant calls.
-
-```json
-{
-  "freshness": "current",
-  "hazard_summary": [
-    "lock held at src/db.rs:184: HashMap::<String, db::Entry>::insert (std::sync::MutexGuard<'_, db::State>)",
-    "lock proved released before call at src/db.rs:217: Notify::notify_one"
-  ]
-}
-```
+Rust drops the guard when its scope ends. Parseltongue reads the compiler's mid-level intermediate representation (MIR) to show which calls run under that guard. In this review, the question becomes **should workers be notified while the mutex is held?** Measuring contention would take a runtime test.
 
 ## Install
 
-The [release binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.7) bundle Codebase Memory and rust-analyzer. Indexing requires `cargo`, `rustc`, and your project's build dependencies. Once indexed, you can query the snapshot offline.
+The [release binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.7) bundle [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) and rust-analyzer. Indexing requires `cargo`, `rustc`, and your project's build dependencies. Once indexed, you can query the snapshot offline.
 
 ```sh
 (
@@ -52,47 +44,79 @@ parseltongue --version
 
 ## Quickstart
 
-From your Cargo workspace, replace `main` with a function in your project.
+Run the example in a fresh directory with Git, Cargo and `jq`. The CLI returns JSON. Here `jq` selects just the notification from 15 guard entries.
 
 ```sh
-parseltongue index_workspace_code_graph .
-parseltongue show_workspace_architecture_map
-parseltongue inspect_symbol_full_context main
-parseltongue list_symbol_outgoing_callees main --internal-only
-parseltongue check_function_mir_hazards main --kind guard
+git clone --depth 1 --branch v1.11.0 https://github.com/rayon-rs/rayon.git
+cd rayon
+parseltongue index_workspace_code_graph . |
+  jq -e '.rustc_status == "ok" and .freshness == "current" and (.targets_failed // []) == []'
 ```
 
-Check `rustc_status` and `targets_failed` in the index output. After an edit, use `rebuild_workspace_code_graph .` to bypass the default five-minute cooldown.
-
-### Which call did Cargo enable?
-
-The [pager example](docs/fixtures/pager/src/main.rs) has two calls in `alert()`. The `live` feature decides which one compiles. Run the following from the root of this repository to compare both builds.
+Continue when the check prints `true`. If it prints `false`, run `parseltongue list_workspace_compiler_diagnostics --severity error` and check the build before relying on compiler results.
 
 ```sh
-cd docs/fixtures/pager
-parseltongue index_workspace_code_graph . --no-tests
-parseltongue index_workspace_code_graph . --no-tests --features live
-parseltongue run_readonly_sql_query \
-  "SELECT build_config, target_short, evidence_source FROM v2_call_edges
-   WHERE owner_short = 'alert' ORDER BY build_config" --format tsv
+parseltongue check_function_mir_hazards Registry::inject_broadcast --kind guard |
+  jq -er 'if .freshness != "current" then error("Rebuild the index and check rustc_status")
+          else .hazard_summary[] | select(contains("notify_worker_latch_is_set")) end'
 ```
 
-| build_config | target_short | evidence_source |
-|---|---|---|
-| `default:pager:bin:pager` | `log_only` | `rustc_thir` |
-| `live:pager:bin:pager` | `page` | `rustc_thir` |
+```text
+lock proved released before call at rayon-core/src/registry.rs:487: Sleep::notify_worker_latch_is_set
+```
+
+On one Linux x86-64 run, indexing this checkout took 42.76 seconds. Reusing the index took 0.24 seconds. The guard query took 0.29 seconds.
+
+<details>
+<summary>Reproduce the edit and compare both builds</summary>
+
+Run `cargo test -p rayon-core --lib broadcast` on the original checkout. In `rayon-core/src/registry.rs`, move the end of the lock scope below the notification loop.
+
+```diff
+                 worker.push(job_ref);
+             }
+-        }
+-        for i in 0..self.num_threads() {
+-            self.sleep.notify_worker_latch_is_set(i);
++
++            for i in 0..self.num_threads() {
++                self.sleep.notify_worker_latch_is_set(i);
++            }
+         }
+```
+
+```sh
+cargo test -p rayon-core --lib broadcast
+parseltongue rebuild_workspace_code_graph . |
+  jq -e '.rustc_status == "ok" and .freshness == "current" and (.targets_failed // []) == []'
+```
+
+When the check prints `true`, repeat the guard query. The entry for line 487 now starts with `lock held`. Compare the two query results yourself. Each query describes one snapshot.
+
+</details>
 
 ## Agent setup
 
-Run this in the workspace where you want to install the navigation guide. It writes `.agents/skills/parseltongue-rust-navigation/SKILL.md`. To print the guide, omit `--install --repo .`.
+Run this from your Cargo workspace to install the guide at `.agents/skills/parseltongue-rust-navigation/SKILL.md`.
 
 ```sh
 parseltongue show_agent_operating_guide --install --repo .
 ```
 
-Try giving your agent this review task in the indexed mini-redis workspace.
+Try this review prompt on your next change.
 
-> Review `Db::set`. Find the calls made under the mutex and check whether the guard is released before `notify_one`. Cite file and line numbers. Flag stale or missing compiler evidence.
+> Before editing, index the workspace and identify the callers of the method I'm changing. Record which calls run under a lock. After editing, rebuild with the same features and compare the guard results. Cite the changed call sites and flag any gaps in coverage.
+
+**After an edit, use `rebuild_workspace_code_graph .`.** Ordinary indexing can reuse stale answers during the default five-minute cooldown. Even a failed build can exit `0` when analyzer data is available. Check `rustc_status`, `targets_failed` and `freshness` as in the quickstart.
+
+| Review question | Query in the Rayon checkout |
+|---|---|
+| Which of the two methods named `inject_broadcast` do I mean? | `parseltongue search_workspace_code_graph inject_broadcast` |
+| Who calls the one on `Registry`? | `parseltongue list_symbol_incoming_callers Registry::inject_broadcast` |
+| What else could change here? | `parseltongue inspect_symbol_full_context Registry::inject_broadcast` |
+| Which synchronization imports are active? | `parseltongue check_feature_cfg_gates --feature web_spin_lock` |
+
+The default Rayon build uses `std::sync`. With only `web_spin_lock` indexed, the feature query selects `wasm_sync`. When both configurations are indexed together, `feature_enabled_in_snapshot` is `null`. Read `features_indexed` to see which builds contributed.
 
 ## How it works
 
@@ -159,12 +183,12 @@ Run `parseltongue --help` for argument order and options. Workspace queries defa
 | `run_readonly_sql_query "SELECT ..."` | Read-only SQL in JSON or `--format tsv` (default limit: 50 rows). |
 | `show_agent_operating_guide [--install --repo .]` | Print the embedded agent SOP or install the repository skill. |
 
-Focused queries default to 20 rows (`--limit 0` for all). `inspect_symbol_full_context` defaults to 5 rows per section and 8,192 bytes. Exit codes are `0` for success, `1` for build or tool failure, `2` for invalid input, `3` for a missing resource, and `4` for database or I/O errors.
+Focused queries default to 20 rows (`--limit 0` for all). `inspect_symbol_full_context` defaults to 5 rows per section and 8,192 bytes. Exit codes are `0` for a completed query or index (including analyzer fallback), `1` for unrecovered build or tool failure, `2` for invalid input, `3` for a missing resource, and `4` for database or I/O errors.
 
 ## Evidence limits
 
 - **Build and freshness.** `rustc_thir` and `rustc_mir` describe the indexed build. A call edge tells you what the compiler resolved. Actual execution depends on runtime inputs. Check `freshness` before relying on a result. Failed builds can retain `prior-build` rows from the last successful build.
-- **Missing rows.** Under `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by optional features. Check `check_feature_cfg_gates --feature NAME` and the relevant build's compiler edges.
+- **Missing rows.** A misspelled function and a function with no matching guards can both return zero rows. Confirm the definition and inspect `hazard_scope`. Under `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by optional features. Check `check_feature_cfg_gates --feature NAME` and the relevant build's compiler edges.
 - **Macros and wrappers.** Macro-generated implementations can retain templates such as `impl Integer for $t`. Hazard analysis follows wrappers one call deep. Check `delegation_ambiguous` for generic or dynamic receivers.
 - **Paths.** At a branch join, a guard can appear as held if it is live on any incoming path. v2.1.7 reports specific guard-release facts. General questions such as whether a call succeeded on every path to a second call remain open.
 

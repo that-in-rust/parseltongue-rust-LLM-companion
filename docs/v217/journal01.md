@@ -169,3 +169,20 @@ Each function had the same six relation/target pairs in `v2_edges` after excludi
 **Correction to the backlog draft.** In `guard_flow.rs`, `analyze` skips bodies without guard-like types and `Block::push` stops parsing successors at `unwind`. A general path query needs collection across function bodies, labelled branches and explicit coverage for omitted edges. A normal call return can carry `Err`. The query also needs to connect the returned value to its check.
 
 **Proposal for discussion.** Start with one function and one build. Can a success reply be reached without a successful prerequisite? Return a source-linked path for a skipped, ignored or failed prerequisite. Distinguish a covered negative result from an unknown outcome when helpers, dispatch or missing evidence prevent a conclusion. The first acceptance case would require opposite answers for the two conditions above. Cross-function traversal, a full failure cleanup report and snapshot comparison remain open scope decisions.
+
+## 2026-12-30 — Testing the published CLI on Rayon
+
+**Question.** What decision would a Rust reviewer make differently after using the tool? Amul asked for a terminal test of the release on one repository. The README now leads with a lock-scope change and puts installation and reproduction ahead of the command reference.
+
+**Setup.** Used the published Linux x86-64 v2.1.7 binary, matching the SHA-256 digest on GitHub, with rustc 1.100.0 and a fresh [Rayon v1.11.0 checkout](https://github.com/rayon-rs/rayon/tree/7af20d7692d5decbcb4adcaa079cd607e3e50814). Exercised all 20 commands. The first index took 42.76 s, reuse took 0.237 s, and the first targeted guard query took 0.292 s. These are individual measurements from this VM.
+
+**Experiment.** Moved the closing brace ending the broadcast mutex scope below the notification loop in a disposable checkout. All 23 tests selected by `cargo test -p rayon-core --lib broadcast` passed on each version. The two internal callee responses were byte-identical. The guard query changed from released to held at line 487 after rebuilding. Restoring the source and rebuilding recovered the original result. This checks a review question about lock scope. The experiment measured neither contention nor a defect in upstream Rayon.
+
+**Friction observed.**
+
+- `main` led to demo code. `inject_broadcast` matched two methods. A qualified Rust name found the three direct callers of the registry method. Codebase Memory required its own qualified name to disambiguate the trace and showed two direct callers. Use compiler rows for exact calls.
+- The guard query returned 8,491 bytes for 15 entries. The README now shows how to extract the relevant entry and reject stale evidence.
+- During cooldown the old answer remained visible with `freshness: stale`. A deliberate type error caused all four targets to fail, yet indexing returned exit code 0 with `rustc_status: failed`. Both diagnostic sources identified E0308. The repaired build had zero error diagnostics.
+- The `web_spin_lock` query returned false for the default index, true for a separate feature-only index and null for both builds together. A package index with tests included nine successful targets.
+
+**Product proposal.** Prioritize a compact before/after answer for a selected call and make stale or unavailable evidence hard to mistake for a current result. Compare that workflow with the proposed execution-order checker before locking v2.1.8 scope.
