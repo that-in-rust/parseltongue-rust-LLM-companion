@@ -20,6 +20,8 @@ parseltongue check_function_mir_hazards Registry::inject_broadcast --kind guard
 
 Rust drops the guard when its scope ends. Parseltongue reads the compiler's mid-level intermediate representation (MIR) to show which calls run under that guard. In this review, the question becomes **should workers be notified while the mutex is held?** Measuring contention would take a runtime test.
 
+> **Known v2.1.7 bug.** In a second local experiment, we reacquired the same mutex and kept the new guard in `Some(...)`. The CLI still printed “lock proved released” while `try_lock()` returned `WouldBlock` immediately before notification. Check for reacquisition and moves into containers before relying on a release report, even on a fresh build.
+
 ## Install
 
 The [release binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.7) bundle [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) and rust-analyzer. Indexing requires `cargo`, `rustc`, and your project's build dependencies. Once indexed, you can query the snapshot offline.
@@ -188,7 +190,8 @@ Focused queries default to 20 rows (`--limit 0` for all). `inspect_symbol_full_c
 ## Evidence limits
 
 - **Build and freshness.** `rustc_thir` and `rustc_mir` describe the indexed build. A call edge tells you what the compiler resolved. Actual execution depends on runtime inputs. Check `freshness` before relying on a result. Failed builds can retain `prior-build` rows from the last successful build.
-- **Missing rows.** A misspelled function and a function with no matching guards can both return zero rows. Confirm the definition and inspect `hazard_scope`. Under `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by optional features. Check `check_feature_cfg_gates --feature NAME` and the relevant build's compiler edges.
+- **Symbol matching.** A misspelled function and a function with no matching guards can both return zero rows. A misspelled qualifier can also return references to other methods with the same short name. Confirm the definition, check each reference's `symbol_id` and inspect `hazard_scope`.
+- **Feature coverage.** Under `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by optional features. Check `check_feature_cfg_gates --feature NAME` and the relevant build's compiler edges.
 - **Macros and wrappers.** Macro-generated implementations can retain templates such as `impl Integer for $t`. Hazard analysis follows wrappers one call deep. Check `delegation_ambiguous` for generic or dynamic receivers.
 - **Paths.** At a branch join, a guard can appear as held if it is live on any incoming path. v2.1.7 reports specific guard-release facts. General questions such as whether a call succeeded on every path to a second call remain open.
 

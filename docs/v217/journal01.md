@@ -186,3 +186,15 @@ Each function had the same six relation/target pairs in `v2_edges` after excludi
 - The `web_spin_lock` query returned false for the default index, true for a separate feature-only index and null for both builds together. A package index with tests included nine successful targets.
 
 **Product proposal.** Prioritize a compact before/after answer for a selected call and make stale or unavailable evidence hard to mistake for a current result. Compare that workflow with the proposed execution-order checker before locking v2.1.8 scope.
+
+## 2026-12-30 — Release assessment and two reproducible defects
+
+Amul asked which bugs we found and what to prioritize. After the initial 58 CLI invocations, I checked two more cases with the published Linux v2.1.7 binary on the same Rayon checkout.
+
+**Guard ownership.** Immediately after the original broadcast guard went out of scope, I reacquired the same mutex before the notification loop. I compared `let _hold = self.broadcasts.lock().unwrap();` with `let _hold = Some(self.broadcasts.lock().unwrap());`. In both versions, `broadcast::test::broadcast_pool` passed and `try_lock()` returned `WouldBlock` immediately before each of seven notifications. A fresh rebuild succeeded for all four targets in each case. At line 490 the CLI reported held for the direct guard and “lock proved released” for the wrapped guard. I restored the disposable source and rebuilt, recovering the original line 487 result.
+
+The guard analysis remembers an earlier release and tracks recognized guard places. Moving a guard into an option can remove the last tracked place while the option still owns it. Start with this pair as a regression test. Require held or an explicit unknown when ownership escapes tracking. Check both the stored relation and the summary.
+
+**Symbol identity.** `Imaginary::inject_broadcast` resolved to zero definitions. The reference command returned two definitions and five uses across `Registry` and `ScopeBase`. Incoming callers reported zero resolved calls and five unresolved sites. A qualified miss should produce a reason and keep possible alternatives out of the requested symbol's rows.
+
+**Proposal, pending scope approval.** Fix both defects, give scripts a current-build requirement, and distinguish missing, ambiguous and uncovered queries from a valid empty answer. Then compare one call before and after an edit under the same build. Keep the single-function execution-order experiment next. Its negative answers need the same safeguards.
