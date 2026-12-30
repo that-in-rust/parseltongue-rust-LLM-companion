@@ -198,3 +198,15 @@ The guard analysis remembers an earlier release and tracks recognized guard plac
 **Symbol identity.** `Imaginary::inject_broadcast` resolved to zero definitions. The reference command returned two definitions and five uses across `Registry` and `ScopeBase`. Incoming callers reported zero resolved calls and five unresolved sites. A qualified miss should produce a reason and keep possible alternatives out of the requested symbol's rows.
 
 **Proposal, pending scope approval.** Fix both defects, give scripts a current-build requirement, and distinguish missing, ambiguous and uncovered queries from a valid empty answer. Then compare one call before and after an edit under the same build. Keep the single-function execution-order experiment next. Its negative answers need the same safeguards.
+
+## 2026-12-30 — When would a Rust developer switch tools?
+
+Amul asked for three draw.io journeys through the same review using Shreyas Doshi’s product lens. The question in each was whether the wake-up moved inside the mutex scope. The delivered diagrams cover text search and Git, Codebase Memory, and Parseltongue. The last includes all 20 commands verified against the Linux release help.
+
+| Starting situation | What the tool contributes | Work left for the reviewer |
+|---|---|---|
+| The small diff is open in the editor | Search finds nine lines containing `inject_broadcast` in `rayon-core/src`. The brace shows where the guard drops. | Identify the right method, follow the scope and check ownership. |
+| The module is unfamiliar | Codebase Memory finds two methods and traces the Registry method to worker notification. | Inspect the brace and cross-check callers. This trace showed two direct callers and missed the ScopeBase call on line 662. |
+| An agent has refactored the code | Parseltongue finds all three direct callers in this build and exposes the change at line 487 even as the internal calls and test outcomes stay the same. | Rebuild, validate freshness, compare two outputs and check for lost guard ownership. Decide whether to accept the longer critical section. |
+
+**Product judgment.** Reading the diff is likely cheaper on this one small edit. The opportunity is a repeated review after agent edits, when the developer may have no reason to search for a lock change. A focused report could bring the changed call and evidence to them. Fix false claims first. Measure time to a correct review decision and missed changes on repeated reviews before claiming a time saving. The Rayon experiment established a detectable change, and review speed remains unmeasured.
