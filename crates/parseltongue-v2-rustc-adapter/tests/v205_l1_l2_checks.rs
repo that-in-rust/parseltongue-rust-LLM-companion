@@ -168,6 +168,8 @@ fn test_build_guidance_example_queries() {
     assert!(joined.contains("v2_trait_impls"));
     assert!(joined.contains("v2_mir_control_flow"));
     assert!(joined.contains("v2_diagnostics"));
+    assert!(joined.contains("parseltongue run_readonly_sql_query"));
+    assert!(!joined.contains("parseltongue sql "));
     assert!(joined.contains("v2_call_edges"));
 }
 
