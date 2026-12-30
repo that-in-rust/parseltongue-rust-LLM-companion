@@ -8,12 +8,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-const FOUR_WORD_COMMANDS: [&str; 20] = [
+const FOUR_WORD_COMMANDS: [&str; 23] = [
     "index_workspace_code_graph",
     "rebuild_workspace_code_graph",
     "manage_workspace_index_config",
     "show_workspace_architecture_map",
     "search_workspace_code_graph",
+    "search_workspace_source_text",
+    "show_symbol_source_snippet",
+    "show_session_query_history",
     "trace_workspace_call_path",
     "run_codebase_memory_tool",
     "find_symbol_exact_definition",
@@ -100,8 +103,8 @@ fn req_rust_282_1_version_help_and_rejected_legacy_commands() {
     assert!(ver.status.success());
     let ver_str = String::from_utf8_lossy(&ver.stdout);
     assert!(
-        ver_str.contains("2.1.7"),
-        "expected version 2.1.7, got: {ver_str}"
+        ver_str.contains(env!("CARGO_PKG_VERSION")),
+        "expected the workspace version, got: {ver_str}"
     );
 
     let help = Command::new(bin()).arg("--help").output().unwrap();

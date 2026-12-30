@@ -97,6 +97,23 @@ When the check prints `true`, repeat the guard query. The entry for line 487 now
 
 </details>
 
+## Source search and query history (v2.1.8-dev)
+
+These commands require a [build from source](#build-from-source). In the indexed Rayon checkout, start with the expression from the assertion.
+
+```sh
+export PARSELTONGUE_SESSION=rayon-review
+parseltongue search_workspace_source_text 'injected_jobs.len()' --callers --strict
+parseltongue show_symbol_source_snippet inject_broadcast
+parseltongue show_session_query_history --session rayon-review
+```
+
+The first query found lines 466 and 481 in one method and three compiler-resolved callers. The second offers two methods with the same short name. Pass the first query's `matches[0].qualified_name` to go directly to the right one. Each `next_questions[].argv` can run as a Parseltongue argument list. Use `--no-hints` to suppress suggestions.
+
+Use `--strict` on index, rebuild, focused queries, inspect, text search and snippets. A stale or failed build exits 1. A missing snapshot exits 3 with an indexing suggestion. Check `caller_status` for ambiguity and `empty_reason` for a missing symbol. This build also tracks a guard moved into `Some` and subsequently moved again.
+
+By default, workspace queries and builds append a JSON line with UTC time, session, command, arguments, duration, exit status, outcome and available counts and freshness to `.parseltongue/logs/parseltongue-logYYYYMMDDHHSS.log`. Set `PARSELTONGUE_LOG=0` to skip logging. History shows the latest 20 events in chronological order by default.
+
 ## Agent setup
 
 Run this from your Cargo workspace to install the guide at `.agents/skills/parseltongue-rust-navigation/SKILL.md`.
@@ -159,6 +176,8 @@ Run `parseltongue --help` for argument order and options. Workspace queries defa
 |---|---|
 | `show_workspace_architecture_map [ARGS...]` | High-level workspace architecture summary via CBM. |
 | `search_workspace_code_graph PATTERN [ARGS...]` | Search symbols, files, and graph nodes via CBM. |
+| `search_workspace_source_text TEXT [--regex] [--file-pattern P] [--callers]` | Find expressions and comments with source locations. Optionally resolve Rust callers in a current build (v2.1.8-dev). |
+| `show_symbol_source_snippet QUALIFIED_NAME [--start-line N] [--max-lines N]` | Read a matched symbol or choose between matching short names (v2.1.8-dev). |
 | `trace_workspace_call_path FUNCTION_NAME [ARGS...]` | Trace inbound/outbound call paths via CBM. |
 | `run_codebase_memory_tool <TOOL> [ARGS...]` | Pass-through to any CBM CLI tool with automatic `--project` injection. |
 
@@ -184,13 +203,14 @@ Run `parseltongue --help` for argument order and options. Workspace queries defa
 | `show_duckdb_graph_schema [--json]` | Print the 6 DuckDB tables, 3 views, columns, and enum values. |
 | `run_readonly_sql_query "SELECT ..."` | Read-only SQL in JSON or `--format tsv` (default limit: 50 rows). |
 | `show_agent_operating_guide [--install --repo .]` | Print the embedded agent SOP or install the repository skill. |
+| `show_session_query_history [--session ID] [--limit N]` | Read recent local queries and outcomes (v2.1.8-dev). |
 
 Focused queries default to 20 rows (`--limit 0` for all). `inspect_symbol_full_context` defaults to 5 rows per section and 8,192 bytes. Exit codes are `0` for a completed query or index (including analyzer fallback), `1` for unrecovered build or tool failure, `2` for invalid input, `3` for a missing resource, and `4` for database or I/O errors.
 
 ## Evidence limits
 
 - **Build and freshness.** `rustc_thir` and `rustc_mir` describe the indexed build. A call edge tells you what the compiler resolved. Actual execution depends on runtime inputs. Check `freshness` before relying on a result. Failed builds can retain `prior-build` rows from the last successful build.
-- **Symbol matching.** A misspelled function and a function with no matching guards can both return zero rows. A misspelled qualifier can also return references to other methods with the same short name. Confirm the definition, check each reference's `symbol_id` and inspect `hazard_scope`.
+- **Symbol matching in v2.1.7.** A misspelled function and a function with no matching guards can both return zero rows. A misspelled qualifier can also return references to other methods with the same short name. Confirm the definition, check each reference's `symbol_id` and inspect `hazard_scope`.
 - **Feature coverage.** Under `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by optional features. Check `check_feature_cfg_gates --feature NAME` and the relevant build's compiler edges.
 - **Macros and wrappers.** Macro-generated implementations can retain templates such as `impl Integer for $t`. Hazard analysis follows wrappers one call deep. Check `delegation_ambiguous` for generic or dynamic receivers.
 - **Paths.** At a branch join, a guard can appear as held if it is live on any incoming path. v2.1.7 reports specific guard-release facts. General questions such as whether a call succeeded on every path to a second call remain open.

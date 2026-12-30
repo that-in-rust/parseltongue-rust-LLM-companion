@@ -180,6 +180,7 @@ pub fn inject_cbm_project_arg(tool: &str, args: &[String], project: &str) -> Vec
 
 /// Resolve the workspace's persisted CBM project name from `.parseltongue/graph.duckdb`.
 pub fn resolve_workspace_cbm_project(workspace_root: &Path) -> Result<String, String> {
+    super::workspace_query_event_log::record_query_workspace_path(workspace_root);
     let db_path = workspace_root.join(".parseltongue").join("graph.duckdb");
     if !db_path.exists() {
         return Err(format!(

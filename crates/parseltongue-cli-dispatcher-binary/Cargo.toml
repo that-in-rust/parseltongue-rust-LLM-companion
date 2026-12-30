@@ -13,6 +13,7 @@ name = "parseltongue"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 parseltongue-core-row-types = { path = "../parseltongue-core-row-types" }
 parseltongue-table-store-traits = { path = "../parseltongue-table-store-traits" }
 parseltongue-v2-rustc-adapter = { path = "../parseltongue-v2-rustc-adapter" }

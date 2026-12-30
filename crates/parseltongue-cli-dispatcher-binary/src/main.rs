@@ -6,6 +6,8 @@
 )]
 
 mod cbm_bridge;
+mod workspace_query_event_log;
+mod workspace_source_query_navigation;
 
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, DEFAULT_INDEX_COOLDOWN_SECS, EvidenceProvenanceKind,
@@ -50,6 +52,7 @@ const DEFAULT_SQL_ROW_LIMIT: usize = 50;
 /// Serialize a response verbatim. Guidance (`agent_sop`, `sop_reminder`, `example_queries`)
 /// is attached only by `attach_cli_guidance` under the quiet hints policy (`REQ-RUST-253.1` D).
 fn write_json_response(response: Value) {
+    workspace_query_event_log::record_query_response_fields(&response);
     let _ = writeln!(io::stdout(), "{response}");
 }
 
@@ -131,7 +134,7 @@ fn usage_text() -> String {
 
 Usage (explicit four-word commands):
   parseltongue index_workspace_code_graph [WORKSPACE] [--features F1,F2] [--all-features] [--package PKG]
-                                          [--tests | --no-tests | --all-targets] [--cooldown-secs 300] [--force] [--no-hints]
+                                          [--tests | --no-tests | --all-targets] [--cooldown-secs 300] [--force] [--no-hints] [--strict]
       Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <WORKSPACE>/.parseltongue/graph.duckdb
       --tests        also index lib-test and integration-test targets (default for a single-package
                      workspace or when --package is given; multi-crate workspaces default to --no-tests)
@@ -146,7 +149,11 @@ Wide-map queries (Codebase Memory, auto-linked to workspace snapshot):
   parseltongue show_workspace_architecture_map [WORKSPACE] [--aspects A,B] [--path PREFIX] [--format tree|json]
       High-level workspace architecture summary via Codebase Memory
   parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]
-      Search workspace symbols and code graph via Codebase Memory
+      Find symbols by name pattern. For expressions and error messages, use source text search.
+  parseltongue search_workspace_source_text <TEXT> [WORKSPACE] [--regex] [--file-pattern P] [--limit N] [--callers] [--strict]
+      Search literal code and comments. --callers checks a unique Rust match against the current build.
+  parseltongue show_symbol_source_snippet <QUALIFIED_NAME> [WORKSPACE] [--start-line N] [--max-lines N] [--strict]
+      Read a search result using its qualified_name. Follow next_questions[].argv or use --no-hints.
   parseltongue trace_workspace_call_path <FUNCTION_NAME> [WORKSPACE] [--direction inbound|outbound|both] [--depth N] [--mode calls|data_flow] [--format tree|json]
       Trace multi-hop call or data-flow paths via Codebase Memory
   parseltongue run_codebase_memory_tool <TOOL> [ARGS...]
@@ -155,6 +162,8 @@ Wide-map queries (Codebase Memory, auto-linked to workspace snapshot):
 Focused compiler-grounded queries (one section each, JSON with {{total, returned, truncated}}; --limit default {focused_limit}, 0 = unbounded):
 {focused_verbs}
 Summary card, SQL, schema, and agent guide:
+  parseltongue show_session_query_history [WORKSPACE] [--session ID] [--limit N]
+      Read recent local queries from .parseltongue/logs/. Set PARSELTONGUE_SESSION to group commands or PARSELTONGUE_LOG=0 to disable.
   parseltongue inspect_symbol_full_context <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag,outline] [--limit N]
                                            [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]
       Compact context card: --limit per section (default 5, 0 = unbounded), --max-bytes (default 8192),
@@ -171,6 +180,7 @@ Flags:
   --help, -h       Show this help
   --version, -V    Show Parseltongue and companion tool versions
   --licenses       Show third-party license attributions
+  --strict         Require current compiler evidence (exit 1 for stale or failed builds, 3 for a missing snapshot)
   --hints          Always attach sop_reminder / example_queries / agent_sop to a query response
   --no-hints       Never attach guidance (same as PARSELTONGUE_HINTS=0)
 
@@ -199,6 +209,21 @@ fn version_text() -> String {
 
 fn default_db_path(dir: &Path) -> PathBuf {
     dir.join(".parseltongue").join("graph.duckdb")
+}
+
+fn report_missing_strict_snapshot(dir: &Path, hints: bool) -> ExitCode {
+    let mut response = json!({
+        "freshness": "unavailable",
+        "empty_reason": "snapshot_not_found"
+    });
+    if hints {
+        response["next_questions"] = json!([{
+            "question": "Can I index this workspace?",
+            "argv": ["index_workspace_code_graph", dir, "--strict"]
+        }]);
+    }
+    write_json_response(response);
+    ExitCode::from(3)
 }
 
 fn isolated_cargo_target_dir(workspace_root: &Path) -> PathBuf {
@@ -330,6 +355,7 @@ fn compute_live_freshness_label(dir: &Path, db_path: &Path) -> &'static str {
 }
 
 struct ParsedIndexArgs {
+    strict: bool,
     dir: PathBuf,
     features: Vec<String>,
     all_features: bool,
@@ -366,6 +392,7 @@ fn resolve_include_tests_default(
 }
 
 fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexArgs, String> {
+    let mut strict = false;
     let mut dir: Option<PathBuf> = None;
     let mut features: Vec<String> = Vec::new();
     let mut all_features = false;
@@ -378,6 +405,10 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
             "--tests" => {
                 target_selection.tests = true;
                 i += 1;
@@ -458,6 +489,7 @@ fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexA
         return Err("--no-tests cannot be combined with --tests or --all-targets".to_string());
     }
     Ok(ParsedIndexArgs {
+        strict,
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         features,
         all_features,
@@ -529,6 +561,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         }
     };
     let workspace_root = parsed.dir;
+    workspace_query_event_log::record_query_workspace_path(&workspace_root);
     let features = parsed.features;
     let all_features = parsed.all_features;
     let packages = parsed.packages;
@@ -729,8 +762,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 None,
                 inactive.first().map(String::as_str),
             );
-            write_json_response(payload);
-            return ExitCode::SUCCESS;
+            return emit_index_build_result(payload, parsed.strict);
         }
     }
 
@@ -1124,10 +1156,19 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         None,
         inactive_code_files.first().map(String::as_str),
     );
-    write_json_response(payload);
-
+    let status = emit_index_build_result(payload, parsed.strict);
     if targets_succeeded == 0 && targets_ra_overlay == 0 {
         ExitCode::from(1)
+    } else {
+        status
+    }
+}
+
+fn emit_index_build_result(payload: Value, strict: bool) -> ExitCode {
+    let current = payload["freshness"] == "current" && payload["rustc_status"] == "ok";
+    write_json_response(payload);
+    if strict && !current {
+        ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
@@ -1220,7 +1261,12 @@ fn fit_final_inspect_response(payload: &mut Value) {
         return;
     }
     if let Some(obj) = payload.as_object_mut() {
-        for key in ["example_queries", "agent_sop", "sop_reminder"] {
+        for key in [
+            "example_queries",
+            "agent_sop",
+            "sop_reminder",
+            "next_questions",
+        ] {
             obj.remove(key);
         }
     }
@@ -1417,6 +1463,7 @@ fn focused_verbs_usage_block() -> String {
 }
 
 struct ParsedFocusedQuery {
+    strict: bool,
     query: Option<String>,
     dir: PathBuf,
     opts: V2QueryOptions,
@@ -1427,6 +1474,7 @@ fn parse_focused_verb_args(
     spec: &FocusedVerbSpec,
     args: &[String],
 ) -> Result<ParsedFocusedQuery, String> {
+    let mut strict = false;
     let mut opts = V2QueryOptions::default();
     let mut explicit_limit = None;
     let mut hint_flags = HintFlags::default();
@@ -1435,6 +1483,11 @@ fn parse_focused_verb_args(
     while i < args.len() {
         let arg = args[i].as_str();
         if hint_flags.consume(arg) {
+            i += 1;
+            continue;
+        }
+        if arg == "--strict" {
+            strict = true;
             i += 1;
             continue;
         }
@@ -1505,6 +1558,7 @@ fn parse_focused_verb_args(
     let dir = PathBuf::from(dir.unwrap_or("."));
     normalize_workspace_file_filter(&mut opts, &dir);
     Ok(ParsedFocusedQuery {
+        strict,
         query: query.map(str::to_string),
         dir,
         opts,
@@ -1589,7 +1643,11 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
         }
     };
     let dir = parsed.dir.as_path();
+    workspace_query_event_log::record_query_workspace_path(dir);
     let db_path = default_db_path(dir);
+    if parsed.strict && !db_path.exists() {
+        return report_missing_strict_snapshot(dir, parsed.hints != HintsMode::Never);
+    }
     let opts = &parsed.opts;
     let query = parsed.query.as_deref();
     let symbol = query.unwrap_or_default();
@@ -1604,7 +1662,7 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
         FocusedVerb::Refs => execute_symbol_refs(&db_path, dir, symbol, opts),
         FocusedVerb::Outline => execute_file_outline(&db_path, dir, symbol, opts),
     };
-    let payload = match result {
+    let mut payload = match result {
         Ok(payload) => payload,
         Err(err) => return report_query_error(&err),
     };
@@ -1617,13 +1675,27 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
             ),
         });
     }
+    let status = verify_query_build_status(&mut payload, dir, &db_path, parsed.strict);
     let result_is_empty = focused_response_is_empty(spec.verb, &payload);
+    if should_emit_query_guidance(parsed.hints, result_is_empty)
+        && let Some(name) = query
+        && payload["empty_reason"] == "symbol_not_found"
+    {
+        let short = name.rsplit("::").next().unwrap_or(name);
+        payload["next_questions"] = json!([{
+            "question": "Which definitions share this short name?",
+            "argv": ["find_symbol_exact_definition", short, dir],
+        }, {
+            "question": "Does this name occur in source or comments?",
+            "argv": ["search_workspace_source_text", short, dir],
+        }]);
+    }
     let (symbol_hint, file_hint) = match query {
         Some(q) if is_file_like_query(q) => (None, Some(q)),
         Some(q) => (Some(q), opts.file_filter.as_deref()),
         None => (None, None),
     };
-    emit_query_response(
+    let _ = emit_query_response(
         payload,
         dir,
         &db_path,
@@ -1631,7 +1703,19 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
         result_is_empty,
         symbol_hint,
         file_hint,
-    )
+    );
+    status
+}
+
+fn verify_query_build_status(payload: &mut Value, dir: &Path, db: &Path, strict: bool) -> ExitCode {
+    if strict {
+        let freshness = compute_live_freshness_label(dir, db);
+        payload["freshness"] = json!(freshness);
+        if freshness != "current" {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn parse_inspect_sections(csv: &str) -> Result<Vec<String>, String> {
@@ -1661,6 +1745,7 @@ fn parse_inspect_sections(csv: &str) -> Result<Vec<String>, String> {
 const INSPECT_USAGE: &str = "parseltongue inspect_symbol_full_context <SYMBOL_OR_FILE> [--file PATH] [--sections CSV] [--limit N] [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]";
 
 fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
+    let mut strict = false;
     let mut opts = V2QueryOptions::default();
     let mut explicit_limit = None;
     let mut hint_flags = HintFlags::default();
@@ -1674,6 +1759,7 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
             continue;
         }
         match arg {
+            "--strict" => strict = true,
             "--workspace-only" => workspace_only_flag = true,
             "--include-deps" => opts.include_deps = true,
             "--full" => opts.full = true,
@@ -1715,6 +1801,7 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
     };
     normalize_workspace_file_filter(&mut opts, Path::new(dir));
     Ok(ParsedFocusedQuery {
+        strict,
         query: Some(query.to_string()),
         dir: PathBuf::from(dir),
         opts,
@@ -1731,15 +1818,24 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
         }
     };
     let dir = parsed.dir.as_path();
+    workspace_query_event_log::record_query_workspace_path(dir);
     let db_path = default_db_path(dir);
+    if parsed.strict && !db_path.exists() {
+        return report_missing_strict_snapshot(dir, parsed.hints != HintsMode::Never);
+    }
     let query = parsed.query.as_deref().unwrap_or_default();
     match execute_unified_symbol_inspect_with_options(&db_path, dir, query, &parsed.opts) {
         // The adapter emits {} when even the budget marker would exceed the cap.
         Ok(card) if card.as_object().is_some_and(|obj| obj.is_empty()) => {
             write_json_response(card);
-            ExitCode::SUCCESS
+            if parsed.strict && compute_live_freshness_label(dir, &db_path) != "current" {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
-        Ok(card) => {
+        Ok(mut card) => {
+            let status = verify_query_build_status(&mut card, dir, &db_path, parsed.strict);
             let result_is_empty = !INSPECT_SECTION_KEYS
                 .iter()
                 .any(|key| card.get(*key).is_some_and(json_contains_any_rows));
@@ -1748,7 +1844,7 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
             } else {
                 (Some(query), parsed.opts.file_filter.as_deref())
             };
-            emit_query_response(
+            let _ = emit_query_response(
                 card,
                 dir,
                 &db_path,
@@ -1756,7 +1852,8 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
                 result_is_empty,
                 symbol_hint,
                 file_hint,
-            )
+            );
+            status
         }
         Err(err) => report_query_error(&err),
     }
@@ -1801,6 +1898,7 @@ fn run_schema_command(args: &[String]) -> ExitCode {
         }
     };
     let dir = PathBuf::from(dir.unwrap_or("."));
+    workspace_query_event_log::record_query_workspace_path(&dir);
     let db_path = default_db_path(&dir);
     if json_mode {
         return match inspect_database_schema_json(&db_path) {
@@ -1974,6 +2072,7 @@ fn run_sql_command(args: &[String]) -> ExitCode {
         }
     };
     let dir = parsed.dir.as_path();
+    workspace_query_event_log::record_query_workspace_path(dir);
     let db_path = default_db_path(dir);
     let mut payload = match execute_readonly_sql_json_bounded(
         &db_path,
@@ -1996,6 +2095,7 @@ fn run_sql_command(args: &[String]) -> ExitCode {
             None,
         ),
         SqlOutputFormat::Tsv => {
+            workspace_query_event_log::record_query_response_fields(&payload);
             let _ = write!(io::stdout(), "{}", render_sql_tsv(&payload));
             // TSV stdout stays pure data; envelope facts and guidance go to stderr.
             if payload["truncated"].as_bool() == Some(true) {
@@ -2226,6 +2326,9 @@ fn dispatch(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "show_agent_operating_guide" => run_sop_command(&args[1..]),
+        "show_session_query_history" => {
+            workspace_query_event_log::show_session_query_history(&args[1..])
+        }
         "index_workspace_code_graph" => run_index_command(&args[1..], false),
         "rebuild_workspace_code_graph" => run_index_command(&args[1..], true),
         "manage_workspace_index_config" => run_config_command(&args[1..]),
@@ -2233,6 +2336,9 @@ fn dispatch(args: &[String]) -> ExitCode {
             cbm_bridge::run_show_workspace_architecture_map(&args[1..])
         }
         "search_workspace_code_graph" => cbm_bridge::run_search_workspace_code_graph(&args[1..]),
+        workspace_source_query_navigation::SEARCH | workspace_source_query_navigation::SNIPPET => {
+            workspace_source_query_navigation::run_source_navigation_command(cmd, &args[1..])
+        }
         "trace_workspace_call_path" => cbm_bridge::run_trace_workspace_call_path(&args[1..]),
         "run_codebase_memory_tool" => cbm_bridge::run_codebase_memory_tool(&args[1..]),
         "inspect_symbol_full_context" => run_inspect_command(&args[1..]),
@@ -2254,7 +2360,9 @@ fn dispatch(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let started = std::time::Instant::now();
     let status = dispatch(&args);
+    workspace_query_event_log::append_query_log_event(&args, status, started.elapsed());
     let mut stderr = io::stderr().lock();
     let _ = writeln!(
         stderr,

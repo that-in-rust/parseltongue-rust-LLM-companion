@@ -177,9 +177,20 @@ fn test_skill_install_matches_embedded_sop() {
         "installed SKILL.md must contain full SOP.md body"
     );
     assert!(
-        !installed.contains("parseltongue find_symbol_exact_definition"),
+        !installed.contains("parseltongue lookup "),
         "installed SKILL.md must not contain legacy lookup command"
     );
+    for command in [
+        "find_symbol_exact_definition",
+        "search_workspace_source_text",
+        "show_symbol_source_snippet",
+        "show_session_query_history",
+    ] {
+        assert!(
+            installed.contains(&format!("parseltongue {command} ")),
+            "missing {command}"
+        );
+    }
 
     let repo_skill = std::fs::read_to_string(
         repo_root().join(".agents/skills/parseltongue-rust-navigation/SKILL.md"),

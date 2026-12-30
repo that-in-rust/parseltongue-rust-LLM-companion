@@ -86,6 +86,18 @@ pub fn immediate_transfer(m: &Mutex<u8>) {
     take(g);
     probe(22);
 }
+pub fn reacquire(m: &Mutex<u8>, flag: bool) {
+    drop(m.lock().unwrap());
+    let wrapped = Some(m.lock().unwrap());
+    probe(23);
+    let moved = wrapped;
+    probe(24);
+    drop(moved);
+    probe(25);
+    let maybe = if flag { Some(m.lock().unwrap()) } else { None };
+    probe(26);
+    drop(maybe);
+}
 pub fn tuples(m: &Mutex<u8>, value: Result<(), ()>) -> Result<(), ()> {
     let _guard = m.lock().unwrap();
     value?;
@@ -148,6 +160,32 @@ fn check_probes(cases: &[(usize, &[&str])]) {
             .collect();
         assert_eq!(guards, *expected, "probe({id})");
     }
+}
+
+#[test]
+fn test_preserve_wrapped_guard_ownership() {
+    check_probes(&[
+        (23, &["MutexGuard"]),
+        (24, &["MutexGuard"]),
+        (25, &[]),
+        (26, &["MutexGuard"]),
+    ]);
+    let released: Vec<_> = rows()
+        .iter()
+        .filter(|row| {
+            row.owner == "reacquire"
+                && row.target == "probe"
+                && row.relation == Kind::NegativeGuardReleasedBeforeCall
+        })
+        .map(|row| {
+            SOURCE
+                .lines()
+                .nth(row.span.line_columns[0] as usize - 1)
+                .unwrap()
+                .trim()
+        })
+        .collect();
+    assert_eq!(released, ["probe(25);"]);
 }
 
 #[test]

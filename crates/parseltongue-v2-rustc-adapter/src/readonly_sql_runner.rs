@@ -3065,6 +3065,9 @@ pub fn execute_symbol_defs(
     let mut definitions = truncate_to_json(selected, opts.limit, |d| Value::Object(d.clone()));
     attach_source_feature_gates(workspace_root, &mut definitions, "def_file", "def_line");
     let mut out = Map::new();
+    if total == 0 {
+        out.insert("empty_reason".into(), json!("symbol_not_found"));
+    }
     out.insert("query".into(), json!(trimmed));
     if let Some(fs) = file_scope_json(&scope, opts) {
         out.insert("file_scope".into(), fs);
@@ -3159,6 +3162,14 @@ pub fn execute_symbol_callers(
     out.insert("returned".into(), json!(incoming.len()));
     out.insert("truncated".into(), json!(incoming.len() < total));
     out.insert("incoming".into(), Value::Array(incoming));
+    if total == 0 && unresolved_total == 0 {
+        let reason = if scope.selected.is_empty() {
+            "symbol_not_found"
+        } else {
+            "no_indexed_callers"
+        };
+        out.insert("empty_reason".into(), json!(reason));
+    }
     out.insert("unresolved_reference_total".into(), json!(unresolved_total));
     out.insert(
         "unresolved_reference_sites".into(),
@@ -4127,11 +4138,13 @@ pub fn execute_symbol_hazards(
     let visible = resolve_visible_hazard_buckets(opts)?;
     let conn = open_readonly_connection(db_path)?;
     let trimmed = query.trim();
+    let mut missing_symbol = false;
     let (rows, hazard_scope, delegated_from, ambiguous) = if is_file_like_query(trimmed) {
         collect_hazard_rows_with_delegation(&conn, trimmed, None, &[], opts)
     } else {
         let scope = resolve_symbol_scope(&conn, trimmed, opts, true);
         let spans = query_matched_impl_spans(&conn, trimmed, opts);
+        missing_symbol = scope.selected.is_empty() && spans.is_empty();
         collect_hazard_rows_with_delegation(&conn, trimmed, Some(&scope), &spans, opts)
     };
     let aggregate = aggregate_hazard_rows(&rows, &visible, opts.full);
@@ -4156,6 +4169,14 @@ pub fn execute_symbol_hazards(
     let mut out = Map::new();
     out.insert("query".into(), json!(trimmed));
     out.insert("hazard_scope".into(), json!(hazard_scope));
+    if total == 0 && aggregate.total_rows == 0 {
+        let reason = if missing_symbol {
+            "symbol_not_found"
+        } else {
+            "no_indexed_hazards"
+        };
+        out.insert("empty_reason".into(), json!(reason));
+    }
     if ambiguous {
         out.insert("delegation_ambiguous".into(), json!(true));
     }
@@ -4682,8 +4703,7 @@ fn query_reference_rows(
         // definition row at all are kept only when nothing was excluded
         let path = split_item_path_segments(id);
         !scope.excluded_paths.contains(&path)
-            && (scope.selected.is_empty()
-                || match_query_segments(&path, &scope.query_segments).is_some())
+            && match_query_segments(&path, &scope.query_segments) == Some(ItemPathMatch::Direct)
             && scope.file_scope_mode != Some("definition")
     });
     if scope.file_scope_mode == Some("edge_location")
@@ -4719,6 +4739,14 @@ pub fn execute_symbol_refs(
         json!(scope.dependency_collisions),
     );
     out.insert("references".into(), Value::Array(references));
+    if total == 0 {
+        let reason = if scope.selected.is_empty() {
+            "symbol_not_found"
+        } else {
+            "no_indexed_references"
+        };
+        out.insert("empty_reason".into(), json!(reason));
+    }
     append_symbol_coverage(&mut out, &snapshot_metadata_from_connection(&conn)?);
     Ok(Value::Object(out))
 }

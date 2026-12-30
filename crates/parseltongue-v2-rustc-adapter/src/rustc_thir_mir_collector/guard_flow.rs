@@ -42,12 +42,19 @@ impl<'a> State<'a> {
         // rustc can print "drop(copy _2)" for a non-Copy guard after
         // elaborating drops. Both by-value forms transfer ownership. A
         // borrowed operand has a distinct place and never enters live.
+        // MIR constructs Some as an aggregate, without a call terminator.
+        // Carry the acquired type through the wrapper and subsequent moves.
+        // A declared Option<Guard> alone could be None.
+        let mut transferred = None;
         for operand in rhs.split("move ").skip(1).chain(rhs.split("copy ").skip(1)) {
-            self.live.retain(|place, _| {
+            self.live.retain(|place, ty| {
                 let moved = operand
                     .strip_prefix(*place)
                     .is_some_and(|tail| tail.is_empty() || tail.starts_with([',', ';', ')', ' ']));
                 self.released |= moved && explicit_drop;
+                if moved && callee.is_none() {
+                    transferred = Some(*ty);
+                }
                 !moved
             });
         }
@@ -57,11 +64,13 @@ impl<'a> State<'a> {
                 callee,
                 types: self.live.values().copied().collect(),
             });
+        self.live.remove(dest);
         if let Some(ty) = locals
             .get(dest)
             .map(String::as_str)
             .filter(|ty| is_guard_type_name(ty))
             .or_else(|| projected_guard_type(dest))
+            .or(transferred)
         {
             self.live.insert(dest, ty);
         }

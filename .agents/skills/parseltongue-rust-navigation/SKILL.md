@@ -3,7 +3,7 @@ name: parseltongue-rust-navigation
 description: Use Parseltongue v2 with rustc THIR/MIR, rust-analyzer, and Codebase Memory to investigate Rust callers, trait impls, feature-gated modules, and Level-2 MIR hazards.
 ---
 
-# Parseltongue v2.1.7 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
+# Parseltongue v2.1.8-dev — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
 
 Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact workflow to locate the root cause fast, edit accurately, and verify with targeted tests. Install this SOP as an agent skill anytime with `parseltongue show_agent_operating_guide --install [--repo | --global]`.
 
@@ -24,7 +24,11 @@ Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact wor
 
 **Boundary rule:** CBM data lives in CBM's own store, linked via the parsed `cbm_project_name` persisted in `v2_index_metadata`. Query CBM's wide map with `show_workspace_architecture_map`, `search_workspace_code_graph`, `trace_workspace_call_path`, or `run_codebase_memory_tool` (all auto-inject `--project`). Query DuckDB compiler facts with the focused four-word commands, `inspect_symbol_full_context`, or `run_readonly_sql_query`.
 Use `parseltongue show_duckdb_graph_schema --json .` for tables, views, columns, and enum values. The text card summarizes tables.
-**Hybrid rule:** Parseltongue **augments** literal `grep` / `ripgrep` rather than replacing it — use `grep` for exact literal strings/error messages, use CBM wide-map commands for architecture/fuzzy search, and use Parseltongue compiler commands for compiler-resolved calls, trait dispatch, inherited default methods, macro-expanded impls, `#[cfg]` feature shards, and Level-2 MIR hazards (`Drop`, held and proved-released `MutexGuard`, `?`, `dyn` vtables, panics).
+**Start with what you have.** For a symbol name, try `search_workspace_code_graph`. For an assertion or error string, try `parseltongue search_workspace_source_text 'injected_jobs.len()' --callers --strict`. Use `--regex` for a regular expression. Read `matches[].qualified_name` with `show_symbol_source_snippet`. Each `next_questions[].argv` is an argument list to pass to Parseltongue. Use `--no-hints` to suppress it.
+
+**Check the evidence.** Only `caller_status=resolved` connects a unique, complete text result to an indexed Rust definition. Check the returned callers' coverage and evidence sources. For ambiguous results, inspect the suggested snippets and narrow the query with `--file-pattern`. Check `raw_matches` for hits outside symbols. A missing qualified symbol returns `symbol_not_found`. Use `--strict` on index, rebuild, focused queries, inspect, source search and snippets. A stale or failed build exits 1. A missing snapshot exits 3 with an indexing suggestion. Rebuild with the same packages, targets and features.
+
+**Retrace a session.** Set `PARSELTONGUE_SESSION=review` in the environment and run `parseltongue show_session_query_history --session review --limit 10` to read the last ten events in order. By default, workspace queries and builds append arguments and outcome metadata to local JSON lines under `.parseltongue/logs/`. Set `PARSELTONGUE_LOG=0` to disable logging for sensitive queries.
 
 ---
 
@@ -112,7 +116,7 @@ Use the bounded summary card when you need several sections at once:
 
 ---
 
-## 3. CLI Reference (20 Explicit Four-Word Commands)
+## 3. CLI Reference (23 Explicit Four-Word Commands)
 
 ```bash
 parseltongue index_workspace_code_graph [WORKSPACE] [--features F1,F2] [--all-features] [--package P] [--tests | --no-tests | --all-targets] [--cooldown-secs N] [--force] [--no-hints]
@@ -121,6 +125,9 @@ parseltongue manage_workspace_index_config [--cooldown-secs N] [WORKSPACE]
 
 parseltongue show_workspace_architecture_map [WORKSPACE] [--aspects A,B] [--path PREFIX] [--format tree|json]
 parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]
+parseltongue search_workspace_source_text <TEXT> [WORKSPACE] [--regex] [--file-pattern P] [--limit N] [--callers] [--strict]
+parseltongue show_symbol_source_snippet <QUALIFIED_NAME> [WORKSPACE] [--start-line N] [--max-lines N] [--strict]
+parseltongue show_session_query_history [WORKSPACE] [--session ID] [--limit N]
 parseltongue trace_workspace_call_path <FUNCTION_NAME> [WORKSPACE] [--direction inbound|outbound|both] [--depth N] [--mode calls|data_flow] [--format tree|json]
 parseltongue run_codebase_memory_tool <TOOL> [--flag value ...]
 
