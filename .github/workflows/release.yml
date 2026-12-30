@@ -106,7 +106,7 @@ jobs:
           OUT=$(HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" --version)
           echo "$OUT"
           echo "$OUT" | grep -q "codebase-memory-mcp: embedded, rust-analyzer: embedded"
-          HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" cbm list_projects
+          HOME="$TMP_HOME" XDG_CACHE_HOME="$TMP_HOME/.cache" PATH="/usr/bin:/bin" "$BIN" run_codebase_memory_tool list_projects
 
       - name: Stage release asset
         shell: bash
