@@ -50,13 +50,20 @@ fn cached_diagnostics_follow_the_requested_feature_build() {
     let mut initial = Vec::new();
     for (step, selected) in [false, true, false, true].into_iter().enumerate() {
         let args: &[&str] = if selected {
-            &["index", ".", "--features", "audit"]
+            &["index_workspace_code_graph", ".", "--features", "audit"]
         } else {
-            &["index", "."]
+            &["index_workspace_code_graph", "."]
         };
         let index = query(root, args);
         assert_eq!(index["reused"], step >= 2, "step {step}: {index}");
-        let diag = query(root, &["diag", "--include-inactive", "."]);
+        let diag = query(
+            root,
+            &[
+                "list_workspace_compiler_diagnostics",
+                "--include-inactive",
+                ".",
+            ],
+        );
         if step > 0 {
             assert_eq!(diag["diagnostic_features_csv"], index["features"]);
         }
@@ -71,9 +78,9 @@ fn cached_diagnostics_follow_the_requested_feature_build() {
         } else {
             assert_eq!(diag["diagnostics"], initial[step - 2], "step {step}");
         }
-        let hidden = query(root, &["diag", "."]);
+        let hidden = query(root, &["list_workspace_compiler_diagnostics", "."]);
         assert_eq!(hidden["hidden_inactive_count"], diag["total"]);
-        let def = query(root, &["def", "audit_log"]);
+        let def = query(root, &["find_symbol_exact_definition", "audit_log"]);
         if step == 0 {
             assert!(def.get("ra_lsif_status").is_none());
         } else {
@@ -89,10 +96,17 @@ fn cached_diagnostics_follow_the_requested_feature_build() {
         format!("{}\n// changed\n", fs::read_to_string(&lib).unwrap()),
     )
     .unwrap();
-    let skipped = query(root, &["index", "."]);
+    let skipped = query(root, &["index_workspace_code_graph", "."]);
     assert_eq!(skipped["cooldown_skipped"], true);
     assert_eq!(skipped["ra_diagnostics_refreshed"], false);
-    let diag = query(root, &["diag", "--include-inactive", "."]);
+    let diag = query(
+        root,
+        &[
+            "list_workspace_compiler_diagnostics",
+            "--include-inactive",
+            ".",
+        ],
+    );
     assert_eq!(skipped["diagnostic_features_csv"], "audit");
     assert_eq!(
         diag["diagnostic_features_csv"],
@@ -109,13 +123,21 @@ fn cached_diagnostics_follow_the_requested_feature_build() {
 fn test_count_active_file_gates() {
     let dir = fixture_two();
     let root = dir.path();
-    query(root, &["index", ".", "--features", "audit,serde_mode"]);
+    query(
+        root,
+        &[
+            "index_workspace_code_graph",
+            ".",
+            "--features",
+            "audit,serde_mode",
+        ],
+    );
     let file = "codec-core/src/lib.rs";
-    let all = query(root, &["cfg", file]);
+    let all = query(root, &["check_feature_cfg_gates", file]);
     assert_eq!(all["total"], 3, "{all}");
     assert_eq!(all["returned"], 3);
     assert_eq!(all["truncated"], false);
-    let limited = query(root, &["cfg", file, "--limit", "1"]);
+    let limited = query(root, &["check_feature_cfg_gates", file, "--limit", "1"]);
     assert_eq!(limited["total"], 3);
     assert_eq!(limited["returned"], 1);
     assert_eq!(limited["truncated"], true);
@@ -130,19 +152,30 @@ fn test_count_active_file_gates() {
 fn selected_feature_symbol_queries_disclose_default_only_coverage() {
     let dir = fixture_two();
     let root = dir.path();
-    let selected = ["index", ".", "--features", "audit"];
+    let selected = ["index_workspace_code_graph", ".", "--features", "audit"];
     query(root, &selected);
-    for verb in ["def", "refs", "inspect"] {
+    for verb in [
+        "find_symbol_exact_definition",
+        "list_symbol_reference_sites",
+        "inspect_symbol_full_context",
+    ] {
         let answer = query(root, &[verb, "audit_log", "--no-hints", "."]);
         assert_eq!(
             answer["ra_lsif_status"], "default_features_only",
             "{verb}: {answer}"
         );
     }
-    query(root, &["index", "."]);
+    query(root, &["index_workspace_code_graph", "."]);
     let cached = query(root, &selected);
     assert_eq!(cached["reused"], true);
-    let diag = query(root, &["diag", "--include-inactive", "."]);
+    let diag = query(
+        root,
+        &[
+            "list_workspace_compiler_diagnostics",
+            "--include-inactive",
+            ".",
+        ],
+    );
     assert_eq!(diag["ra_diagnostics_status"], "default_features_only");
     assert_eq!(diag["total"], 0);
     let repeated = query(root, &selected);
@@ -207,7 +240,7 @@ fn all_eight_feature_combinations() {
     let dir = workspace();
     let root = dir.path();
     for features in ["a", "b", "c", "a,b", "a,c", "b,c", "a,b,c", ""] {
-        let mut args = vec!["reindex", "."];
+        let mut args = vec!["rebuild_workspace_code_graph", "."];
         if !features.is_empty() {
             args.extend(["--features", features]);
         }
@@ -216,7 +249,7 @@ fn all_eight_feature_combinations() {
         let b = features.contains('b');
         let c = features.contains('c');
         let file = "left/src/lib.rs";
-        let result = query(root, &["cfg", file]);
+        let result = query(root, &["check_feature_cfg_gates", file]);
         let gates = &result["cfg_status"]["cfg_gates"];
         let expected = [a && !b, a || c, true, a && (b || c)];
         for (idx, active) in expected.into_iter().enumerate() {
@@ -226,7 +259,7 @@ fn all_eight_feature_combinations() {
             );
         }
         assert_eq!(result["cfg_status"]["file_active"], true);
-        let feature = query(root, &["cfg", file, "--feature", "a"]);
+        let feature = query(root, &["check_feature_cfg_gates", file, "--feature", "a"]);
         assert_eq!(feature["total"], 3);
         for (idx, gate) in [0, 1, 3].into_iter().enumerate() {
             assert_eq!(
@@ -235,7 +268,7 @@ fn all_eight_feature_combinations() {
             );
         }
         assert_eq!(
-            query(root, &["outline", "left/src/child.rs"])["file_active"],
+            query(root, &["list_file_symbol_outline", "left/src/child.rs"])["file_active"],
             expected[3]
         );
     }
@@ -245,7 +278,10 @@ fn all_eight_feature_combinations() {
 fn reject_invalid_feature_requests() {
     let dir = workspace();
     for feature in ["typo", "left/nope", "excluded/a"] {
-        let result = cli(dir.path(), &["index", ".", "--features", feature]);
+        let result = cli(
+            dir.path(),
+            &["index_workspace_code_graph", ".", "--features", feature],
+        );
         assert_eq!(result.status.code(), Some(2), "{feature}");
         assert!(String::from_utf8_lossy(&result.stderr).contains(feature));
     }
@@ -255,7 +291,10 @@ fn reject_invalid_feature_requests() {
 fn qualified_features_and_shards() {
     let dir = workspace();
     let root = dir.path();
-    let index = query(root, &["index", ".", "--features", "left/a"]);
+    let index = query(
+        root,
+        &["index_workspace_code_graph", ".", "--features", "left/a"],
+    );
     assert!(
         index["build_coverage"]
             .as_array()
@@ -264,19 +303,21 @@ fn qualified_features_and_shards() {
             .any(|b| b["build_config"] == "a:left:lib"),
         "{index}"
     );
-    let cfg = query(root, &["cfg", "--feature", "a"]);
+    let cfg = query(root, &["check_feature_cfg_gates", "--feature", "a"]);
     assert_eq!(cfg["total"], 6, "{cfg}");
     assert!(cfg["feature_enabled_in_snapshot"].is_null());
     for site in cfg["feature_sites"].as_array().unwrap() {
         let left = site["file_path"] == "left/src/lib.rs";
         assert_eq!(site["active_in_snapshot"], left && site["line_start"] != 8);
     }
-    assert!(query(root, &["outline", "left/src/missing.rs"])["file_active"].is_null());
-    let filtered = query(root, &["cfg", "--feature", "left/a"]);
+    assert!(
+        query(root, &["list_file_symbol_outline", "left/src/missing.rs"])["file_active"].is_null()
+    );
+    let filtered = query(root, &["check_feature_cfg_gates", "--feature", "left/a"]);
     assert_eq!(filtered["total"], 3);
     assert_eq!(filtered["feature_enabled_in_snapshot"], true);
-    query(root, &["index", "."]);
-    let mixed = query(root, &["cfg", "left/src/lib.rs"]);
+    query(root, &["index_workspace_code_graph", "."]);
+    let mixed = query(root, &["check_feature_cfg_gates", "left/src/lib.rs"]);
     assert!(
         mixed["cfg_status"]["cfg_gates"][0]["active_in_snapshot"].is_null(),
         "{mixed}"
@@ -303,8 +344,16 @@ mod off {
 "#,
     )
     .unwrap();
-    query(root, &["index", ".", "--features", "left/forward"]);
-    let cfg = query(root, &["cfg", "--feature", "right/a"]);
+    query(
+        root,
+        &[
+            "index_workspace_code_graph",
+            ".",
+            "--features",
+            "left/forward",
+        ],
+    );
+    let cfg = query(root, &["check_feature_cfg_gates", "--feature", "right/a"]);
     assert_eq!(cfg["feature_enabled_in_snapshot"], true, "{cfg}");
     assert_eq!(cfg["feature_sites"][0]["active_in_snapshot"], true);
     assert_eq!(cfg["feature_sites"][1]["active_in_snapshot"], false);

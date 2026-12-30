@@ -14,7 +14,15 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 const FOCUSED_VERBS: [&str; 9] = [
-    "def", "callers", "callees", "impls", "hazards", "cfg", "diag", "refs", "outline",
+    "find_symbol_exact_definition",
+    "list_symbol_incoming_callers",
+    "list_symbol_outgoing_callees",
+    "list_trait_type_implementations",
+    "check_function_mir_hazards",
+    "check_feature_cfg_gates",
+    "list_workspace_compiler_diagnostics",
+    "list_symbol_reference_sites",
+    "list_file_symbol_outline",
 ];
 const GUIDANCE_KEYS: [&str; 3] = ["sop_reminder", "example_queries", "agent_sop"];
 
@@ -73,7 +81,7 @@ fn assert_guided(doc: &Value, ctx: &str) {
     assert!(
         doc["sop_reminder"]
             .as_str()
-            .is_some_and(|s| s.contains("parseltongue sop")),
+            .is_some_and(|s| s.contains("parseltongue show_agent_operating_guide")),
         "{ctx}: expected sop_reminder: {doc}"
     );
     assert!(
@@ -83,7 +91,7 @@ fn assert_guided(doc: &Value, ctx: &str) {
         "{ctx}: expected example_queries: {doc}"
     );
     assert_eq!(
-        doc["agent_sop"], "parseltongue sop",
+        doc["agent_sop"], "parseltongue show_agent_operating_guide",
         "{ctx}: expected agent_sop"
     );
 }
@@ -139,7 +147,7 @@ fn indexed_ws() -> &'static IndexedWorkspace {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("sample_ws");
         write_single_package_crate(&root);
-        let out = run_pt(&["index", root.to_str().unwrap()]);
+        let out = run_pt(&["index_workspace_code_graph", root.to_str().unwrap()]);
         assert_ok(&out, "index shared workspace");
         let index_payload = stdout_json(&out, "index shared workspace");
         IndexedWorkspace {
@@ -157,15 +165,17 @@ fn ws_dir() -> &'static str {
 /// Sample invocation (verb + query positional) for each focused verb.
 fn focused_verb_sample_args(verb: &str) -> Vec<&'static str> {
     match verb {
-        "def" => vec!["def", "alert"],
-        "callers" => vec!["callers", "escalate"],
-        "callees" => vec!["callees", "alert"],
-        "impls" => vec!["impls", "Pager"],
-        "hazards" => vec!["hazards", "alert"],
-        "cfg" => vec!["cfg", "src/lib.rs"],
-        "diag" => vec!["diag", "src/lib.rs"],
-        "refs" => vec!["refs", "escalate"],
-        "outline" => vec!["outline", "src/lib.rs"],
+        "find_symbol_exact_definition" => vec!["find_symbol_exact_definition", "alert"],
+        "list_symbol_incoming_callers" => vec!["list_symbol_incoming_callers", "escalate"],
+        "list_symbol_outgoing_callees" => vec!["list_symbol_outgoing_callees", "alert"],
+        "list_trait_type_implementations" => vec!["list_trait_type_implementations", "Pager"],
+        "check_function_mir_hazards" => vec!["check_function_mir_hazards", "alert"],
+        "check_feature_cfg_gates" => vec!["check_feature_cfg_gates", "src/lib.rs"],
+        "list_workspace_compiler_diagnostics" => {
+            vec!["list_workspace_compiler_diagnostics", "src/lib.rs"]
+        }
+        "list_symbol_reference_sites" => vec!["list_symbol_reference_sites", "escalate"],
+        "list_file_symbol_outline" => vec!["list_file_symbol_outline", "src/lib.rs"],
         other => panic!("unknown focused verb {other}"),
     }
 }
@@ -193,7 +203,14 @@ fn test_help_lists_focused_verbs_and_v210_flags() {
             "--help must document focused verb `{verb}`:\n{help}"
         );
     }
-    for verb in ["inspect", "sql", "schema", "index", "reindex", "lookup"] {
+    for verb in [
+        "inspect_symbol_full_context",
+        "run_readonly_sql_query",
+        "show_duckdb_graph_schema",
+        "index_workspace_code_graph",
+        "rebuild_workspace_code_graph",
+        "show_workspace_architecture_map",
+    ] {
         assert!(
             help.contains(&format!("parseltongue {verb} ")),
             "--help must document `{verb}`:\n{help}"
@@ -285,7 +302,7 @@ fn test_focused_cli_verbs_accept_documented_flags() {
     let ws = ws_dir();
     let cases: Vec<Vec<&str>> = vec![
         vec![
-            "def",
+            "find_symbol_exact_definition",
             "alert",
             "--file",
             "src/lib.rs",
@@ -296,7 +313,7 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             ws,
         ],
         vec![
-            "callers",
+            "list_symbol_incoming_callers",
             "escalate",
             "--file",
             "src/lib.rs",
@@ -305,7 +322,7 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             ws,
         ],
         vec![
-            "callees",
+            "list_symbol_outgoing_callees",
             "alert",
             "--file",
             "src/lib.rs",
@@ -314,7 +331,7 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             ws,
         ],
         vec![
-            "impls",
+            "list_trait_type_implementations",
             "Pager",
             "--file",
             "src/lib.rs",
@@ -324,7 +341,7 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             ws,
         ],
         vec![
-            "hazards",
+            "check_function_mir_hazards",
             "alert",
             "--file",
             "src/lib.rs",
@@ -335,13 +352,31 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             "--full",
             ws,
         ],
-        vec!["hazards", "src/lib.rs", "--kind", "drop", ws],
-        vec!["hazards", "alert", "--kind", "guard", ws],
-        vec!["hazards", "alert", "--kind", "vtable", ws],
-        vec!["hazards", "alert", "--kind", "slice", ws],
-        vec!["cfg", "alert", "--file", "src/lib.rs", ws],
         vec![
-            "diag",
+            "check_function_mir_hazards",
+            "src/lib.rs",
+            "--kind",
+            "drop",
+            ws,
+        ],
+        vec!["check_function_mir_hazards", "alert", "--kind", "guard", ws],
+        vec![
+            "check_function_mir_hazards",
+            "alert",
+            "--kind",
+            "vtable",
+            ws,
+        ],
+        vec!["check_function_mir_hazards", "alert", "--kind", "slice", ws],
+        vec![
+            "check_feature_cfg_gates",
+            "alert",
+            "--file",
+            "src/lib.rs",
+            ws,
+        ],
+        vec![
+            "list_workspace_compiler_diagnostics",
             "src/lib.rs",
             "--severity",
             "warning",
@@ -350,12 +385,27 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             "5",
             ws,
         ],
-        vec!["diag", "--severity", "error", ws],
-        vec!["diag", "--severity", "weak_warning", ws],
-        vec!["diag", "--severity", "hint", ws],
-        vec!["diag", ws],
         vec![
-            "refs",
+            "list_workspace_compiler_diagnostics",
+            "--severity",
+            "error",
+            ws,
+        ],
+        vec![
+            "list_workspace_compiler_diagnostics",
+            "--severity",
+            "weak_warning",
+            ws,
+        ],
+        vec![
+            "list_workspace_compiler_diagnostics",
+            "--severity",
+            "hint",
+            ws,
+        ],
+        vec!["list_workspace_compiler_diagnostics", ws],
+        vec![
+            "list_symbol_reference_sites",
             "escalate",
             "--file",
             "src/lib.rs",
@@ -364,10 +414,16 @@ fn test_focused_cli_verbs_accept_documented_flags() {
             "9",
             ws,
         ],
-        vec!["outline", "src/lib.rs", "--limit", "10", ws],
+        vec![
+            "list_file_symbol_outline",
+            "src/lib.rs",
+            "--limit",
+            "10",
+            ws,
+        ],
         // Flags may precede positionals.
         vec![
-            "callers",
+            "list_symbol_incoming_callers",
             "--limit",
             "1",
             "--file",
@@ -389,7 +445,7 @@ fn test_focused_cli_verbs_accept_documented_flags() {
 fn test_focused_cli_verbs_reject_malformed_arguments() {
     let ws = ws_dir();
     for verb in FOCUSED_VERBS {
-        if verb != "diag" {
+        if verb != "list_workspace_compiler_diagnostics" {
             let out = run_pt(&[verb]);
             assert_eq!(
                 out.status.code(),
@@ -413,17 +469,62 @@ fn test_focused_cli_verbs_reject_malformed_arguments() {
         );
     }
     for bad in [
-        vec!["hazards", "alert", "--kind", "banana", ws],
-        vec!["diag", "--severity", "fatal", ws],
-        vec!["def", "alert", "--limit", "many", ws],
-        vec!["def", "alert", "--limit"],
-        vec!["callers", "escalate", "--file"],
+        vec![
+            "check_function_mir_hazards",
+            "alert",
+            "--kind",
+            "banana",
+            ws,
+        ],
+        vec![
+            "list_workspace_compiler_diagnostics",
+            "--severity",
+            "fatal",
+            ws,
+        ],
+        vec![
+            "find_symbol_exact_definition",
+            "alert",
+            "--limit",
+            "many",
+            ws,
+        ],
+        vec!["find_symbol_exact_definition", "alert", "--limit"],
+        vec!["list_symbol_incoming_callers", "escalate", "--file"],
         // Flags that belong to other verbs are rejected, not silently ignored.
-        vec!["callers", "escalate", "--include-deps", ws],
-        vec!["cfg", "alert", "--severity", "error", ws],
-        vec!["outline", "src/lib.rs", "--file", "src/lib.rs", ws],
-        vec!["def", "alert", ws, "extra-positional"],
-        vec!["def", "alert", "--hints", "--no-hints", ws],
+        vec![
+            "list_symbol_incoming_callers",
+            "escalate",
+            "--include-deps",
+            ws,
+        ],
+        vec![
+            "check_feature_cfg_gates",
+            "alert",
+            "--severity",
+            "error",
+            ws,
+        ],
+        vec![
+            "list_file_symbol_outline",
+            "src/lib.rs",
+            "--file",
+            "src/lib.rs",
+            ws,
+        ],
+        vec![
+            "find_symbol_exact_definition",
+            "alert",
+            ws,
+            "extra-positional",
+        ],
+        vec![
+            "find_symbol_exact_definition",
+            "alert",
+            "--hints",
+            "--no-hints",
+            ws,
+        ],
     ] {
         let out = run_pt(&bad);
         assert_eq!(
@@ -448,88 +549,29 @@ fn test_focused_cli_verbs_reject_malformed_arguments() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("parseltongue sop"),
+            String::from_utf8_lossy(&out.stderr)
+                .contains("parseltongue show_agent_operating_guide"),
             "{verb}: errors must point at the agent guide on stderr"
         );
     }
 }
 
 #[test]
-fn test_lookup_is_compatibility_alias_for_def() {
+fn test_legacy_lookup_alias_is_rejected_in_v217() {
     let ws = ws_dir();
-    let def = run_pt(&[
-        "def",
-        "alert",
-        "--file",
-        "src/lib.rs",
-        "--limit",
-        "5",
-        "--no-hints",
-        ws,
-    ]);
-    assert_ok(&def, "def");
-    let def_doc = stdout_json(&def, "def");
-
-    let lookup = run_pt(&[
-        "lookup",
-        "alert",
-        "--file",
-        "src/lib.rs",
-        "--limit",
-        "5",
-        "--include-deps",
-        "--no-hints",
-        ws,
-    ]);
-    assert_ok(&lookup, "lookup");
-    let lookup_doc = stdout_json(&lookup, "lookup");
-
-    // Every key `def` returns is returned identically by the alias.
-    let def_obj = def_doc.as_object().unwrap();
-    let def_inc = run_pt(&[
-        "def",
-        "alert",
-        "--file",
-        "src/lib.rs",
-        "--limit",
-        "5",
-        "--include-deps",
-        "--no-hints",
-        ws,
-    ]);
-    let def_inc_doc = stdout_json(&def_inc, "def --include-deps");
-    for key in def_obj.keys() {
-        assert_eq!(
-            lookup_doc.get(key),
-            def_inc_doc.get(key),
-            "lookup alias must mirror def key `{key}`"
-        );
-    }
-
-    // Legacy v2.0.2 `--line` hint and ranked payload keys keep working.
-    let legacy = run_pt(&["lookup", "alert", "--file", "lib.rs", "--line", "13", ws]);
-    assert_ok(&legacy, "lookup --line");
-    let legacy_doc = stdout_json(&legacy, "lookup --line");
-    assert_eq!(legacy_doc["match_quality"], "exact_symbol_span");
-    assert!(!legacy_doc["rows"].as_array().unwrap().is_empty());
-    assert_quiet(&legacy_doc, "lookup (non-empty)");
-
-    let out = run_pt(&["lookup"]);
-    assert_eq!(out.status.code(), Some(2));
-    // `--line` is a lookup-only legacy flag.
-    let out = run_pt(&["def", "alert", "--line", "13", ws]);
-    assert_eq!(out.status.code(), Some(2));
+    let out = run_pt(&["lookup", "alert", ws]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "legacy lookup must exit 2 in v2.1.7"
+    );
 }
-
-// ---------------------------------------------------------------------------
-// REQ-RUST-253.1 B + D: inspect flags and hints
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_inspect_flags_and_quiet_hint_policy() {
     let ws = ws_dir();
 
-    let out = run_pt(&["inspect", "alert", ws]);
+    let out = run_pt(&["inspect_symbol_full_context", "alert", ws]);
     assert_ok(&out, "inspect alert");
     let card = stdout_json(&out, "inspect alert");
     assert!(
@@ -539,7 +581,7 @@ fn test_inspect_flags_and_quiet_hint_policy() {
     );
     assert_quiet(&card, "inspect alert (non-empty)");
 
-    let out = run_pt(&["inspect", "alert", "--hints", ws]);
+    let out = run_pt(&["inspect_symbol_full_context", "alert", "--hints", ws]);
     assert_ok(&out, "inspect --hints");
     let hinted = stdout_json(&out, "inspect --hints");
     assert_guided(&hinted, "inspect --hints");
@@ -552,17 +594,27 @@ fn test_inspect_flags_and_quiet_hint_policy() {
         "symbol-scoped examples must not use MyType placeholders"
     );
 
-    let out = run_pt(&["inspect", "alert", "--hints", "--no-hints", ws]);
+    let out = run_pt(&[
+        "inspect_symbol_full_context",
+        "alert",
+        "--hints",
+        "--no-hints",
+        ws,
+    ]);
     assert_eq!(out.status.code(), Some(2), "--hints/--no-hints conflict");
 
-    let out = run_pt(&["inspect", "zz_symbol_that_does_not_exist_zz", ws]);
+    let out = run_pt(&[
+        "inspect_symbol_full_context",
+        "zz_symbol_that_does_not_exist_zz",
+        ws,
+    ]);
     assert_ok(&out, "inspect unknown symbol");
     assert_guided(
         &stdout_json(&out, "inspect unknown symbol"),
         "inspect (empty result)",
     );
     let out = run_pt(&[
-        "inspect",
+        "inspect_symbol_full_context",
         "zz_symbol_that_does_not_exist_zz",
         "--no-hints",
         ws,
@@ -574,7 +626,7 @@ fn test_inspect_flags_and_quiet_hint_policy() {
     );
 
     let out = run_pt(&[
-        "inspect",
+        "inspect_symbol_full_context",
         "alert",
         "--file",
         "src/lib.rs",
@@ -595,7 +647,7 @@ fn test_inspect_flags_and_quiet_hint_policy() {
     );
 
     let out = run_pt(&[
-        "inspect",
+        "inspect_symbol_full_context",
         "src/lib.rs",
         "--sections",
         "outline, diag",
@@ -608,14 +660,32 @@ fn test_inspect_flags_and_quiet_hint_policy() {
     stdout_json(&out, "inspect file with sections");
 
     for bad in [
-        vec!["inspect"],
-        vec!["inspect", "alert", "--sections", "defs,bogus", ws],
-        vec!["inspect", "alert", "--sections", "", ws],
-        vec!["inspect", "alert", "--limit", "-1", ws],
-        vec!["inspect", "alert", "--max-bytes", "lots", ws],
-        vec!["inspect", "alert", "--max-bytes"],
-        vec!["inspect", "alert", "--workspace-only", "--include-deps", ws],
-        vec!["inspect", "alert", "--frobnicate", ws],
+        vec!["inspect_symbol_full_context"],
+        vec![
+            "inspect_symbol_full_context",
+            "alert",
+            "--sections",
+            "defs,bogus",
+            ws,
+        ],
+        vec!["inspect_symbol_full_context", "alert", "--sections", "", ws],
+        vec!["inspect_symbol_full_context", "alert", "--limit", "-1", ws],
+        vec![
+            "inspect_symbol_full_context",
+            "alert",
+            "--max-bytes",
+            "lots",
+            ws,
+        ],
+        vec!["inspect_symbol_full_context", "alert", "--max-bytes"],
+        vec![
+            "inspect_symbol_full_context",
+            "alert",
+            "--workspace-only",
+            "--include-deps",
+            ws,
+        ],
+        vec!["inspect_symbol_full_context", "alert", "--frobnicate", ws],
     ] {
         let out = run_pt(&bad);
         assert_eq!(
@@ -637,7 +707,7 @@ fn test_sql_limit_format_and_quiet_hint_policy() {
     let ws = ws_dir();
     let many = "SELECT range AS n, 'row' || range AS label FROM range(120) ORDER BY n";
 
-    let out = run_pt(&["sql", many, ws]);
+    let out = run_pt(&["run_readonly_sql_query", many, ws]);
     assert_ok(&out, "sql default limit");
     let doc = stdout_json(&out, "sql default limit");
     assert_eq!(
@@ -653,39 +723,55 @@ fn test_sql_limit_format_and_quiet_hint_policy() {
     assert!(doc["freshness"].is_string());
     assert_quiet(&doc, "sql (non-empty)");
 
-    let out = run_pt(&["sql", many, "--limit", "7", ws]);
+    let out = run_pt(&["run_readonly_sql_query", many, "--limit", "7", ws]);
     let doc = stdout_json(&out, "sql --limit 7");
     assert_eq!(doc["row_count"], 7);
     assert_eq!(doc["total_rows"], 120);
     assert_eq!(doc["truncated"], true);
 
-    let out = run_pt(&["sql", "--limit", "0", many, ws]);
+    let out = run_pt(&["run_readonly_sql_query", "--limit", "0", many, ws]);
     assert_ok(&out, "sql --limit 0");
     let doc = stdout_json(&out, "sql --limit 0");
     assert_eq!(doc["row_count"], 120, "--limit 0 is unbounded");
     assert_eq!(doc["total_rows"], 120);
     assert_eq!(doc["truncated"], false);
 
-    let out = run_pt(&["sql", many, "--limit", "500", "--format", "json", ws]);
+    let out = run_pt(&[
+        "run_readonly_sql_query",
+        many,
+        "--limit",
+        "500",
+        "--format",
+        "json",
+        ws,
+    ]);
     let doc = stdout_json(&out, "sql --limit 500");
     assert_eq!(doc["row_count"], 120);
     assert_eq!(doc["truncated"], false);
 
-    let out = run_pt(&["sql", many, "--hints", ws]);
+    let out = run_pt(&["run_readonly_sql_query", many, "--hints", ws]);
     assert_guided(&stdout_json(&out, "sql --hints"), "sql --hints");
 
     let empty_sql = "SELECT owner FROM v2_edges WHERE owner = 'zz_no_such_owner_zz'";
-    let out = run_pt(&["sql", empty_sql, ws]);
+    let out = run_pt(&["run_readonly_sql_query", empty_sql, ws]);
     assert_ok(&out, "sql empty");
     let doc = stdout_json(&out, "sql empty");
     assert_eq!(doc["row_count"], 0);
     assert_eq!(doc["truncated"], false);
     assert_guided(&doc, "sql (empty result)");
-    let out = run_pt(&["sql", empty_sql, "--no-hints", ws]);
+    let out = run_pt(&["run_readonly_sql_query", empty_sql, "--no-hints", ws]);
     assert_quiet(&stdout_json(&out, "sql empty --no-hints"), "sql --no-hints");
 
     // --format tsv: header + tab-separated rows, no JSON envelope on stdout.
-    let out = run_pt(&["sql", many, "--limit", "3", "--format", "tsv", ws]);
+    let out = run_pt(&[
+        "run_readonly_sql_query",
+        many,
+        "--limit",
+        "3",
+        "--format",
+        "tsv",
+        ws,
+    ]);
     assert_ok(&out, "sql --format tsv");
     let tsv = String::from_utf8(out.stdout.clone()).unwrap();
     assert_eq!(tsv, "n\tlabel\n0\trow0\n1\trow1\n2\trow2\n");
@@ -696,7 +782,7 @@ fn test_sql_limit_format_and_quiet_hint_policy() {
     );
 
     let out = run_pt(&[
-        "sql",
+        "run_readonly_sql_query",
         "SELECT 'a\tb' AS tabbed, CAST(NULL AS VARCHAR) AS missing, 'line1\nline2' AS multi, CAST(1.5 AS DOUBLE) AS num, true AS flag",
         "--format",
         "tsv",
@@ -709,19 +795,19 @@ fn test_sql_limit_format_and_quiet_hint_policy() {
         "tsv cells escape tabs/newlines and render NULL as empty"
     );
 
-    let out = run_pt(&["sql", empty_sql, "--format", "tsv", ws]);
+    let out = run_pt(&["run_readonly_sql_query", empty_sql, "--format", "tsv", ws]);
     assert_ok(&out, "sql tsv empty");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "owner\n");
 
     for bad in [
-        vec!["sql"],
-        vec!["sql", many, "--format", "csv", ws],
-        vec!["sql", many, "--format"],
-        vec!["sql", many, "--limit", "x", ws],
-        vec!["sql", many, "--limit"],
-        vec!["sql", many, "--bogus", ws],
-        vec!["sql", many, ws, "extra"],
-        vec!["sql", "DROP TABLE v2_edges", ws],
+        vec!["run_readonly_sql_query"],
+        vec!["run_readonly_sql_query", many, "--format", "csv", ws],
+        vec!["run_readonly_sql_query", many, "--format"],
+        vec!["run_readonly_sql_query", many, "--limit", "x", ws],
+        vec!["run_readonly_sql_query", many, "--limit"],
+        vec!["run_readonly_sql_query", many, "--bogus", ws],
+        vec!["run_readonly_sql_query", many, ws, "extra"],
+        vec!["run_readonly_sql_query", "DROP TABLE v2_edges", ws],
     ] {
         let out = run_pt(&bad);
         assert_eq!(
@@ -739,7 +825,7 @@ fn test_sql_limit_format_and_quiet_hint_policy() {
 fn test_schema_json_and_text_modes() {
     let ws = ws_dir();
 
-    let out = run_pt(&["schema", "--json", ws]);
+    let out = run_pt(&["show_duckdb_graph_schema", "--json", ws]);
     assert_ok(&out, "schema --json");
     let doc = stdout_json(&out, "schema --json");
     assert!(doc.is_object());
@@ -753,14 +839,14 @@ fn test_schema_json_and_text_modes() {
     );
     assert_quiet(&doc, "schema --json");
 
-    let out = run_pt(&["schema", ws, "--json", "--hints"]);
+    let out = run_pt(&["show_duckdb_graph_schema", ws, "--json", "--hints"]);
     assert_ok(&out, "schema --json --hints");
     assert_guided(
         &stdout_json(&out, "schema --json --hints"),
         "schema --hints",
     );
 
-    let out = run_pt(&["schema", ws]);
+    let out = run_pt(&["show_duckdb_graph_schema", ws]);
     assert_ok(&out, "schema text");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("v2_edges") && text.contains("target_short"));
@@ -771,9 +857,15 @@ fn test_schema_json_and_text_modes() {
     assert!(!text.contains("sop_reminder") && !text.contains("agent_sop"));
 
     for bad in [
-        vec!["schema", "--yaml", ws],
-        vec!["schema", ws, "extra"],
-        vec!["schema", "--json", "--hints", "--no-hints", ws],
+        vec!["show_duckdb_graph_schema", "--yaml", ws],
+        vec!["show_duckdb_graph_schema", ws, "extra"],
+        vec![
+            "show_duckdb_graph_schema",
+            "--json",
+            "--hints",
+            "--no-hints",
+            ws,
+        ],
     ] {
         let out = run_pt(&bad);
         assert_eq!(
@@ -784,7 +876,11 @@ fn test_schema_json_and_text_modes() {
         );
     }
     let empty = TempDir::new().unwrap();
-    let out = run_pt(&["schema", "--json", empty.path().to_str().unwrap()]);
+    let out = run_pt(&[
+        "show_duckdb_graph_schema",
+        "--json",
+        empty.path().to_str().unwrap(),
+    ]);
     assert_eq!(out.status.code(), Some(3));
 }
 
@@ -794,7 +890,7 @@ fn test_schema_json_and_text_modes() {
 
 fn persisted_include_tests(ws: &str) -> Vec<bool> {
     let out = run_pt(&[
-        "sql",
+        "run_readonly_sql_query",
         "SELECT include_tests FROM v2_index_metadata ORDER BY features_csv",
         "--no-hints",
         ws,
@@ -821,14 +917,17 @@ fn test_index_emits_guidance_and_single_package_defaults_to_tests() {
     assert_eq!(persisted_include_tests(ws_dir()), vec![true]);
 
     // Reused (fresh) index responses still carry guidance; --no-hints / env suppress it.
-    let out = run_pt(&["index", ws_dir()]);
+    let out = run_pt(&["index_workspace_code_graph", ws_dir()]);
     assert_ok(&out, "index reuse");
     let reused = stdout_json(&out, "index reuse");
     assert_eq!(reused["reused"], true);
     assert_guided(&reused, "index reuse");
-    let out = run_pt(&["index", ws_dir(), "--no-hints"]);
+    let out = run_pt(&["index_workspace_code_graph", ws_dir(), "--no-hints"]);
     assert_quiet(&stdout_json(&out, "index --no-hints"), "index --no-hints");
-    let out = run_pt_env(&["index", ws_dir()], &[("PARSELTONGUE_HINTS", "0")]);
+    let out = run_pt_env(
+        &["index_workspace_code_graph", ws_dir()],
+        &[("PARSELTONGUE_HINTS", "0")],
+    );
     assert_quiet(
         &stdout_json(&out, "index PARSELTONGUE_HINTS=0"),
         "index PARSELTONGUE_HINTS=0",
@@ -838,10 +937,15 @@ fn test_index_emits_guidance_and_single_package_defaults_to_tests() {
 #[test]
 fn test_index_target_selection_flags_and_conservative_default() {
     for bad in [
-        vec!["index", "--tests", "--no-tests", "."],
-        vec!["index", "--all-targets", "--no-tests", "."],
-        vec!["reindex", "--no-tests", "--tests", "."],
-        vec!["index", "--test", "."],
+        vec!["index_workspace_code_graph", "--tests", "--no-tests", "."],
+        vec![
+            "index_workspace_code_graph",
+            "--all-targets",
+            "--no-tests",
+            ".",
+        ],
+        vec!["rebuild_workspace_code_graph", "--no-tests", "--tests", "."],
+        vec!["index_workspace_code_graph", "--test", "."],
     ] {
         let out = run_pt(&bad);
         assert_eq!(
@@ -882,7 +986,7 @@ fn test_index_target_selection_flags_and_conservative_default() {
         stdout_json(&out, ctx)
     };
 
-    let doc = run_index(&["index", ws], "multi-crate default");
+    let doc = run_index(&["index_workspace_code_graph", ws], "multi-crate default");
     assert_eq!(
         doc["include_tests"], false,
         "multi-crate workspace without --package must not index tests by default: {doc}"
@@ -890,20 +994,23 @@ fn test_index_target_selection_flags_and_conservative_default() {
     assert_eq!(doc["all_targets"], false);
     assert_eq!(persisted_include_tests(ws), vec![false]);
 
-    let doc = run_index(&["reindex", "--tests", ws], "multi-crate --tests");
+    let doc = run_index(
+        &["rebuild_workspace_code_graph", "--tests", ws],
+        "multi-crate --tests",
+    );
     assert_eq!(doc["include_tests"], true);
     assert_eq!(doc["all_targets"], false);
     assert_eq!(persisted_include_tests(ws), vec![true]);
 
     let doc = run_index(
-        &["reindex", ws, "--all-targets"],
+        &["rebuild_workspace_code_graph", ws, "--all-targets"],
         "multi-crate --all-targets",
     );
     assert_eq!(doc["include_tests"], true);
     assert_eq!(doc["all_targets"], true);
 
     let doc = run_index(
-        &["reindex", ws, "--package", "alpha"],
+        &["rebuild_workspace_code_graph", ws, "--package", "alpha"],
         "multi-crate --package",
     );
     assert_eq!(
@@ -912,7 +1019,13 @@ fn test_index_target_selection_flags_and_conservative_default() {
     );
 
     let doc = run_index(
-        &["reindex", ws, "--package", "alpha", "--no-tests"],
+        &[
+            "rebuild_workspace_code_graph",
+            ws,
+            "--package",
+            "alpha",
+            "--no-tests",
+        ],
         "multi-crate --package --no-tests",
     );
     assert_eq!(doc["include_tests"], false);

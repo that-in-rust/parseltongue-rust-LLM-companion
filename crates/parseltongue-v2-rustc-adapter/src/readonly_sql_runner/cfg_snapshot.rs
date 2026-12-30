@@ -307,7 +307,7 @@ impl CfgSnapshot {
                             f.clone()
                         };
                         return Some(format!(
-                            "{}:{} gates {path}. Run parseltongue index --features {feature}",
+                            "{}:{} gates {path}. Run parseltongue index_workspace_code_graph --features {feature}",
                             parent.display(),
                             site.line_start
                         ));

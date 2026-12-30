@@ -40,7 +40,10 @@ fn test_cli_responses_include_example_queries() {
     let fix1 = fixture_dir("fixture-1/itoa");
     let target_dir = std::env::temp_dir().join("pt-v205-e2e-fix1");
 
-    let (ok, stdout, stderr) = run_pt(&["reindex", fix1.to_str().expect("utf8")], &target_dir);
+    let (ok, stdout, stderr) = run_pt(
+        &["rebuild_workspace_code_graph", fix1.to_str().expect("utf8")],
+        &target_dir,
+    );
     assert!(ok, "reindex failed: {stderr}");
     let j: Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(
@@ -51,7 +54,7 @@ fn test_cli_responses_include_example_queries() {
     assert!(
         j["sop_reminder"]
             .as_str()
-            .is_some_and(|s| s.contains("parseltongue sop")),
+            .is_some_and(|s| s.contains("parseltongue show_agent_operating_guide")),
         "missing sop_reminder in index output: {j}"
     );
     let examples = j["example_queries"]
@@ -64,7 +67,12 @@ fn test_cli_responses_include_example_queries() {
     );
 
     let (ok, stdout, stderr) = run_pt(
-        &["inspect", "--hints", "Buffer", fix1.to_str().expect("utf8")],
+        &[
+            "inspect_symbol_full_context",
+            "--hints",
+            "Buffer",
+            fix1.to_str().expect("utf8"),
+        ],
         &target_dir,
     );
     assert!(ok, "inspect failed: {stderr}");
@@ -80,7 +88,7 @@ fn test_cli_responses_include_example_queries() {
 
     let (ok, stdout, stderr) = run_pt(
         &[
-            "sql",
+            "run_readonly_sql_query",
             "--hints",
             "SELECT evidence_source FROM v2_diagnostics LIMIT 5",
             fix1.to_str().expect("utf8"),
@@ -103,7 +111,7 @@ fn test_cli_responses_include_example_queries() {
 
     let (ok, stdout, stderr) = run_pt(
         &[
-            "sql",
+            "run_readonly_sql_query",
             "--no-hints",
             "SELECT COUNT(*) FROM v2_edges",
             fix1.to_str().expect("utf8"),
@@ -123,11 +131,16 @@ fn test_cli_responses_include_example_queries() {
 
     for q in examples {
         let cmd_str = q.as_str().expect("string");
-        if let Some(after) = cmd_str.strip_prefix("parseltongue sql \"")
+        if let Some(after) = cmd_str.strip_prefix("parseltongue run_readonly_sql_query \"")
             && let Some((sql, _)) = after.rsplit_once("\" .")
         {
             let (q_ok, _, q_err) = run_pt(
-                &["sql", "--no-hints", sql, fix1.to_str().expect("utf8")],
+                &[
+                    "run_readonly_sql_query",
+                    "--no-hints",
+                    sql,
+                    fix1.to_str().expect("utf8"),
+                ],
                 &target_dir,
             );
             assert!(q_ok, "example_query SQL failed: {sql}\nstderr: {q_err}");
@@ -142,7 +155,12 @@ fn test_skill_install_matches_embedded_sop() {
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
     let (ok, stdout, stderr) = run_pt(
-        &["sop", "--install", "--repo", tmp.to_str().expect("utf8")],
+        &[
+            "show_agent_operating_guide",
+            "--install",
+            "--repo",
+            tmp.to_str().expect("utf8"),
+        ],
         &tmp,
     );
     assert!(ok, "sop --install failed: {stderr}");
@@ -159,7 +177,7 @@ fn test_skill_install_matches_embedded_sop() {
         "installed SKILL.md must contain full SOP.md body"
     );
     assert!(
-        !installed.contains("parseltongue lookup"),
+        !installed.contains("parseltongue find_symbol_exact_definition"),
         "installed SKILL.md must not contain legacy lookup command"
     );
 
@@ -170,7 +188,7 @@ fn test_skill_install_matches_embedded_sop() {
     assert_eq!(
         repo_skill.trim(),
         installed.trim(),
-        "repo SKILL.md must stay synchronized with `parseltongue sop --install`"
+        "repo SKILL.md must stay synchronized with `parseltongue show_agent_operating_guide --install`"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -181,12 +199,15 @@ fn test_fixture2_captures_zero_call_macro_impls() {
     let fix2 = fixture_dir("fixture-2");
     let target_dir = std::env::temp_dir().join("pt-v205-e2e-fix2");
 
-    let (ok, _, stderr) = run_pt(&["reindex", fix2.to_str().expect("utf8")], &target_dir);
+    let (ok, _, stderr) = run_pt(
+        &["rebuild_workspace_code_graph", fix2.to_str().expect("utf8")],
+        &target_dir,
+    );
     assert!(ok, "fixture-2 reindex failed: {stderr}");
 
     let (ok, stdout, stderr) = run_pt(
         &[
-            "sql",
+            "run_readonly_sql_query",
             "--no-hints",
             "SELECT impl_type, overridden_methods_json, evidence_source FROM v2_trait_impls WHERE impl_kind = 'macro_expanded'",
             fix2.to_str().expect("utf8"),
@@ -215,7 +236,10 @@ fn test_fixture3_excludes_barrel_files_inactive() {
     let fix3 = fixture_dir("fixture-3/mini-redis");
     let target_dir = std::env::temp_dir().join("pt-v205-e2e-fix3");
 
-    let (ok, stdout, stderr) = run_pt(&["reindex", fix3.to_str().expect("utf8")], &target_dir);
+    let (ok, stdout, stderr) = run_pt(
+        &["rebuild_workspace_code_graph", fix3.to_str().expect("utf8")],
+        &target_dir,
+    );
     assert!(ok, "fixture-3 reindex failed: {stderr}");
     let j: Value = serde_json::from_str(&stdout).expect("json");
     let inactive = j["inactive_code_files"]
@@ -247,7 +271,12 @@ fn test_fixture3_excludes_barrel_files_inactive() {
                 .replace("<file>", "db.rs")
                 .replace("<Symbol>", "new");
             let (q_ok, _, q_err) = run_pt(
-                &["sql", "--no-hints", &sql, fix3.to_str().expect("utf8")],
+                &[
+                    "run_readonly_sql_query",
+                    "--no-hints",
+                    &sql,
+                    fix3.to_str().expect("utf8"),
+                ],
                 &target_dir,
             );
             assert!(
@@ -275,7 +304,10 @@ fn test_cli_config_sets_cooldown_seconds() {
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
     // Default config reports 300 seconds
-    let (ok, stdout, stderr) = run_pt(&["config", tmp.to_str().expect("utf8")], &tmp);
+    let (ok, stdout, stderr) = run_pt(
+        &["manage_workspace_index_config", tmp.to_str().expect("utf8")],
+        &tmp,
+    );
     assert!(ok, "config default failed: {stderr}");
     let j: Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(j["cooldown_secs"].as_u64(), Some(300));
@@ -284,7 +316,7 @@ fn test_cli_config_sets_cooldown_seconds() {
     // Persist cooldown_secs = 1 (immediate reindex on code change)
     let (ok, stdout, stderr) = run_pt(
         &[
-            "config",
+            "manage_workspace_index_config",
             "--cooldown-secs",
             "1",
             tmp.to_str().expect("utf8"),
@@ -297,7 +329,10 @@ fn test_cli_config_sets_cooldown_seconds() {
     assert_eq!(j2["source"].as_str(), Some("config_file"));
 
     // Subsequent read reflects persisted value
-    let (ok, stdout, stderr) = run_pt(&["config", tmp.to_str().expect("utf8")], &tmp);
+    let (ok, stdout, stderr) = run_pt(
+        &["manage_workspace_index_config", tmp.to_str().expect("utf8")],
+        &tmp,
+    );
     assert!(ok, "config readback failed: {stderr}");
     let j3: Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(j3["cooldown_secs"].as_u64(), Some(1));
@@ -306,7 +341,7 @@ fn test_cli_config_sets_cooldown_seconds() {
     // Invalid value fails with non-zero exit and preserves persisted file
     let (ok_bad, _, _) = run_pt(
         &[
-            "config",
+            "manage_workspace_index_config",
             "--cooldown-secs",
             "-5",
             tmp.to_str().expect("utf8"),

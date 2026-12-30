@@ -134,3 +134,19 @@ Setup and helper commands: `reindex`, `config`, `sop`, `cbm`. `lookup` is an old
 
 **What this shows:** `callees Shop::buy` lists `save` and `send`, but never says that `save` always finishes first.
 That is the missing order.
+
+
+---
+
+## 2026-12-30 — v2.1.7 built & verified (four-word CLI + CBM bridge + surfaced MIR guard release)
+
+### Decisions locked in
+1. **Pure four-word `a_b_c_d` CLI surface (20 commands), no legacy aliases.** Every old short verb (`index`, `def`, `hazards`, `inspect`, `cbm`, etc.) now exits `2`.
+2. **Fixed CBM bridge (`cbm_bridge.rs`):** `index_workspace_code_graph` parses CBM's actual JSON stdout (`project`, `nodes`, `edges`, `status`) instead of guessing from the path, persists `cbm_project_name` in `v2_index_metadata`, and auto-injects `--project` into `show_workspace_architecture_map`, `search_workspace_code_graph`, `trace_workspace_call_path`, and `run_codebase_memory_tool`.
+3. **Surfaced hidden MIR truth:** `negative_guard_released_before_call` is now mapped to `lock_guards_released` (visible in default output and `--kind guard`) alongside a concise `hazard_summary` array in both `check_function_mir_hazards` and `inspect_symbol_full_context`.
+4. **Deferred to v2.1.8:** persistent MIR CFG edges and cross-function path checking.
+
+### Live verification
+- **`~/work/shop`:** `rebuild_workspace_code_graph` indexed CBM (`home-ubuntu-work-shop`, 24 nodes, 40 edges); `show_workspace_architecture_map` succeeded without `--project`; `check_function_mir_hazards Shop::save` reported held lock at line 22, implicit drop/unwind at line 23, and panic at line 21 in `hazard_summary`.
+- **`~/work/mr` (mini-redis):** `rebuild_workspace_code_graph` indexed CBM (`home-ubuntu-work-mr`, 354 nodes, 1,254 edges); `check_function_mir_hazards Db::set --kind guard` surfaced `lock proved released before call at src/db.rs:217: Notify::notify_one` in `hazard_summary` and `lock_guards_released`.
+- **Gates:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and full workspace `cargo test` all green.

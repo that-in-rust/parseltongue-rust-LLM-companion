@@ -147,7 +147,11 @@ fn test_build_guidance_example_queries() {
         Some("FastCodec"),
         Some("src/lib.rs"),
     );
-    assert!(payload.sop_reminder.contains("parseltongue sop"));
+    assert!(
+        payload
+            .sop_reminder
+            .contains("parseltongue show_agent_operating_guide")
+    );
     assert!(
         payload
             .sop_reminder
@@ -160,7 +164,7 @@ fn test_build_guidance_example_queries() {
     );
     let joined = payload.example_queries.join("\n");
     assert!(joined.contains("--features serde"));
-    assert!(joined.contains("parseltongue inspect FastCodec"));
+    assert!(joined.contains("parseltongue inspect_symbol_full_context FastCodec"));
     assert!(joined.contains("v2_trait_impls"));
     assert!(joined.contains("v2_mir_control_flow"));
     assert!(joined.contains("v2_diagnostics"));

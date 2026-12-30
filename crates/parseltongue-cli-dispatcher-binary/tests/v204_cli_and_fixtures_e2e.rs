@@ -44,7 +44,7 @@ fn test_fixture1_itoa_macro_impls_and_empty_diags() {
     copy_dir_recursive(&workspace_root().join("test-fixtures/fixture-1/itoa"), &fx1);
 
     let idx = Command::new(parseltongue_bin())
-        .args(["index", fx1.to_str().unwrap()])
+        .args(["index_workspace_code_graph", fx1.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -64,7 +64,7 @@ fn test_fixture1_itoa_macro_impls_and_empty_diags() {
 
     let insp = Command::new(parseltongue_bin())
         .args([
-            "inspect",
+            "inspect_symbol_full_context",
             "--full",
             "--limit",
             "0",
@@ -96,7 +96,7 @@ fn test_fixture1_itoa_macro_impls_and_empty_diags() {
     // Unconditional 0-row v2_diagnostics query must succeed without Catalog Error
     let sql = Command::new(parseltongue_bin())
         .args([
-            "sql",
+            "run_readonly_sql_query",
             "SELECT COUNT(*) AS n FROM v2_diagnostics",
             fx1.to_str().unwrap(),
         ])
@@ -117,7 +117,7 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
 
     // 1. Default index discovers both features + proc-macro target
     let idx1 = Command::new(parseltongue_bin())
-        .args(["index", fx2.to_str().unwrap()])
+        .args(["index_workspace_code_graph", fx2.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -146,7 +146,7 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
     // 2. Inspect inactive file under default features gives feature hint
     let insp_file = Command::new(parseltongue_bin())
         .args([
-            "inspect",
+            "inspect_symbol_full_context",
             "codec-core/src/serde_bridge.rs",
             fx2.to_str().unwrap(),
         ])
@@ -165,7 +165,7 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
     // 3. Index with --features audit,serde_mode and inspect FastCodec in one call
     let idx2 = Command::new(parseltongue_bin())
         .args([
-            "index",
+            "index_workspace_code_graph",
             "--features",
             "audit,serde_mode",
             fx2.to_str().unwrap(),
@@ -174,7 +174,11 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
         .unwrap();
     assert!(idx2.status.success());
     let insp_sym = Command::new(parseltongue_bin())
-        .args(["inspect", "FastCodec", fx2.to_str().unwrap()])
+        .args([
+            "inspect_symbol_full_context",
+            "FastCodec",
+            fx2.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(insp_sym.status.success());
@@ -200,7 +204,11 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
 
     // 3b. Feature-gated symbol absent from default-feature RA still resolves via v2_edges fallback
     let insp_feat = Command::new(parseltongue_bin())
-        .args(["inspect", "encode_framed_json", fx2.to_str().unwrap()])
+        .args([
+            "inspect_symbol_full_context",
+            "encode_framed_json",
+            fx2.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(insp_feat.status.success());
@@ -219,7 +227,7 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
     src.push_str("\n// minor edit\n");
     fs::write(&lib_rs, src).unwrap();
     let cd = Command::new(parseltongue_bin())
-        .args(["index", fx2.to_str().unwrap()])
+        .args(["index_workspace_code_graph", fx2.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(cd.status.success());
@@ -228,7 +236,7 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
     assert_eq!(jcd["freshness"], "stale");
 
     let reidx = Command::new(parseltongue_bin())
-        .args(["reindex", fx2.to_str().unwrap()])
+        .args(["rebuild_workspace_code_graph", fx2.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(reidx.status.success());
@@ -239,7 +247,7 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
     // Clean fresh-store reindex wiped the prior audit,serde_mode shard
     let meta_sql = Command::new(parseltongue_bin())
         .args([
-            "sql",
+            "run_readonly_sql_query",
             "SELECT features_csv FROM v2_index_metadata",
             fx2.to_str().unwrap(),
         ])
@@ -255,7 +263,12 @@ fn test_fixture2_multifeature_inspect_cooldown_and_cbm_guardrail() {
 
     // 5. CBM guardrail rejects hallucinated tool name with exit code 2
     let bad_cbm = Command::new(parseltongue_bin())
-        .args(["cbm", "search_pattern", "--pattern", "Codec"])
+        .args([
+            "run_codebase_memory_tool",
+            "search_pattern",
+            "--pattern",
+            "Codec",
+        ])
         .output()
         .unwrap();
     assert_eq!(bad_cbm.status.code(), Some(2));

@@ -146,9 +146,12 @@ fn fixture(include_tests: bool) -> tempfile::TempDir {
     .unwrap();
     fs::write(ws.path().join("src/lib.rs"), SOURCE).unwrap();
     let index = if include_tests {
-        query(ws.path(), &["index", "."])
+        query(ws.path(), &["index_workspace_code_graph", "."])
     } else {
-        query(ws.path(), &["index", ".", "--no-tests"])
+        query(
+            ws.path(),
+            &["index_workspace_code_graph", ".", "--no-tests"],
+        )
     };
     assert_eq!(
         index["targets_succeeded"],
@@ -165,7 +168,16 @@ fn panic_sites_match_sql() {
     let mut expected = vec![3, 4, 5, 6, 7, 8, 9, 11, 13, 16];
     expected.extend(52..=65);
     expected.extend([68, 70]);
-    let output = query(ws, &["hazards", "src/lib.rs", "--kind", "panic", "--full"]);
+    let output = query(
+        ws,
+        &[
+            "check_function_mir_hazards",
+            "src/lib.rs",
+            "--kind",
+            "panic",
+            "--full",
+        ],
+    );
     let lines = |rows: &Value| {
         rows.as_array()
             .unwrap()
@@ -182,7 +194,7 @@ fn panic_sites_match_sql() {
     let capped = query(
         ws,
         &[
-            "hazards",
+            "check_function_mir_hazards",
             "src/lib.rs",
             "--kind",
             "panic",
@@ -195,7 +207,7 @@ fn panic_sites_match_sql() {
     let stored = query(
         ws,
         &[
-            "sql",
+            "run_readonly_sql_query",
             "SELECT line_start FROM v2_mir_control_flow WHERE relation='panic_abort' AND file_path='src/lib.rs' ORDER BY line_start",
         ],
     );
@@ -203,7 +215,7 @@ fn panic_sites_match_sql() {
     let inspect = query(
         ws,
         &[
-            "inspect",
+            "inspect_symbol_full_context",
             "probe::paths",
             "--sections",
             "hazards",
@@ -214,7 +226,10 @@ fn panic_sites_match_sql() {
     );
     assert_eq!(lines(&inspect["mir_hazards"]["panic_abort"]), expected[..7]);
     assert_eq!(
-        query(ws, &["hazards", "safe", "--kind", "panic"])["total"],
+        query(
+            ws,
+            &["check_function_mir_hazards", "safe", "--kind", "panic"]
+        )["total"],
         0
     );
 }
@@ -223,7 +238,16 @@ fn panic_sites_match_sql() {
 fn test_delegate_nested_closure_hazards() {
     let ws = fixture(true);
     for symbol in ["via_closure", "probe::via_closure", "Parse::parse"] {
-        let result = query(ws.path(), &["hazards", symbol, "--kind", "try", "--full"]);
+        let result = query(
+            ws.path(),
+            &[
+                "check_function_mir_hazards",
+                symbol,
+                "--kind",
+                "try",
+                "--full",
+            ],
+        );
         assert_eq!(result["totals"]["rows"], 2, "{result}");
     }
 }
@@ -231,7 +255,10 @@ fn test_delegate_nested_closure_hazards() {
 #[test]
 fn test_disclose_dynamic_method_candidates() {
     let ws = fixture(false);
-    let output = query(ws.path(), &["hazards", "thin_dyn", "--kind", "try"]);
+    let output = query(
+        ws.path(),
+        &["check_function_mir_hazards", "thin_dyn", "--kind", "try"],
+    );
     assert_eq!(output["delegation_ambiguous"], true, "{output}");
     assert_eq!(output["total"], 1, "{output}");
 }
@@ -241,13 +268,24 @@ fn test_follow_wrapper_plain_drops() {
     let ws = fixture(false);
     let output = query(
         ws.path(),
-        &["hazards", "own_then_delegate", "--kind", "try"],
+        &[
+            "check_function_mir_hazards",
+            "own_then_delegate",
+            "--kind",
+            "try",
+        ],
     );
     assert_eq!(output["total"], 1, "{output}");
     assert_eq!(output["mir_hazards"]["implicit_try"][0]["line_start"], 45);
     let drops = query(
         ws.path(),
-        &["hazards", "own_then_delegate", "--kind", "drop", "--full"],
+        &[
+            "check_function_mir_hazards",
+            "own_then_delegate",
+            "--kind",
+            "drop",
+            "--full",
+        ],
     );
     assert_eq!(drops["hazard_scope"], "direct", "{drops}");
 }
@@ -257,14 +295,22 @@ fn delegation_selects_receiver_method() {
     let ws = fixture(false);
     let ws = ws.path();
     for symbol in ["wrapper", "probe::wrapper", "twice"] {
-        let output = query(ws, &["hazards", symbol, "--full"]);
+        let output = query(ws, &["check_function_mir_hazards", symbol, "--full"]);
         assert_eq!(output["hazard_scope"], "delegated_1hop", "{output}");
         assert_eq!(output["totals"]["rows"], 1, "{output}");
         assert_eq!(output["mir_hazards"]["implicit_try"][0]["line_start"], 34);
     }
-    let safe = query(ws, &["hazards", "safe_wrapper"]);
+    let safe = query(ws, &["check_function_mir_hazards", "safe_wrapper"]);
     assert_eq!(safe["total"], 0, "{safe}");
-    let generic = query(ws, &["inspect", "generic", "--sections", "hazards"]);
+    let generic = query(
+        ws,
+        &[
+            "inspect_symbol_full_context",
+            "generic",
+            "--sections",
+            "hazards",
+        ],
+    );
     assert_eq!(
         generic["mir_hazards"]["delegation_ambiguous"], true,
         "{generic}"
@@ -277,13 +323,16 @@ fn delegation_selects_receiver_method() {
         1
     );
     for symbol in ["indirect", "probe::inner::fallible", "inner::fallible"] {
-        let output = query(ws, &["hazards", symbol, "--full"]);
+        let output = query(ws, &["check_function_mir_hazards", symbol, "--full"]);
         assert_eq!(output["totals"]["rows"], 1, "{output}");
         assert_eq!(output["mir_hazards"]["implicit_try"][0]["line_start"], 45);
     }
-    let qualified = query(ws, &["hazards", "probe::unique::only"]);
+    let qualified = query(ws, &["check_function_mir_hazards", "probe::unique::only"]);
     assert_eq!(qualified["totals"]["rows"], 1, "{qualified}");
-    assert_eq!(query(ws, &["hazards", "probe::sibling::only"])["total"], 0);
+    assert_eq!(
+        query(ws, &["check_function_mir_hazards", "probe::sibling::only"])["total"],
+        0
+    );
 }
 
 #[test]
@@ -293,17 +342,23 @@ fn distinct_columns_and_builds_survive_deduplication() {
     let stored = query(
         ws,
         &[
-            "sql",
+            "run_readonly_sql_query",
             "SELECT build_config FROM v2_mir_control_flow WHERE relation='implicit_try' AND line_start=34",
         ],
     );
     assert_eq!(stored["row_count"], 2);
     assert_eq!(
-        query(ws, &["hazards", "twice", "--full"])["totals"]["rows"],
+        query(ws, &["check_function_mir_hazards", "twice", "--full"])["totals"]["rows"],
         stored["row_count"]
     );
-    assert_eq!(query(ws, &["hazards", "twice"])["totals"]["rows"], 1);
-    let pair = query(ws, &["hazards", "pair", "--kind", "panic"]);
+    assert_eq!(
+        query(ws, &["check_function_mir_hazards", "twice"])["totals"]["rows"],
+        1
+    );
+    let pair = query(
+        ws,
+        &["check_function_mir_hazards", "pair", "--kind", "panic"],
+    );
     let sites = pair["mir_hazards"]["panic_abort"].as_array().unwrap();
     assert_eq!(sites.len(), 2, "{pair}");
     assert_ne!(sites[0]["col_start"], sites[1]["col_start"]);
@@ -312,7 +367,15 @@ fn distinct_columns_and_builds_survive_deduplication() {
 #[test]
 fn workspace_panics_survive_dependency_collisions() {
     let ws = fixture(false);
-    let inspect = query(ws.path(), &["inspect", "abort", "--sections", "hazards"]);
+    let inspect = query(
+        ws.path(),
+        &[
+            "inspect_symbol_full_context",
+            "abort",
+            "--sections",
+            "hazards",
+        ],
+    );
     assert_eq!(inspect["dependency_collisions"], 1, "{inspect}");
     assert_eq!(
         inspect["mir_hazards"]["panic_abort"][0]["line_start"], 11,
@@ -321,7 +384,14 @@ fn workspace_panics_survive_dependency_collisions() {
     for name in ["abort", "probe::abort"] {
         let result = query(
             ws.path(),
-            &["hazards", name, "--kind", "panic", "--file", "src/lib.rs"],
+            &[
+                "check_function_mir_hazards",
+                name,
+                "--kind",
+                "panic",
+                "--file",
+                "src/lib.rs",
+            ],
         );
         assert_eq!(result["total"], 1, "{result}");
     }
@@ -331,7 +401,10 @@ fn workspace_panics_survive_dependency_collisions() {
 fn qualified_impl_hazards_respect_namespace() {
     let ws = fixture(false);
     for name in ["Read::read", "probe::Read::read"] {
-        let result = query(ws.path(), &["hazards", name, "--kind", "try"]);
+        let result = query(
+            ws.path(),
+            &["check_function_mir_hazards", name, "--kind", "try"],
+        );
         assert_eq!(result["total"], 1, "{result}");
     }
     for name in [
@@ -339,7 +412,7 @@ fn qualified_impl_hazards_respect_namespace() {
         "probe::other::Read::read",
         "wrong::Read",
     ] {
-        let result = query(ws.path(), &["hazards", name, "--full"]);
+        let result = query(ws.path(), &["check_function_mir_hazards", name, "--full"]);
         assert_eq!(result["totals"]["rows"], 0, "{result}");
     }
 }
@@ -348,15 +421,25 @@ fn qualified_impl_hazards_respect_namespace() {
 fn test_body_owns_panics() {
     let ws = fixture(true);
     for name in ["test_body", "test_body#1", "probe::test_body#1"] {
-        let result = query(ws.path(), &["hazards", name, "--kind", "panic"]);
+        let result = query(
+            ws.path(),
+            &["check_function_mir_hazards", name, "--kind", "panic"],
+        );
         assert_eq!(result["hazard_scope"], "direct", "{result}");
         assert_eq!(result["total"], 1, "{result}");
     }
     for name in ["wrong::test_body#1", "test_body#2", "probe::abort#1"] {
-        assert_eq!(query(ws.path(), &["hazards", name])["total"], 0, "{name}");
+        assert_eq!(
+            query(ws.path(), &["check_function_mir_hazards", name])["total"],
+            0,
+            "{name}"
+        );
     }
     for name in ["test_delegate", "probe::test_delegate#1"] {
-        let result = query(ws.path(), &["hazards", name, "--kind", "panic"]);
+        let result = query(
+            ws.path(),
+            &["check_function_mir_hazards", name, "--kind", "panic"],
+        );
         assert_eq!(result["hazard_scope"], "delegated_1hop", "{result}");
         assert_eq!(result["mir_hazards"]["panic_abort"][0]["line_start"], 11);
     }
@@ -372,7 +455,10 @@ fn qualified_async_methods_retain_tries() {
         ("other::Connection::read_frame", 1),
         ("wrong::Connection::read_frame", 0),
     ] {
-        let result = query(ws.path(), &["hazards", name, "--kind", "try"]);
+        let result = query(
+            ws.path(),
+            &["check_function_mir_hazards", name, "--kind", "try"],
+        );
         assert_eq!(result["total"], count, "{result}");
     }
 }

@@ -1631,7 +1631,7 @@ fn test_cfg_hint_requires_span_verified_feature_evidence() {
         .as_str()
         .unwrap_or_else(|| panic!("expected hint: {serde_file}"));
     assert!(
-        hint.contains("parseltongue index --features serde"),
+        hint.contains("parseltongue index_workspace_code_graph --features serde"),
         "{hint}"
     );
     assert!(!hint.contains("alloc"), "{hint}");

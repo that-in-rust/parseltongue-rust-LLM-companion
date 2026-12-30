@@ -1,13 +1,16 @@
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod cbm_bridge;
+
 use parseltongue_core_row_types::{
     BuildConfigIdentityKey, DEFAULT_INDEX_COOLDOWN_SECS, EvidenceProvenanceKind,
     SnapshotFreshnessState, V2CooldownEvaluationResult, V2IndexMetadataRecord,
-    V2SymbolLookupRequest, V2WorkspaceIndexConfig,
+    V2WorkspaceIndexConfig,
 };
 use parseltongue_table_store_traits::{
     V2AdjacencyQueryPort, V2AdjacencyWritePort, V2StoreQueryError,
@@ -17,26 +20,25 @@ use parseltongue_v2_rustc_adapter::{
     VendorTool, build_cli_guidance_payload, collect_workspace_rs_files,
     compute_manifest_max_mtime_ns, compute_workspace_file_stamp, evaluate_reindex_cooldown_gate,
     evaluate_workspace_metadata_freshness, execute_cfg_status_query, execute_diagnostics_query,
-    execute_file_outline, execute_ranked_symbol_lookup, execute_readonly_sql_json_bounded,
-    execute_symbol_callees, execute_symbol_callers, execute_symbol_defs, execute_symbol_hazards,
-    execute_symbol_impls, execute_symbol_refs, execute_unified_symbol_inspect_with_options,
-    extract_build_ra_diagnostics, filter_workspace_only_edges, inspect_database_schema_json,
-    inspect_database_schema_summary, materialize_workspace_trait_impls,
-    merge_zero_call_macro_impls, read_current_rustc_version, read_optional_git_revision,
-    read_snapshot_index_metadata, read_workspace_index_config, resolve_effective_cooldown_secs,
-    resolve_vendor_binary, resolve_vendor_binary_detailed, third_party_licenses_text,
-    validate_cbm_tool_name, write_workspace_index_config,
+    execute_file_outline, execute_readonly_sql_json_bounded, execute_symbol_callees,
+    execute_symbol_callers, execute_symbol_defs, execute_symbol_hazards, execute_symbol_impls,
+    execute_symbol_refs, execute_unified_symbol_inspect_with_options, extract_build_ra_diagnostics,
+    filter_workspace_only_edges, inspect_database_schema_json, inspect_database_schema_summary,
+    materialize_workspace_trait_impls, merge_zero_call_macro_impls, read_current_rustc_version,
+    read_optional_git_revision, read_snapshot_index_metadata, read_workspace_index_config,
+    resolve_effective_cooldown_secs, resolve_vendor_binary_detailed, third_party_licenses_text,
+    write_workspace_index_config,
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
-const SOP_COMMAND: &str = "parseltongue sop";
+const SOP_COMMAND: &str = "parseltongue show_agent_operating_guide";
 
 /// Placeholder the adapter falls back to when no symbol hint is available; never shown to agents.
 const GUIDANCE_PLACEHOLDER_SYMBOL: &str = "MyType";
@@ -127,38 +129,42 @@ fn usage_text() -> String {
     format!(
         "Parseltongue v{} — Rust Compiler-Grounded Graph & DuckDB Companion to Codebase Memory MCP
 
-Usage:
-  parseltongue index [WORKSPACE] [--features F1,F2] [--all-features] [--package PKG] [--tests | --no-tests | --all-targets]
-                     [--cooldown-secs 300] [--force] [--no-hints]
+Usage (explicit four-word commands):
+  parseltongue index_workspace_code_graph [WORKSPACE] [--features F1,F2] [--all-features] [--package PKG]
+                                          [--tests | --no-tests | --all-targets] [--cooldown-secs 300] [--force] [--no-hints]
       Index via CBM + rustc THIR/MIR + rust-analyzer LSIF/diagnostics -> <WORKSPACE>/.parseltongue/graph.duckdb
       --tests        also index lib-test and integration-test targets (default for a single-package
                      workspace or when --package is given; multi-crate workspaces default to --no-tests)
       --no-tests     index lib/bin targets only
       --all-targets  --tests plus bench targets
-  parseltongue reindex [WORKSPACE] [FLAGS...]
-      Manual immediate clean rebuild (bypasses cooldown; same flags as index)
-  parseltongue config [--cooldown-secs N] [WORKSPACE]
+  parseltongue rebuild_workspace_code_graph [WORKSPACE] [FLAGS...]
+      Manual immediate clean rebuild (bypasses cooldown; same flags as index_workspace_code_graph)
+  parseltongue manage_workspace_index_config [--cooldown-secs N] [WORKSPACE]
       Show or persist per-repo index settings in <WORKSPACE>/.parseltongue/config.json (default cooldown: 300s)
 
-Focused read-only queries (one section each, JSON with {{total, returned, truncated}}; --limit default {focused_limit}, 0 = unbounded):
-{focused_verbs}  parseltongue lookup <SYMBOL> ...
-      Compatibility alias for `def` (also accepts the legacy --line N hint)
+Wide-map queries (Codebase Memory, auto-linked to workspace snapshot):
+  parseltongue show_workspace_architecture_map [WORKSPACE] [--aspects A,B] [--path PREFIX] [--format tree|json]
+      High-level workspace architecture summary via Codebase Memory
+  parseltongue search_workspace_code_graph <PATTERN> [WORKSPACE] [--label L] [--file-pattern P] [--limit N]
+      Search workspace symbols and code graph via Codebase Memory
+  parseltongue trace_workspace_call_path <FUNCTION_NAME> [WORKSPACE] [--direction inbound|outbound|both] [--depth N] [--mode calls|data_flow] [--format tree|json]
+      Trace multi-hop call or data-flow paths via Codebase Memory
+  parseltongue run_codebase_memory_tool <TOOL> [ARGS...]
+      Validated passthrough to codebase-memory-mcp cli (auto-injects --project when omitted)
 
-Summary card, SQL, and schema:
-  parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag,outline] [--limit N]
-                       [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]
+Focused compiler-grounded queries (one section each, JSON with {{total, returned, truncated}}; --limit default {focused_limit}, 0 = unbounded):
+{focused_verbs}
+Summary card, SQL, schema, and agent guide:
+  parseltongue inspect_symbol_full_context <SYMBOL_OR_FILE> [--file PATH] [--sections defs,impls,calls,hazards,cfg,diag,outline] [--limit N]
+                                           [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]
       Compact context card: --limit per section (default 5, 0 = unbounded), --max-bytes (default 8192),
       --workspace-only (default) hides dependency rows, --full lifts the per-section caps
-  parseltongue sql \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]
+  parseltongue run_readonly_sql_query \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]
       Read-only SQL against <WORKSPACE>/.parseltongue/graph.duckdb; --limit default {sql_limit} (0 = unbounded),
       JSON reports {{row_count, total_rows, truncated}}; tsv prints a header line plus tab-separated rows
-  parseltongue schema [--json] [--hints | --no-hints] [WORKSPACE]
+  parseltongue show_duckdb_graph_schema [--json] [--hints | --no-hints] [WORKSPACE]
       Print DuckDB tables, views, columns, and enum values (text card, or JSON with --json)
-
-Companion tools:
-  parseltongue cbm <TOOL> <ARGS...>
-      Forward arguments to vendored codebase-memory-mcp cli (with verb guardrails)
-  parseltongue sop [--install [--repo [DIR] | --global]]
+  parseltongue show_agent_operating_guide [--install [--repo [DIR] | --global]]
       Read the embedded agent guide and worked CLI examples, or install it as an agent skill
 
 Flags:
@@ -168,8 +174,8 @@ Flags:
   --hints          Always attach sop_reminder / example_queries / agent_sop to a query response
   --no-hints       Never attach guidance (same as PARSELTONGUE_HINTS=0)
 
-Hints policy: guidance is attached to index/reindex output and to empty query results only;
-non-empty query responses stay quiet unless --hints is passed. WORKSPACE defaults to `.`.
+Hints policy: guidance is attached to index/rebuild output and to empty query results only;
+non-empty query responses stay quiet unless --hints is passed. WORKSPACE defaults to `.'.
 
 Exit codes: 0 ok | 1 unrecovered build/tool failure | 2 malformed CLI/SQL | 3 not found | 4 DB/IO error
 ",
@@ -227,38 +233,6 @@ fn ensure_parseltongue_gitignore(dir: &Path) -> io::Result<()> {
         std::fs::write(gitignore, "*\n")?;
     }
     Ok(())
-}
-
-fn run_cbm_index_step(workspace_root: &Path) -> (bool, Option<String>) {
-    let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
-        return (
-            false,
-            Some("codebase-memory-mcp binary not found in vendor cache or PATH".to_string()),
-        );
-    };
-    let abs_root = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
-    let output = Command::new(&cbm_bin)
-        .args(["cli", "index_repository", "--repo-path"])
-        .arg(&abs_root)
-        .args(["--mode", "full"])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => (true, None),
-        Ok(out) => (
-            false,
-            Some(format!(
-                "codebase-memory-mcp index_repository failed (exit {:?}): {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
-        ),
-        Err(err) => (
-            false,
-            Some(format!("failed launching codebase-memory-mcp: {err}")),
-        ),
-    }
 }
 
 /// Pick a real indexed symbol for example queries so guidance never shows a placeholder.
@@ -389,16 +363,6 @@ fn resolve_include_tests_default(
     } else {
         has_explicit_package || workspace_package_count <= 1
     }
-}
-
-fn derive_cbm_project_name(workspace_root: &Path) -> String {
-    let abs = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
-    abs.display()
-        .to_string()
-        .trim_start_matches('/')
-        .replace(['/', '\\'], "-")
 }
 
 fn parse_index_args(args: &[String], force_default: bool) -> Result<ParsedIndexArgs, String> {
@@ -752,7 +716,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
                 payload["modified_files"] = json!(modified_files);
                 if !no_hints {
                     payload["hint"] = json!(
-                        "Run parseltongue reindex (or index --force) to bypass the cooldown immediately."
+                        "Run parseltongue rebuild_workspace_code_graph (or index_workspace_code_graph --force) to bypass the cooldown immediately."
                     );
                 }
             }
@@ -796,12 +760,12 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
     let mut ra_version: Option<String> = None;
     let mut ra_fallback_error: Option<String> = None;
 
-    let ((cbm_indexed, cbm_error), ra_enrichment_res, ra_diag_res) = std::thread::scope(|scope| {
+    let (cbm_outcome, ra_enrichment_res, ra_diag_res) = std::thread::scope(|scope| {
         let ws_ref = &workspace_root;
         let cbm_handle = scope.spawn(move || {
             let _ = writeln!(io::stderr(), "[cbm] indexing {}", ws_ref.display());
-            let res = run_cbm_index_step(ws_ref);
-            let _ = writeln!(io::stderr(), "[cbm] done (indexed={})", res.0);
+            let res = cbm_bridge::run_cbm_index_step(ws_ref);
+            let _ = writeln!(io::stderr(), "[cbm] done (indexed={})", res.indexed);
             res
         });
         let ra_enrich_handle = scope.spawn(move || {
@@ -917,17 +881,25 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             }
         }
 
-        let cbm_out = cbm_handle.join().unwrap_or_else(|_| {
-            (
-                false,
-                Some("codebase-memory-mcp thread panicked".to_string()),
-            )
-        });
+        let cbm_out = cbm_handle
+            .join()
+            .unwrap_or_else(|_| cbm_bridge::CbmIndexOutcome {
+                indexed: false,
+                project_name: None,
+                nodes: None,
+                edges: None,
+                error: Some("codebase-memory-mcp thread panicked".to_string()),
+            });
         let ra_out = ra_enrich_handle.join().ok().and_then(Result::ok);
         let diag_out = ra_diag_handle.join().ok().and_then(Result::ok);
         (cbm_out, ra_out, diag_out)
     });
 
+    let cbm_indexed = cbm_outcome.indexed;
+    let cbm_project_name = cbm_outcome.project_name.clone();
+    let cbm_nodes = cbm_outcome.nodes;
+    let cbm_edges = cbm_outcome.edges;
+    let cbm_error = cbm_outcome.error;
     let mut ra_symbols_indexed = 0usize;
     let mut ra_references_indexed = 0usize;
     let ra_coverage = analyzer_coverage(&effective_features);
@@ -1062,11 +1034,7 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
             available_features_json: serde_json::to_string(&available_features)
                 .unwrap_or_else(|_| "[]".to_string()),
             indexed_packages_csv: indexed_packages_csv.clone(),
-            cbm_project_name: if cbm_indexed {
-                Some(derive_cbm_project_name(&workspace_root))
-            } else {
-                None
-            },
+            cbm_project_name: cbm_project_name.clone(),
             ra_lsif_status: ra_lsif_status.clone(),
             ra_diagnostics_status: ra_diagnostics_status.clone(),
             manifest_mtime_ns: post_manifest_mtime_ns.max(live_manifest_mtime_ns),
@@ -1119,7 +1087,9 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         "cooldown_skipped": false,
         "freshness": snapshot_freshness.as_str(),
         "cbm_indexed": cbm_indexed,
-        "cbm_project_name": if cbm_indexed { Some(derive_cbm_project_name(&workspace_root)) } else { None },
+        "cbm_project_name": cbm_project_name,
+        "cbm_nodes": cbm_nodes,
+        "cbm_edges": cbm_edges,
         "cbm_error": cbm_error,
         "targets_discovered": targets.len(),
         "targets_skipped": targets_skipped,
@@ -1160,49 +1130,6 @@ fn run_index_command(args: &[String], clean_reindex: bool) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
-    }
-}
-
-fn run_cbm_command(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        let _ = writeln!(
-            io::stderr(),
-            "missing arguments for parseltongue cbm <TOOL> <ARGS...>"
-        );
-        return ExitCode::from(2);
-    }
-    let has_cbm_override = std::env::var_os("PARSELTongue_CBM_BIN").is_some()
-        || std::env::var_os("PARSELTONGUE_CBM_BIN").is_some();
-    if !has_cbm_override
-        && let Some(first_arg) = args.first()
-        && let Err(msg) = validate_cbm_tool_name(first_arg)
-    {
-        let _ = writeln!(io::stderr(), "{msg}");
-        return ExitCode::from(2);
-    }
-    let Some(cbm_bin) = resolve_vendor_binary(VendorTool::CodebaseMemoryMcp) else {
-        let _ = writeln!(
-            io::stderr(),
-            "codebase-memory-mcp binary not found in vendor cache or PATH"
-        );
-        return ExitCode::from(1);
-    };
-    let status = Command::new(&cbm_bin)
-        .arg("cli")
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
-    match status {
-        Ok(s) => {
-            let code = s.code().unwrap_or(1);
-            ExitCode::from(u8::try_from(code).unwrap_or(1))
-        }
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "failed executing codebase-memory-mcp: {err}");
-            ExitCode::from(1)
-        }
     }
 }
 
@@ -1356,7 +1283,6 @@ const INSPECT_SECTION_CHOICES: [&str; 7] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FocusedVerb {
     Def,
-    Lookup,
     Callers,
     Callees,
     Impls,
@@ -1380,7 +1306,7 @@ struct FocusedVerbSpec {
 const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     FocusedVerbSpec {
         verb: FocusedVerb::Def,
-        name: "def",
+        name: "find_symbol_exact_definition",
         positional: "<SYMBOL>",
         positional_required: true,
         flags: &["--file", "--include-deps", "--limit"],
@@ -1388,7 +1314,7 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Callers,
-        name: "callers",
+        name: "list_symbol_incoming_callers",
         positional: "<SYMBOL>",
         positional_required: true,
         flags: &["--file", "--limit"],
@@ -1396,7 +1322,7 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Callees,
-        name: "callees",
+        name: "list_symbol_outgoing_callees",
         positional: "<SYMBOL>",
         positional_required: true,
         flags: &["--file", "--limit", "--internal-only"],
@@ -1404,7 +1330,7 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Impls,
-        name: "impls",
+        name: "list_trait_type_implementations",
         positional: "<TRAIT_OR_TYPE>",
         positional_required: true,
         flags: &["--file", "--limit", "--full"],
@@ -1412,15 +1338,15 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Hazards,
-        name: "hazards",
+        name: "check_function_mir_hazards",
         positional: "<SYMBOL_OR_FILE>",
         positional_required: true,
         flags: &["--file", "--kind", "--limit", "--full"],
-        summary: "Level-2 MIR hazards: implicit `?`, drops, live guards, vtables, slice ops, panic/abort (1-hop delegated)",
+        summary: "Level-2 MIR hazards: implicit `?`, drops/unwind, live & released guards, vtables, slice ops, panic/abort + readable summary",
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Cfg,
-        name: "cfg",
+        name: "check_feature_cfg_gates",
         positional: "[SYMBOL_OR_FILE]",
         positional_required: false,
         flags: &["--file", "--feature", "--limit"],
@@ -1428,7 +1354,7 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Diag,
-        name: "diag",
+        name: "list_workspace_compiler_diagnostics",
         positional: "[FILE]",
         positional_required: false,
         flags: &["--severity", "--include-inactive", "--limit"],
@@ -1436,7 +1362,7 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Refs,
-        name: "refs",
+        name: "list_symbol_reference_sites",
         positional: "<SYMBOL>",
         positional_required: true,
         flags: &["--file", "--include-deps", "--limit"],
@@ -1444,23 +1370,13 @@ const FOCUSED_VERB_SPECS: [FocusedVerbSpec; 9] = [
     },
     FocusedVerbSpec {
         verb: FocusedVerb::Outline,
-        name: "outline",
+        name: "list_file_symbol_outline",
         positional: "<FILE>",
         positional_required: true,
         flags: &["--limit"],
         summary: "Symbols and line spans of one file (zero call edges)",
     },
 ];
-
-/// `lookup` stays a compatibility alias for `def` and keeps its legacy `--line` hint.
-const LOOKUP_ALIAS_SPEC: FocusedVerbSpec = FocusedVerbSpec {
-    verb: FocusedVerb::Lookup,
-    name: "lookup",
-    positional: "<SYMBOL>",
-    positional_required: true,
-    flags: &["--file", "--include-deps", "--limit", "--line"],
-    summary: "Compatibility alias for `def`",
-};
 
 fn focused_flag_synopsis(flag: &str) -> String {
     match flag {
@@ -1505,7 +1421,6 @@ struct ParsedFocusedQuery {
     dir: PathBuf,
     opts: V2QueryOptions,
     hints: HintsMode,
-    line_hint: Option<u32>,
 }
 
 fn parse_focused_verb_args(
@@ -1515,7 +1430,6 @@ fn parse_focused_verb_args(
     let mut opts = V2QueryOptions::default();
     let mut explicit_limit = None;
     let mut hint_flags = HintFlags::default();
-    let mut line_hint: Option<u32> = None;
     let mut positionals: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1550,13 +1464,6 @@ fn parse_focused_verb_args(
                     "--severity" => {
                         opts.severity_filter =
                             Some(parse_choice_flag(value, valued, &DIAG_SEVERITY_CHOICES)?);
-                    }
-                    "--line" => {
-                        line_hint = Some(
-                            value
-                                .parse::<u32>()
-                                .map_err(|_| format!("invalid --line number: {value}"))?,
-                        );
                     }
                     other => return Err(format!("unknown option for {}: {other}", spec.name)),
                 }
@@ -1602,7 +1509,6 @@ fn parse_focused_verb_args(
         dir,
         opts,
         hints,
-        line_hint,
     })
 }
 
@@ -1670,37 +1576,6 @@ fn focused_response_is_empty(verb: FocusedVerb, response: &Value) -> bool {
 /// Merge the legacy v2.0.2 ranked-lookup keys (`match_quality`, `rows`, ...) into a `def`
 /// response so existing `lookup` consumers keep working. Returns whether the legacy payload
 /// carried any rows.
-fn merge_legacy_lookup_keys(
-    payload: &mut Value,
-    db_path: &Path,
-    symbol: &str,
-    parsed: &ParsedFocusedQuery,
-) -> bool {
-    let request = V2SymbolLookupRequest {
-        symbol: symbol.to_string(),
-        file_filter: parsed.opts.file_filter.clone(),
-        line_hint: parsed.line_hint,
-        limit: if parsed.opts.limit == 0 {
-            usize::from(u16::MAX)
-        } else {
-            parsed.opts.limit
-        },
-    };
-    let Ok(Value::Object(legacy)) = execute_ranked_symbol_lookup(db_path, &request) else {
-        return false;
-    };
-    let has_rows = legacy
-        .get("rows")
-        .and_then(Value::as_array)
-        .is_some_and(|rows| !rows.is_empty());
-    if let Some(target) = payload.as_object_mut() {
-        for (key, value) in legacy {
-            target.entry(key).or_insert(value);
-        }
-    }
-    has_rows
-}
-
 fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode {
     let parsed = match parse_focused_verb_args(spec, args) {
         Ok(parsed) => parsed,
@@ -1719,7 +1594,7 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
     let query = parsed.query.as_deref();
     let symbol = query.unwrap_or_default();
     let result = match spec.verb {
-        FocusedVerb::Def | FocusedVerb::Lookup => execute_symbol_defs(&db_path, dir, symbol, opts),
+        FocusedVerb::Def => execute_symbol_defs(&db_path, dir, symbol, opts),
         FocusedVerb::Callers => execute_symbol_callers(&db_path, dir, symbol, opts),
         FocusedVerb::Callees => execute_symbol_callees(&db_path, dir, symbol, opts),
         FocusedVerb::Impls => execute_symbol_impls(&db_path, dir, symbol, opts),
@@ -1729,7 +1604,7 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
         FocusedVerb::Refs => execute_symbol_refs(&db_path, dir, symbol, opts),
         FocusedVerb::Outline => execute_file_outline(&db_path, dir, symbol, opts),
     };
-    let mut payload = match result {
+    let payload = match result {
         Ok(payload) => payload,
         Err(err) => return report_query_error(&err),
     };
@@ -1737,17 +1612,12 @@ fn run_focused_verb_command(spec: &FocusedVerbSpec, args: &[String]) -> ExitCode
     if !db_path.exists() {
         return report_query_error(&V2StoreQueryError::DatasetNotFound {
             detail: format!(
-                "snapshot not found: {} (run `parseltongue index` first)",
+                "snapshot not found: {} (run `parseltongue index_workspace_code_graph` first)",
                 db_path.display()
             ),
         });
     }
-    let mut result_is_empty = focused_response_is_empty(spec.verb, &payload);
-    if spec.verb == FocusedVerb::Lookup
-        && merge_legacy_lookup_keys(&mut payload, &db_path, symbol, &parsed)
-    {
-        result_is_empty = false;
-    }
+    let result_is_empty = focused_response_is_empty(spec.verb, &payload);
     let (symbol_hint, file_hint) = match query {
         Some(q) if is_file_like_query(q) => (None, Some(q)),
         Some(q) => (Some(q), opts.file_filter.as_deref()),
@@ -1788,7 +1658,7 @@ fn parse_inspect_sections(csv: &str) -> Result<Vec<String>, String> {
     Ok(sections)
 }
 
-const INSPECT_USAGE: &str = "parseltongue inspect <SYMBOL_OR_FILE> [--file PATH] [--sections CSV] [--limit N] [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]";
+const INSPECT_USAGE: &str = "parseltongue inspect_symbol_full_context <SYMBOL_OR_FILE> [--file PATH] [--sections CSV] [--limit N] [--max-bytes N] [--workspace-only | --include-deps] [--full] [--hints | --no-hints] [WORKSPACE]";
 
 fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
     let mut opts = V2QueryOptions::default();
@@ -1849,7 +1719,6 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedFocusedQuery, String> {
         dir: PathBuf::from(dir),
         opts,
         hints,
-        line_hint: None,
     })
 }
 
@@ -1893,7 +1762,8 @@ fn run_inspect_command(args: &[String]) -> ExitCode {
     }
 }
 
-const SCHEMA_USAGE: &str = "parseltongue schema [--json] [--hints | --no-hints] [WORKSPACE]";
+const SCHEMA_USAGE: &str =
+    "parseltongue show_duckdb_graph_schema [--json] [--hints | --no-hints] [WORKSPACE]";
 
 fn run_schema_command(args: &[String]) -> ExitCode {
     let mut json_mode = false;
@@ -1963,7 +1833,7 @@ struct ParsedSqlArgs {
     hints: HintsMode,
 }
 
-const SQL_USAGE: &str = "parseltongue sql \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]";
+const SQL_USAGE: &str = "parseltongue run_readonly_sql_query \"<QUERY>\" [--limit N] [--format json|tsv] [--hints | --no-hints] [WORKSPACE]";
 
 fn parse_sql_args(args: &[String]) -> Result<ParsedSqlArgs, String> {
     let mut limit = DEFAULT_SQL_ROW_LIMIT;
@@ -2139,7 +2009,7 @@ fn run_sql_command(args: &[String]) -> ExitCode {
             if should_emit_query_guidance(parsed.hints, result_is_empty) {
                 let _ = writeln!(
                     io::stderr(),
-                    "hint: run `{SOP_COMMAND}` or `parseltongue schema` for tables, views, and worked queries"
+                    "hint: run `{SOP_COMMAND}` or `parseltongue show_duckdb_graph_schema` for tables, views, and worked queries"
                 );
             }
             ExitCode::SUCCESS
@@ -2355,15 +2225,19 @@ fn dispatch(args: &[String]) -> ExitCode {
             let _ = write!(io::stdout(), "{}", third_party_licenses_text());
             ExitCode::SUCCESS
         }
-        "sop" => run_sop_command(&args[1..]),
-        "index" => run_index_command(&args[1..], false),
-        "reindex" => run_index_command(&args[1..], true),
-        "config" => run_config_command(&args[1..]),
-        "inspect" => run_inspect_command(&args[1..]),
-        "lookup" => run_focused_verb_command(&LOOKUP_ALIAS_SPEC, &args[1..]),
-        "cbm" => run_cbm_command(&args[1..]),
-        "schema" => run_schema_command(&args[1..]),
-        "sql" => run_sql_command(&args[1..]),
+        "show_agent_operating_guide" => run_sop_command(&args[1..]),
+        "index_workspace_code_graph" => run_index_command(&args[1..], false),
+        "rebuild_workspace_code_graph" => run_index_command(&args[1..], true),
+        "manage_workspace_index_config" => run_config_command(&args[1..]),
+        "show_workspace_architecture_map" => {
+            cbm_bridge::run_show_workspace_architecture_map(&args[1..])
+        }
+        "search_workspace_code_graph" => cbm_bridge::run_search_workspace_code_graph(&args[1..]),
+        "trace_workspace_call_path" => cbm_bridge::run_trace_workspace_call_path(&args[1..]),
+        "run_codebase_memory_tool" => cbm_bridge::run_codebase_memory_tool(&args[1..]),
+        "inspect_symbol_full_context" => run_inspect_command(&args[1..]),
+        "show_duckdb_graph_schema" => run_schema_command(&args[1..]),
+        "run_readonly_sql_query" => run_sql_command(&args[1..]),
         other => {
             if let Some(spec) = FOCUSED_VERB_SPECS.iter().find(|spec| spec.name == other) {
                 return run_focused_verb_command(spec, &args[1..]);
@@ -2386,7 +2260,9 @@ fn main() -> ExitCode {
         stderr,
         "Agent guide: run `{SOP_COMMAND}` (docs/parseltongue-sop/SOP.md)."
     );
-    if args.as_slice() != ["sop"] && std::env::var("PARSELTONGUE_SOP").as_deref() == Ok("full") {
+    if args.as_slice() != ["show_agent_operating_guide"]
+        && std::env::var("PARSELTONGUE_SOP").as_deref() == Ok("full")
+    {
         let _ = write!(stderr, "{SOP}");
     }
     status
@@ -2496,7 +2372,7 @@ mod tests {
     fn test_parse_focused_verb_args_flags_and_positionals() {
         let hazards = FOCUSED_VERB_SPECS
             .iter()
-            .find(|s| s.name == "hazards")
+            .find(|s| s.name == "check_function_mir_hazards")
             .unwrap();
         let parsed = parse_focused_verb_args(
             hazards,
@@ -2519,14 +2395,10 @@ mod tests {
         assert_eq!(parsed.dir, PathBuf::from("."));
         assert!(!parsed.opts.include_deps);
         assert!(parse_focused_verb_args(def, &strings(&["alert", "--line", "3"])).is_err());
-        let lookup =
-            parse_focused_verb_args(&LOOKUP_ALIAS_SPEC, &strings(&["alert", "--line", "3"]))
-                .unwrap();
-        assert_eq!(lookup.line_hint, Some(3));
 
         let diag = FOCUSED_VERB_SPECS
             .iter()
-            .find(|s| s.name == "diag")
+            .find(|s| s.name == "list_workspace_compiler_diagnostics")
             .unwrap();
         let parsed = parse_focused_verb_args(diag, &strings(&["--include-inactive"])).unwrap();
         assert!(parsed.query.is_none() && parsed.opts.include_inactive);

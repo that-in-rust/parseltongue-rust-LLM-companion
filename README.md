@@ -4,7 +4,7 @@
 
 AI coding agents work better when they have a map of the code. Codebase Memory builds that map. Parseltongue adds what only the Rust compiler knows, and ships with Codebase Memory inside, in one binary.
 
-**v2.1.5** · [Download binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.5) · [CLI reference](#6-cli-reference) · [Build verification and limits](#8-build-verification-and-limits)
+**v2.1.7** · [Download binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.7) · [CLI reference](#6-cli-reference) · [Build verification and limits](#8-build-verification-and-limits)
 
 Built during my AI residency at Lossfunk. You do not need to know Rust to read this page.
 
@@ -14,10 +14,10 @@ From a Rust workspace, try these commands with a function name from your project
 
 ```sh
 parseltongue --version
-parseltongue index .
-parseltongue inspect main
-parseltongue callees main --internal-only
-parseltongue hazards main --kind panic
+parseltongue index_workspace_code_graph .
+parseltongue inspect_symbol_full_context main
+parseltongue list_symbol_outgoing_callees main --internal-only
+parseltongue check_function_mir_hazards main --kind panic
 ```
 
 **The story in four lines**
@@ -278,13 +278,13 @@ flowchart TD
     R --> D[("graph.duckdb")]
     RF --> D
     RA --> D
-    CS --> Q1["parseltongue cbm ..."]
-    D --> Q2["parseltongue inspect / sql"]
+    CS --> Q1["parseltongue run_codebase_memory_tool ..."]
+    D --> Q2["parseltongue inspect_symbol_full_context / sql"]
 ```
 
 > **Notes.**
-> - One command, `parseltongue index`, runs all three at the same time.
-> - CBM keeps its own graph. Parseltongue does not copy or change it. `parseltongue cbm ...` hands the command straight to CBM.
+> - One command, `parseltongue index_workspace_code_graph`, runs all three at the same time.
+> - CBM keeps its own graph. Parseltongue does not copy or change it. `parseltongue run_codebase_memory_tool ...` hands the command straight to CBM.
 > - rust-analyzer is the engine behind Rust support in code editors. It simulates the first half of the compiler (names and types) without finishing a build, so it works on broken code. Parseltongue always runs it for names, references and errors, and uses it in place of the compiler for any part that does not build.
 > - Every row records which engine produced it: `rustc_thir` or `rustc_mir` for the real compiler, `ra_lsif` or `ra-hir` for rust-analyzer, and `prior-build` for a fact kept from the last good build.
 > - Everything is stored on your machine and can be queried without running the compiler again.
@@ -310,22 +310,22 @@ flowchart LR
 
 ## 5. Demo
 
-Both examples start from the repository root. The tables show selected columns from v2.1.5. Use `--no-tests` to keep the examples scoped to production targets.
+Both examples start from the repository root. The tables show selected columns from v2.1.7. Use `--no-tests` to keep the examples scoped to production targets.
 
 ### Demo A: same function, different build, different call
 
 ```sh
 cd docs/fixtures/pager
 
-parseltongue index . --no-tests
-parseltongue index . --no-tests --features live
+parseltongue index_workspace_code_graph . --no-tests
+parseltongue index_workspace_code_graph . --no-tests --features live
 
 # Ask Codebase Memory
-parseltongue cbm trace_path --project <cbm-project-name> \
+parseltongue run_codebase_memory_tool trace_path --project <cbm-project-name> \
     --function-name alert --direction outbound --depth 1
 
 # Ask Parseltongue
-parseltongue sql "SELECT build_config, owner_short, target_short, evidence_source
+parseltongue run_readonly_sql_query "SELECT build_config, owner_short, target_short, evidence_source
                   FROM v2_call_edges WHERE owner_short = 'alert' ORDER BY build_config" .
 ```
 
@@ -353,7 +353,7 @@ cargo run                   prints  LOG ONLY
 cargo run --features live   prints  PAGE
 ```
 
-> **Note.** `parseltongue index` prints the CBM project name as `cbm_project_name`.
+> **Note.** `parseltongue index_workspace_code_graph` prints the CBM project name as `cbm_project_name`.
 
 ### Demo B: the unlock nobody wrote
 
@@ -388,8 +388,8 @@ Parseltongue             relation         owner     target       line
 
 ```sh
 cd docs/fixtures/one-slot
-parseltongue index . --no-tests
-parseltongue sql "SELECT relation, owner_short, target_short, line_start
+parseltongue index_workspace_code_graph . --no-tests
+parseltongue run_readonly_sql_query "SELECT relation, owner_short, target_short, line_start
                   FROM v2_edges
                   WHERE relation IN ('implicit_drop','unwind_cleanup')
                     AND target_short = 'MutexGuard'" .
@@ -450,16 +450,16 @@ The goal is for Parseltongue to be the Rust layer of Codebase Memory, not a sepa
 | Today | Next |
 |---|---|
 | CBM ships inside the Parseltongue binary | Parseltongue as the Rust layer CBM users can switch on |
-| `parseltongue cbm` passes commands through, and the database records the CBM project name | One answer that merges both stores |
-| Agents learn when to use which tool from `parseltongue sop` | Compiler rows that CBM itself can read |
+| `parseltongue run_codebase_memory_tool` passes commands through, and the database records the CBM project name | One answer that merges both stores |
+| Agents learn when to use which tool from `parseltongue show_agent_operating_guide` | Compiler rows that CBM itself can read |
 
-[v2.1.5 executable requirements](docs/v215/a01-astra-regression-executable-specs.md) · [Agent guide](docs/parseltongue-sop/SOP.md)
+[v2.1.7 executable requirements](docs/v215/a01-astra-regression-executable-specs.md) · [Agent guide](docs/parseltongue-sop/SOP.md)
 
 ---
 
 ## 8. Build verification and limits
 
-The v2.1.5 source build passed on Linux x86-64 with Rust 1.100.0. A source build uses `codebase-memory-mcp` and `rust-analyzer` from your `PATH`. Building the bundled DuckDB library requires a C++ toolchain.
+The v2.1.7 source build passed on Linux x86-64 with Rust 1.100.0. A source build uses `codebase-memory-mcp` and `rust-analyzer` from your `PATH`. Building the bundled DuckDB library requires a C++ toolchain.
 
 ```sh
 cargo build --locked --release -p parseltongue-cli-dispatcher-binary
@@ -470,7 +470,7 @@ cargo test --workspace --all-targets -- --test-threads=2
 python3 test-fixtures/fixture-3/check.py
 ```
 
-| Check | v2.1.5 result |
+| Check | v2.1.7 result |
 |---|---|
 | Formatting, Clippy and release build | Passed |
 | Workspace tests | 209 passed, zero ignored. A subset of 57 tests also passed in release mode. |

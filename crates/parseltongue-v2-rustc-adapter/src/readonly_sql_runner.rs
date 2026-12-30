@@ -1834,12 +1834,14 @@ pub fn build_cli_guidance_payload(
         } else {
             first_feat.clone()
         };
-        example_queries.push(format!("parseltongue index --features {feat_arg} ."));
+        example_queries.push(format!(
+            "parseltongue index_workspace_code_graph --features {feat_arg} ."
+        ));
     }
 
     let inspect_cmd = match file_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(path) => format!("parseltongue inspect {sym} --file {path} ."),
-        None => format!("parseltongue inspect {sym} ."),
+        Some(path) => format!("parseltongue inspect_symbol_full_context {sym} --file {path} ."),
+        None => format!("parseltongue inspect_symbol_full_context {sym} ."),
     };
     example_queries.push(inspect_cmd);
 
@@ -1857,7 +1859,7 @@ pub fn build_cli_guidance_payload(
     ));
 
     parseltongue_core_row_types::CliGuidancePayload {
-        sop_reminder: "Run `parseltongue sop` (or invoke the `parseltongue-rust-navigation` skill; install via `parseltongue sop --install`) for the full 6-table workflow.".to_string(),
+        sop_reminder: "Run `parseltongue show_agent_operating_guide` (or invoke the `parseltongue-rust-navigation` skill; install via `parseltongue show_agent_operating_guide --install`) for the full 6-table workflow.".to_string(),
         example_queries,
     }
 }
@@ -2826,12 +2828,12 @@ fn build_incoming_coverage(ctx: &SnapshotQueryContext) -> Value {
         obj.insert("failed_target_kinds".into(), json!(failed));
         obj.insert(
             "note".into(),
-            json!("Compiler targets failed. Check evidence_source for prior-build or ra-hir calls and run parseltongue diag."),
+            json!("Compiler targets failed. Check evidence_source for prior-build or ra-hir calls and run parseltongue list_workspace_compiler_diagnostics."),
         );
     } else if !test_targets_indexed {
         obj.insert(
             "note".into(),
-            json!("No test targets were indexed. Use index --tests for tests or --all-targets for tests, benches and examples."),
+            json!("No test targets were indexed. Use index_workspace_code_graph --tests for tests or --all-targets for tests, benches and examples."),
         );
     }
     Value::Object(obj)
@@ -3502,10 +3504,11 @@ pub fn execute_symbol_impls(
 
 // ----- MIR hazards -----------------------------------------------------------------------------
 
-const HAZARD_BUCKETS: [&str; 6] = [
+const HAZARD_BUCKETS: [&str; 7] = [
     "implicit_try",
     "drops_and_unwind",
     "lock_guards_held",
+    "lock_guards_released",
     "vtables",
     "slice_unsize",
     "panic_abort",
@@ -3516,9 +3519,10 @@ fn hazard_bucket_for_relation(relation: &str) -> Option<usize> {
         "implicit_try" => Some(0),
         "implicit_drop" | "unwind_cleanup" => Some(1),
         "live_guard_at_call" => Some(2),
-        "vtable_unsize" => Some(3),
-        "slice_unsize" => Some(4),
-        "panic_abort" => Some(5),
+        "negative_guard_released_before_call" => Some(3),
+        "vtable_unsize" => Some(4),
+        "slice_unsize" => Some(5),
+        "panic_abort" => Some(6),
         _ => None,
     }
 }
@@ -3526,22 +3530,93 @@ fn hazard_bucket_for_relation(relation: &str) -> Option<usize> {
 fn resolve_visible_hazard_buckets(opts: &V2QueryOptions) -> Result<Vec<usize>, V2StoreQueryError> {
     match opts.kind_filter.as_deref().map(str::trim) {
         None | Some("") | Some("all") => Ok(if opts.full {
-            vec![0, 1, 2, 3, 4, 5]
+            vec![0, 1, 2, 3, 4, 5, 6]
         } else {
-            vec![0, 1, 2, 3, 5]
+            vec![0, 1, 2, 3, 4, 6]
         }),
         Some("try") => Ok(vec![0]),
         Some("drop") => Ok(vec![1]),
-        Some("guard") => Ok(vec![2]),
-        Some("vtable") => Ok(vec![3]),
-        Some("slice") => Ok(vec![4]),
-        Some("panic") => Ok(vec![5]),
+        Some("guard") => Ok(vec![2, 3]),
+        Some("vtable") => Ok(vec![4]),
+        Some("slice") => Ok(vec![5]),
+        Some("panic") => Ok(vec![6]),
         Some(other) => Err(V2StoreQueryError::ParseFailure {
             detail: format!(
                 "unknown hazard kind `{other}`; expected one of: try, drop, guard, vtable, slice, panic"
             ),
         }),
     }
+}
+
+/// Format one aggregated MIR hazard group into a concise human/LLM-readable line (`REQ-RUST-280.1`).
+fn format_hazard_summary_line(bucket: &str, group: &Value) -> Option<String> {
+    let file = group.get("file_path").and_then(Value::as_str)?;
+    let line = group.get("line_start").and_then(Value::as_i64)?;
+    let target = group.get("target").and_then(Value::as_str)?;
+    let relation = group
+        .get("relation")
+        .and_then(Value::as_str)
+        .unwrap_or(bucket);
+    let summary = match bucket {
+        "lock_guards_released" => {
+            format!("lock proved released before call at {file}:{line}: {target}")
+        }
+        "lock_guards_held" => {
+            let guards = group
+                .get("guard_types")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|g| !g.is_empty());
+            match guards {
+                Some(g) => format!("lock held at {file}:{line}: {target} ({g})"),
+                None => format!("lock held at {file}:{line}: {target}"),
+            }
+        }
+        "panic_abort" => format!("panic/abort at {file}:{line}: {target}"),
+        "implicit_try" => format!("early `?` exit at {file}:{line}: {target}"),
+        "drops_and_unwind" => {
+            let drop_class = group
+                .get("drop_class")
+                .and_then(Value::as_str)
+                .unwrap_or("value");
+            let phase = if relation == "unwind_cleanup" {
+                "unwind cleanup"
+            } else {
+                "implicit drop"
+            };
+            format!("{drop_class} {phase} at {file}:{line}: {target}")
+        }
+        "vtables" => format!("vtable unsize at {file}:{line}: {target}"),
+        "slice_unsize" => format!("slice unsize at {file}:{line}: {target}"),
+        _ => format!("{relation} at {file}:{line}: {target}"),
+    };
+    Some(summary)
+}
+
+/// Pure functional builder for concise hazard summary lines (`REQ-RUST-280.1`).
+fn build_hazard_summary_lines(
+    buckets: &[(&'static str, Vec<Value>)],
+    plain_drops_summary: Option<&Value>,
+    cap: usize,
+) -> Vec<String> {
+    let lines = buckets.iter().flat_map(|(name, groups)| {
+        groups
+            .iter()
+            .take(cap)
+            .filter_map(move |g| format_hazard_summary_line(name, g))
+    });
+    let plain_note = plain_drops_summary.and_then(|summary| {
+        let count = summary.get("count").and_then(Value::as_u64)?;
+        Some(format!(
+            "{count} plain value drop(s) summarized (pass --full to list)"
+        ))
+    });
+    lines.chain(plain_note).collect()
 }
 
 struct HazardAggregate {
@@ -4061,6 +4136,11 @@ pub fn execute_symbol_hazards(
     };
     let aggregate = aggregate_hazard_rows(&rows, &visible, opts.full);
     let cap = effective_row_limit(opts.limit);
+    let hazard_summary = build_hazard_summary_lines(
+        &aggregate.buckets,
+        aggregate.plain_drops_summary.as_ref(),
+        cap,
+    );
     let mut hazards = Map::new();
     let mut total = 0usize;
     let mut returned = 0usize;
@@ -4089,6 +4169,7 @@ pub fn execute_symbol_hazards(
     out.insert("total".into(), json!(total));
     out.insert("returned".into(), json!(returned));
     out.insert("truncated".into(), json!(returned < total));
+    out.insert("hazard_summary".into(), json!(hazard_summary));
     out.insert("mir_hazards".into(), Value::Object(hazards));
     Ok(Value::Object(out))
 }
@@ -4233,7 +4314,7 @@ fn compute_cfg_status_evidence(
             {
                 let features = hint_features.join(",");
                 Some(format!(
-                    "Code at {site} is inactive because feature `{features}` is disabled in the indexed build; run `parseltongue index --features {features}` to index it"
+                    "Code at {site} is inactive because feature `{features}` is disabled in the indexed build; run `parseltongue index_workspace_code_graph --features {features}` to index it"
                 ))
             }
             _ => None,
@@ -4260,12 +4341,12 @@ fn compute_cfg_status_evidence(
             None
         } else if candidates.len() > 5 {
             Some(format!(
-                "Code in this file/symbol is inactive under current features; try parseltongue index --features {sample} ({} workspace features total; run `parseltongue index` to list all)",
+                "Code in this file/symbol is inactive under current features; try parseltongue index_workspace_code_graph --features {sample} ({} workspace features total; run `parseltongue index_workspace_code_graph` to list all)",
                 ctx.available_features.len()
             ))
         } else {
             Some(format!(
-                "Code in this file/symbol is inactive under current features; try parseltongue index --features {sample}"
+                "Code in this file/symbol is inactive under current features; try parseltongue index_workspace_code_graph --features {sample}"
             ))
         }
     } else {
@@ -4739,13 +4820,14 @@ struct InspectSection {
 
 /// Section keys ordered from most to least important; trimming removes from the least important
 /// among the currently largest sections first.
-const INSPECT_SECTION_PRIORITY: [&str; 14] = [
+const INSPECT_SECTION_PRIORITY: [&str; 15] = [
     "definitions",
     "outline.symbols",
     "calls.incoming",
     "calls.outgoing",
     "trait_impls.verified_impls",
     "mir_hazards.lock_guards_held",
+    "mir_hazards.lock_guards_released",
     "mir_hazards.panic_abort",
     "mir_hazards.implicit_try",
     "mir_hazards.drops_and_unwind",
@@ -5051,6 +5133,12 @@ pub fn execute_unified_symbol_inspect_with_options(
             collect_hazard_rows_with_delegation(&conn, trimmed, scope.as_ref(), &impl_spans, opts);
         inspect_hazard_rows_count = rows.len();
         let aggregate = aggregate_hazard_rows(&rows, &visible, opts.full);
+        let summary_cap = if cap == 0 { 12 } else { cap.min(12) };
+        let hazard_summary = build_hazard_summary_lines(
+            &aggregate.buckets,
+            aggregate.plain_drops_summary.as_ref(),
+            summary_cap,
+        );
         extras.push(("mir_hazards.hazard_scope", json!(hazard_scope)));
         if ambiguous {
             extras.push(("mir_hazards.delegation_ambiguous", json!(true)));
@@ -5058,11 +5146,15 @@ pub fn execute_unified_symbol_inspect_with_options(
         if !delegated_from.is_empty() {
             extras.push(("mir_hazards.delegated_from_callees", json!(delegated_from)));
         }
+        if !hazard_summary.is_empty() {
+            extras.push(("mir_hazards.hazard_summary", json!(hazard_summary)));
+        }
         for (name, groups) in aggregate.buckets {
             let key = match name {
                 "implicit_try" => "mir_hazards.implicit_try",
                 "drops_and_unwind" => "mir_hazards.drops_and_unwind",
                 "lock_guards_held" => "mir_hazards.lock_guards_held",
+                "lock_guards_released" => "mir_hazards.lock_guards_released",
                 "vtables" => "mir_hazards.vtables",
                 "panic_abort" => "mir_hazards.panic_abort",
                 _ => "mir_hazards.slice_unsize",
@@ -5280,4 +5372,14 @@ pub fn inspect_database_schema_json(db_path: &Path) -> Result<Value, V2StoreQuer
             "v2_edges.evidence_source": distinct("evidence_source"),
         },
     }))
+}
+
+/// Read the persisted Codebase Memory project name from a workspace DuckDB snapshot (`REQ-RUST-281.1`).
+pub fn read_snapshot_cbm_project_name(db_path: &Path) -> Result<Option<String>, V2StoreQueryError> {
+    let conn = open_readonly_connection(db_path)?;
+    let meta = snapshot_metadata_from_connection(&conn)?;
+    Ok(meta
+        .into_iter()
+        .filter_map(|row| row.cbm_project_name)
+        .find(|name| !name.trim().is_empty()))
 }

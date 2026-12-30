@@ -96,7 +96,11 @@ fn test_cli_outline_inactive_file_stays_quiet() {
     );
 
     let out = Command::new(pt_bin())
-        .args(["outline", "src/serde.rs", ws.to_str().unwrap()])
+        .args([
+            "list_file_symbol_outline",
+            "src/serde.rs",
+            ws.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -159,7 +163,12 @@ fn test_cli_callees_internal_only_flag() {
     );
 
     let out = Command::new(pt_bin())
-        .args(["callees", "encode", "--internal-only", ws.to_str().unwrap()])
+        .args([
+            "list_symbol_outgoing_callees",
+            "encode",
+            "--internal-only",
+            ws.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(

@@ -10,7 +10,7 @@ fn parseltongue_bin() -> &'static str {
     env!("CARGO_BIN_EXE_parseltongue")
 }
 
-const SOP_COMMAND: &str = "parseltongue sop";
+const SOP_COMMAND: &str = "parseltongue show_agent_operating_guide";
 const SOP: &str = include_str!("../../../docs/parseltongue-sop/SOP.md");
 
 fn assert_sop_hint(output: &Output) {
@@ -56,7 +56,13 @@ fn test_dispatch_v2_minimal_cli() {
     assert!(help.status.success());
     assert_sop_hint(&help);
     let help_str = String::from_utf8_lossy(&help.stdout);
-    for verb in ["index", "cbm", "schema", "sql", "sop"] {
+    for verb in [
+        "index_workspace_code_graph",
+        "run_codebase_memory_tool",
+        "show_duckdb_graph_schema",
+        "run_readonly_sql_query",
+        "show_agent_operating_guide",
+    ] {
         assert!(help_str.contains(verb), "missing verb {verb} in --help");
     }
 
@@ -101,7 +107,7 @@ fn test_sop_available_offline_and_full_mode_preserves_stdout() {
         output
     };
     for full in [false, true] {
-        let guide = run("sop", full);
+        let guide = run("show_agent_operating_guide", full);
         assert_eq!(guide.stdout, SOP.as_bytes());
         assert!(!String::from_utf8_lossy(&guide.stderr).contains(SOP));
     }
@@ -174,7 +180,7 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
     create_minimal_crate(&ws);
 
     let idx = Command::new(parseltongue_bin())
-        .args(["index", ws.to_str().unwrap()])
+        .args(["index_workspace_code_graph", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -199,7 +205,7 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
 
     // REQ-RUST-204.1: schema command
     let schema = Command::new(parseltongue_bin())
-        .args(["schema", ws.to_str().unwrap()])
+        .args(["show_duckdb_graph_schema", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(schema.status.success());
@@ -213,7 +219,7 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
     // REQ-RUST-204.1: read-only SQL query using owner_short / target_short
     let sql = Command::new(parseltongue_bin())
         .args([
-            "sql",
+            "run_readonly_sql_query",
             "SELECT owner_short, target_short FROM v2_edges WHERE owner_short = 'alert'",
             ws.to_str().unwrap(),
         ])
@@ -231,7 +237,11 @@ fn test_persist_default_snapshot_gitignore_and_readonly_sql() {
 
     // REQ-RUST-204.1: reject mutating SQL
     let drop_out = Command::new(parseltongue_bin())
-        .args(["sql", "DROP TABLE v2_edges", ws.to_str().unwrap()])
+        .args([
+            "run_readonly_sql_query",
+            "DROP TABLE v2_edges",
+            ws.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_sop_hint(&drop_out);
@@ -249,7 +259,7 @@ fn test_report_missing_analyzer_error() {
 
     // First build a clean snapshot.
     let ok = Command::new(parseltongue_bin())
-        .args(["index", ws.to_str().unwrap()])
+        .args(["index_workspace_code_graph", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(ok.status.success());
@@ -262,7 +272,11 @@ fn test_report_missing_analyzer_error() {
     .unwrap();
 
     let broken = Command::new(parseltongue_bin())
-        .args(["index", "--force", ws.to_str().unwrap()])
+        .args([
+            "index_workspace_code_graph",
+            "--force",
+            ws.to_str().unwrap(),
+        ])
         .env("PARSELTongue_RA_BIN", "/nonexistent/rust-analyzer-missing")
         .output()
         .unwrap();
@@ -296,12 +310,12 @@ fn test_forward_cbm_arguments_verbatim() {
         return;
     }
     let out = Command::new(parseltongue_bin())
-        .args(["cbm", "list_projects"])
+        .args(["run_codebase_memory_tool", "list_projects"])
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "REQ-RUST-206.1: parseltongue cbm list_projects failed: {}",
+        "REQ-RUST-206.1: parseltongue run_codebase_memory_tool list_projects failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!out.stdout.is_empty());
@@ -319,7 +333,7 @@ fn test_sop_preserves_cbm_stdout_and_exit_code() {
     let out = Command::new(parseltongue_bin())
         .env("PARSELTongue_CBM_BIN", &companion)
         .env("PARSELTONGUE_SOP", "full")
-        .args(["cbm", "two words", "--example"])
+        .args(["run_codebase_memory_tool", "two words", "--example"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(19));

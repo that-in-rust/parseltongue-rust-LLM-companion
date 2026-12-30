@@ -68,13 +68,13 @@ fn run_pt(args: &[&str], workdir: &Path) -> (i32, Value, String) {
 #[test]
 fn test_cli_index_reuses_unchanged_fast() {
     let dir = create_tiny_multifeature_workspace("reuse");
-    let (c1, j1, e1) = run_pt(&["index", "."], &dir);
+    let (c1, j1, e1) = run_pt(&["index_workspace_code_graph", "."], &dir);
     assert_eq!(c1, 0, "first index failed: {e1}");
     assert_eq!(j1["reused"], false);
     assert_eq!(j1["freshness"], "current");
 
     let start = Instant::now();
-    let (c2, j2, e2) = run_pt(&["index", "."], &dir);
+    let (c2, j2, e2) = run_pt(&["index_workspace_code_graph", "."], &dir);
     let elapsed_ms = start.elapsed().as_millis();
     assert_eq!(c2, 0, "second index failed: {e2}");
     assert_eq!(j2["reused"], true);
@@ -90,22 +90,28 @@ fn test_cli_index_reuses_unchanged_fast() {
 #[test]
 fn test_cli_index_reuses_multifeature_independently() {
     let dir = create_tiny_multifeature_workspace("multifeat");
-    let (c1, j1, _) = run_pt(&["index", "."], &dir);
+    let (c1, j1, _) = run_pt(&["index_workspace_code_graph", "."], &dir);
     assert_eq!(c1, 0);
     assert_eq!(j1["reused"], false);
 
-    let (c2, j2, _) = run_pt(&["index", ".", "--features", "live"], &dir);
+    let (c2, j2, _) = run_pt(
+        &["index_workspace_code_graph", ".", "--features", "live"],
+        &dir,
+    );
     assert_eq!(c2, 0);
     assert_eq!(j2["reused"], false);
 
-    let (c3, j3, _) = run_pt(&["index", "."], &dir);
+    let (c3, j3, _) = run_pt(&["index_workspace_code_graph", "."], &dir);
     assert_eq!(c3, 0);
     assert_eq!(
         j3["reused"], true,
         "default build must still be reusable after --features live"
     );
 
-    let (c4, j4, _) = run_pt(&["index", ".", "--features", "live"], &dir);
+    let (c4, j4, _) = run_pt(
+        &["index_workspace_code_graph", ".", "--features", "live"],
+        &dir,
+    );
     assert_eq!(c4, 0);
     assert_eq!(j4["reused"], true, "live build must be reusable");
     let _ = fs::remove_dir_all(&dir);
@@ -114,9 +120,9 @@ fn test_cli_index_reuses_multifeature_independently() {
 #[test]
 fn test_cli_index_force_rebuilds_unchanged() {
     let dir = create_tiny_multifeature_workspace("force");
-    let (c1, _, _) = run_pt(&["index", "."], &dir);
+    let (c1, _, _) = run_pt(&["index_workspace_code_graph", "."], &dir);
     assert_eq!(c1, 0);
-    let (c2, j2, _) = run_pt(&["index", ".", "--force"], &dir);
+    let (c2, j2, _) = run_pt(&["index_workspace_code_graph", ".", "--force"], &dir);
     assert_eq!(c2, 0);
     assert_eq!(j2["reused"], false);
     let _ = fs::remove_dir_all(&dir);
@@ -125,10 +131,17 @@ fn test_cli_index_force_rebuilds_unchanged() {
 #[test]
 fn test_cli_sql_reports_current_stale() {
     let dir = create_tiny_multifeature_workspace("freshness");
-    let (c1, _, _) = run_pt(&["index", "."], &dir);
+    let (c1, _, _) = run_pt(&["index_workspace_code_graph", "."], &dir);
     assert_eq!(c1, 0);
 
-    let (cs1, js1, _) = run_pt(&["sql", "SELECT COUNT(*) FROM v2_edges", "."], &dir);
+    let (cs1, js1, _) = run_pt(
+        &[
+            "run_readonly_sql_query",
+            "SELECT COUNT(*) FROM v2_edges",
+            ".",
+        ],
+        &dir,
+    );
     assert_eq!(cs1, 0);
     assert_eq!(js1["freshness"], "current");
 
@@ -142,7 +155,14 @@ fn main() { alert(); }
     )
     .unwrap();
 
-    let (cs2, js2, _) = run_pt(&["sql", "SELECT COUNT(*) FROM v2_edges", "."], &dir);
+    let (cs2, js2, _) = run_pt(
+        &[
+            "run_readonly_sql_query",
+            "SELECT COUNT(*) FROM v2_edges",
+            ".",
+        ],
+        &dir,
+    );
     assert_eq!(cs2, 0);
     assert_eq!(js2["freshness"], "stale");
     let _ = fs::remove_dir_all(&dir);
@@ -151,16 +171,21 @@ fn main() { alert(); }
 #[test]
 fn test_cli_lookup_ranks_exact_symbol() {
     let dir = create_tiny_multifeature_workspace("lookup");
-    let (c1, _, _) = run_pt(&["index", "."], &dir);
+    let (c1, _, _) = run_pt(&["index_workspace_code_graph", "."], &dir);
     assert_eq!(c1, 0);
 
     let (cl, jl, el) = run_pt(
-        &["lookup", "alert", "--file", "main.rs", "--line", "6", "."],
+        &[
+            "find_symbol_exact_definition",
+            "alert",
+            "--file",
+            "main.rs",
+            ".",
+        ],
         &dir,
     );
-    assert_eq!(cl, 0, "lookup failed: {el}");
-    assert_eq!(jl["match_quality"], "exact_symbol_span");
+    assert_eq!(cl, 0, "find_symbol_exact_definition failed: {el}");
     assert_eq!(jl["freshness"], "current");
-    assert!(!jl["rows"].as_array().unwrap().is_empty());
+    assert!(!jl["definitions"].as_array().unwrap().is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

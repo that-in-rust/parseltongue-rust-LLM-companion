@@ -41,7 +41,7 @@ fn test_cli_index_broken_mixed_workspace() {
     .unwrap();
 
     let out = Command::new(parseltongue_bin())
-        .args(["index", ws.to_str().unwrap()])
+        .args(["index_workspace_code_graph", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -55,7 +55,7 @@ fn test_cli_index_broken_mixed_workspace() {
 
     let sql = Command::new(parseltongue_bin())
         .args([
-            "sql",
+            "run_readonly_sql_query",
             "SELECT DISTINCT crate_name, evidence_source FROM v2_edges",
             ws.to_str().unwrap(),
         ])
@@ -87,7 +87,7 @@ fn test_cli_preserve_snapshot_without_analyzer() {
     .unwrap();
 
     let ok = Command::new(parseltongue_bin())
-        .args(["index", ws.to_str().unwrap()])
+        .args(["index_workspace_code_graph", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(ok.status.success());
@@ -99,7 +99,11 @@ fn test_cli_preserve_snapshot_without_analyzer() {
     )
     .unwrap();
     let broken = Command::new(parseltongue_bin())
-        .args(["index", "--force", ws.to_str().unwrap()])
+        .args([
+            "index_workspace_code_graph",
+            "--force",
+            ws.to_str().unwrap(),
+        ])
         .env("PARSELTongue_RA_BIN", "/nonexistent/rust-analyzer-missing")
         .output()
         .unwrap();

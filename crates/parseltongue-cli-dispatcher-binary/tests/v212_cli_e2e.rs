@@ -76,7 +76,7 @@ fn test_cli_diag_hidden_inactive_stays_quiet_without_hints() {
     );
 
     let out = Command::new(pt_bin())
-        .args(["diag", ws.to_str().unwrap()])
+        .args(["list_workspace_compiler_diagnostics", ws.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -116,7 +116,7 @@ fn test_cli_cfg_feature_flag_lists_workspace_gates() {
 
     let out = Command::new(pt_bin())
         .args([
-            "cfg",
+            "check_feature_cfg_gates",
             "--feature",
             "alloc",
             "--limit",
