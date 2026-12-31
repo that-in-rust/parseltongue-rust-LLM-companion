@@ -1,10 +1,14 @@
 # Parseltongue v2.1.9 backlog
 
-## Priority 1 · Make the first index simple
+## v2.1.9 scope · Make the first index simple
 
 Teach one indexing command. When the map is stale, give the exact rebuild command. Keep freshness checks in every build and gate the public `--strict` option behind a release flag. [PRD and acceptance checks](workspace-index-interface-prd.md)
 
-## Priority 2 · Show lock changes on the first review
+## Future ideas
+
+The following candidates are outside the v2.1.9 draft. Revisit them after the indexing walkthrough.
+
+### Show lock changes on the first review
 
 The agent should be able to start with “Would you approve this change?” and the diff. It should need no hint about locks.
 
@@ -16,7 +20,7 @@ The agent should be able to start with “Would you approve this change?” and 
 
 In our local Rayon edit, all 23 broadcast tests passed. The v2.1.8 overview showed three of 15 calls made under the lock. The notification came last. We found it by asking about guards explicitly. A separate one-worker probe confirmed the change. [Review log](../../journals/v218-query-navigation-progress.md)
 
-### Review criteria
+#### Review criteria
 
 ```mermaid
 flowchart LR
@@ -35,7 +39,7 @@ Start with one edited method and its direct calls. Compare the full compiler evi
 | 3. Lead with the change | On the first default review, show the changed call, both file locations and both lock states within 8,192 bytes. | Run the Rayon cases below without a lock filter, expanded output or follow-up query. A hint to ask about locks counts as a miss. |
 | 4. Explain uncertainty | Distinguish confirmed changes, confirmed unchanged states and missing evidence. Give the next command or selection needed to recover. | Try a missing baseline, stale source, failed target, different features and a branch-dependent guard. Each returns `unknown` with a specific reason. Strict mode rejects invalid builds. |
 
-### The release test
+#### Proposed review test
 
 Use [Rayon v1.11.0](https://github.com/rayon-rs/rayon/blob/7af20d7692d5decbcb4adcaa079cd607e3e50814/rayon-core/src/registry.rs#L465-L489). Save the original once and compare each edit independently against it. Start with the diff for `Registry::inject_broadcast`. Capture the first answer before running a focused query.
 
@@ -49,7 +53,7 @@ Run the broadcast tests and probe separately in disposable checkouts. Record the
 
 **First review task** — Turn the two recorded Rayon edits into a replay that fails when the first response omits the change or warns on the explicit drop. [Reproduction steps](../../README.md#is-the-mutex-held-at-the-wake-up) · [v2.1.8 open questions](../v218/PRD.md#product-decisions-still-open)
 
-## Priority 3 · Make repeated reviews cheaper
+### Make repeated reviews cheaper
 
 | Candidate | Check |
 |---|---|
@@ -57,7 +61,7 @@ Run the broadcast tests and probe separately in disposable checkouts. Record the
 | Carry a selected graph result into Rust review | Search for `inject_broadcast`. Offer both methods. Select `Registry::inject_broadcast` once and retain its identity through the callers and comparison queries. A misspelled receiver must return zero unrelated rows. |
 | Repair a missing Codebase Memory index | Reuse a current Rust snapshot built without the graph. Restore graph access, rerun indexing and verify that search works and the Rust build identity stays the same. |
 
-## Later
+### Longer term
 
 - **Execution order.** Can a success reply bypass a failed write? Start with two opposite branches and require a source-linked path.
 - **Broader comparisons.** Extend to changed callees, drops, cleanup paths and whole workspaces after call matching handles ambiguous cases.
