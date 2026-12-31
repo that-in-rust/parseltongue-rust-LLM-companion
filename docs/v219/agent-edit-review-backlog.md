@@ -1,12 +1,14 @@
 # Parseltongue v2.1.9 backlog
 
-## v2.1.9 scope · Make the first index simple
+## v2.1.9 scope · Get the map
 
-Teach one indexing command. When the map is stale, give the exact rebuild command. Keep freshness checks in every build and gate the public `--strict` option behind a release flag. [PRD and acceptance checks](workspace-index-interface-prd.md)
+Create the map once. Reuse it until the user or agent explicitly requests a refresh. Keep the public `--strict` option behind a release flag. [Draft PRD and acceptance checks](workspace-index-interface-prd.md)
 
 ## Future ideas
 
-The following candidates are outside the v2.1.9 draft. Revisit them after the indexing walkthrough.
+**v2.3.0 or later** · Revisit keeping the map up to date automatically and guiding users through stale results.
+
+The remaining candidates have no assigned release.
 
 ### Show lock changes on the first review
 
