@@ -8,17 +8,19 @@
 parseltongue index_workspace_code_graph .
 ```
 
-Example response for an existing map, with an illustrative timestamp:
+For example, a developer returning to the same workspace sees the last successful index time.
 
 > Using the saved map. Last refreshed 2026-12-31 13:14:00 UTC.
 
-**Refresh the map.** Proposed four-word command for an explicit refresh:
+**Refresh the map.** Use this proposed command to include edits.
 
 ```sh
 parseltongue refresh_index_for_workspace .
 ```
 
 Reuse the existing rebuild behavior. Keep `rebuild_workspace_code_graph` and `index_workspace_code_graph --force` for existing scripts. Automatic updates are a [v2.3.0 or later topic](agent-edit-review-backlog.md#future-ideas).
+
+[Developer and agent walkthrough in draw.io](Parseltongue-journeys.drawio) · Page 1 shows the proposal. Pages 2–7 follow all 23 released commands on Rayon.
 
 ## Acceptance checks
 
