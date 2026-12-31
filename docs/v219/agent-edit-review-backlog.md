@@ -2,7 +2,7 @@
 
 ## v2.1.9 scope · Get the map
 
-Create the map once. Reuse it until the user or agent explicitly requests a refresh. Keep the public `--strict` option behind a release flag. [Draft PRD and acceptance checks](workspace-index-interface-prd.md)
+**Candidate.** Plain index creates a missing map or returns the saved map with its last refresh time. Use the proposed `refresh_index_for_workspace` command to update it explicitly. Keep the public `--strict` option behind a release flag. [Draft PRD and acceptance checks](workspace-index-interface-prd.md)
 
 ## Future ideas
 
