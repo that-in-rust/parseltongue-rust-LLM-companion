@@ -1,6 +1,12 @@
 # Parseltongue v2.1.9 backlog
 
-**Proposed goal — Show a change in lock scope on the first review of an edited Rust method.** The agent should be able to start with “Would you approve this change?” and the diff. It should need no hint about locks.
+## Priority 1 · Make the first index simple
+
+Teach one indexing command. When the map is stale, give the exact rebuild command. Keep freshness checks in every build and gate the public `--strict` option behind a release flag. [PRD and acceptance checks](workspace-index-interface-prd.md)
+
+## Priority 2 · Show lock changes on the first review
+
+The agent should be able to start with “Would you approve this change?” and the diff. It should need no hint about locks.
 
 > The worker notification now runs while the queue lock is held. Was that intentional?
 >
@@ -10,7 +16,7 @@
 
 In our local Rayon edit, all 23 broadcast tests passed. The v2.1.8 overview showed three of 15 calls made under the lock. The notification came last. We found it by asking about guards explicitly. A separate one-worker probe confirmed the change. [Review log](../../journals/v218-query-navigation-progress.md)
 
-## P0 · Release criteria
+### Review criteria
 
 ```mermaid
 flowchart LR
@@ -41,7 +47,9 @@ Use [Rayon v1.11.0](https://github.com/rayon-rs/rayon/blob/7af20d7692d5decbcb4ad
 
 Run the broadcast tests and probe separately in disposable checkouts. Record the patch hashes, query history, first answers, timings and verdicts using the [review protocol](../../AGENTS.md#testing-the-review-experience). Count false alarms and unknowns separately. The first two edits have a v2.1.8 baseline. The whitespace case is new.
 
-## P1 · Make repeated reviews cheaper
+**First review task** — Turn the two recorded Rayon edits into a replay that fails when the first response omits the change or warns on the explicit drop. [Reproduction steps](../../README.md#is-the-mutex-held-at-the-wake-up) · [v2.1.8 open questions](../v218/PRD.md#product-decisions-still-open)
+
+## Priority 3 · Make repeated reviews cheaper
 
 | Candidate | Check |
 |---|---|
@@ -54,5 +62,3 @@ Run the broadcast tests and probe separately in disposable checkouts. Record the
 - **Execution order.** Can a success reply bypass a failed write? Start with two opposite branches and require a source-linked path.
 - **Broader comparisons.** Extend to changed callees, drops, cleanup paths and whole workspaces after call matching handles ambiguous cases.
 - **Adoption.** Measure unprompted use and time to a correct decision with independent reviewers. The same-reviewer replay measures what the CLI surfaces.
-
-**First development task** — Turn the two recorded Rayon edits into a replay that fails when the first response omits the change or warns on the explicit drop. [Reproduction steps](../../README.md#is-the-mutex-held-at-the-wake-up) · [v2.1.8 open questions](../v218/PRD.md#product-decisions-still-open)
