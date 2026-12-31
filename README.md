@@ -1,26 +1,42 @@
 # Parseltongue
 
-**The Rust compiler layer for [Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp).**
+**Parseltongue helps your coding agent check what a Rust edit changes about locks, drops and calls.** It runs locally and uses the Rust compiler's view of your build.
 
-Codebase Memory gives your coding agent a map of the code. Parseltongue adds what `rustc` resolved for a particular build. Index a Cargo workspace, then query the local snapshot for resolved calls, implicit drops and lock lifetimes.
+## Would you approve this change?
 
-**v2.1.8 · Work in progress** · [Install](#install) · [Try it on Rayon](#quickstart) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
+We moved one closing brace in Rayon. **The code now notifies workers while holding the queue lock.** All 23 broadcast tests passed in both versions.
 
-## What does the compiler add?
-
-Suppose you're reviewing a change to how Rayon wakes its workers. The diff moves this line into another block.
-
-```rust
-self.sleep.notify_worker_latch_is_set(i);
+```mermaid
+flowchart LR
+    A["Before"] --> B["Release the lock"] --> C["Notify workers<br/>Lock released"]
+    D["After"] --> E["Notify workers<br/>Lock still held"] --> F["Release the lock"]
+    classDef released fill:#ddf5ec,stroke:#278267,color:#0d5141
+    classDef held fill:#ffedcf,stroke:#be7414,color:#753d06
+    class C released
+    class E held
 ```
 
-| Your question | Where to start |
-|---|---|
-| Where does this line occur? | Text search finds it in `rayon-core/src/registry.rs`. |
-| How did we get here? | Codebase Memory puts it in `Registry::inject_broadcast` and lets you follow the call graph. |
-| Is the queue mutex still held here? | Parseltongue uses the compiler's mid-level intermediate representation (MIR) to track the guard at the call. |
+> Did we mean to keep the lock that long?
 
-Rust releases the mutex when the guard drops. In the original code, a closing brace does that just before the notification loop. We moved the brace below the loop, then tried a second version with an explicit `drop(broadcasts)` before the loop. [Rayon v1.11.0 source](https://github.com/rayon-rs/rayon/blob/7af20d7692d5decbcb4adcaa079cd607e3e50814/rayon-core/src/registry.rs#L465-L489)
+**v2.1.8 is a work in progress.** The default overview missed the held lock at this call. We got the answer by asking about the lock directly and comparing the two builds ourselves.
+
+[Install](#install) · [Try the Rayon example](#quickstart) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
+
+## Where does Parseltongue fit?
+
+Parseltongue is the Rust compiler layer for [Codebase Memory MCP](https://github.com/DeusData/codebase-memory-mcp). Your agent can start with a single line from the diff.
+
+```mermaid
+flowchart LR
+    S["Text search<br/>Find the line"] --> G["Codebase Memory<br/>Find its method"] --> P["Parseltongue<br/>Check the lock"]
+```
+
+For one small diff, reading the braces may be quicker. The index is useful when you have several questions about the same build. Who calls this method? Which calls run under the lock? Where does Rust drop the guard?
+
+<details>
+<summary>How we checked all three versions of Rayon</summary>
+
+Rust releases the mutex when the guard drops. In the original, the guard goes out of scope just before the notification loop. We moved the closing brace below the loop, then tried an explicit `drop(broadcasts)` before the loop. [Rayon v1.11.0 source](https://github.com/rayon-rs/rayon/blob/7af20d7692d5decbcb4adcaa079cd607e3e50814/rayon-core/src/registry.rs#L465-L489)
 
 | Version | Broadcast tests | Guard query at the wake-up | `try_lock()` immediately before it |
 |---|---|---|---|
@@ -28,11 +44,18 @@ Rust releases the mutex when the guard drops. In the original code, a closing br
 | Moved brace | 23 passed | **Held, line 486** | `WouldBlock` |
 | Moved brace and explicit drop | 23 passed | Released, line 487 | Succeeded |
 
-**The review question is whether the longer critical section was intentional.** A separate one-worker runtime probe confirmed the lock state in all three versions. Measuring contention or establishing a deadlock would take further work.
+A separate one-worker probe confirmed the lock state at the call. Contention, deadlock risk and review time savings remain unmeasured. The same reviewer knew the example and read the diff first.
 
-**What v2.1.8 missed.** The default `inspect_symbol_full_context` showed the release in the original but omitted the held state in the risky edit. The wake-up was the last of 15 calls made under the lock. The default response returned only three of those rows. The focused guard query below found it. You still have to compare the builds yourself. [Review log](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/blob/main/journals/v218-query-navigation-progress.md)
+In the edited build, the wake-up was the last of 15 calls made under the lock. The default overview returned only three of those rows. The focused guard query found the wake-up. [Review log](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/blob/main/journals/v218-query-navigation-progress.md)
 
-For a small diff like this, reading the braces may be quicker. We'd use the index for repeated questions about the same build. On one Linux x86-64 run, indexing Rayon took 39 seconds and rebuilding after an edit took 13–17 seconds. A guard query took about 0.1 seconds. Searching for a line and resolving its callers took about 4 seconds.
+| Task | Time on one Linux x86-64 machine |
+|---|---:|
+| Index Rayon | 39 s |
+| Rebuild after an edit | 13–17 s |
+| Find a line and resolve callers | ~4 s |
+| Check locks in the indexed method | ~0.1 s |
+
+</details>
 
 ## Install
 
@@ -57,6 +80,11 @@ parseltongue --version
 ```
 
 ## Quickstart
+
+```mermaid
+flowchart LR
+    A["Index Rayon"] --> B["Check the lock"] --> C["Edit and rebuild"] --> D["Compare answers"]
+```
 
 Use a fresh directory with Git, Cargo and `jq`. The example uses Rayon's default features.
 
@@ -129,6 +157,13 @@ By default, builds and queries append JSON events, including arguments, to `.par
 
 ## How it works
 
+Codebase Memory keeps a project graph for navigation. Parseltongue stores Rust facts in a local DuckDB database. The project name links the two. A source search can return compiler-resolved callers when it identifies one Rust definition in a current build.
+
+<details>
+<summary>Follow the data from a Cargo build to a query</summary>
+
+Rust's typed high-level intermediate representation (THIR) identifies resolved calls. Parseltongue uses the mid-level intermediate representation (MIR) to track guard moves and drops.
+
 ```mermaid
 flowchart TD
     A["Coding agent / engineer"] --> I["parseltongue index_workspace_code_graph ."]
@@ -146,7 +181,9 @@ flowchart TD
     G2 --> Q2["inspect_symbol_full_context<br/>check_function_mir_hazards<br/>run_readonly_sql_query"]
 ```
 
-Codebase Memory stores its graph separately. The index records the project name in DuckDB so the CLI can select it automatically. If `cbm_indexed` is false on a reused snapshot, run `rebuild_workspace_code_graph .` and check the index output again.
+If `cbm_indexed` is false on a reused snapshot, run `parseltongue rebuild_workspace_code_graph . --strict` and check the index output again.
+
+</details>
 
 ## CLI reference
 
