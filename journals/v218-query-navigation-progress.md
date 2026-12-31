@@ -2,9 +2,9 @@
 
 - Task: Verify source navigation, compiler evidence and query history end to end
 - Created: 2026-12-30T18:47:22Z
-- Updated: 2026-12-30 19:06:06Z
+- Updated: 2026-12-31 03:10:48Z
 - Current Phase: Refactor
-- Status: Local verification complete
+- Status: v2.1.8 published and single-session review verified
 
 ## STUB
 
@@ -169,3 +169,55 @@ VERIFY for REQ-RUST-283.1 through 288.1. No failing tests.
 
 #### Performance/Metrics:
 - Expression search with callers took 6.508 s and 2.620 s on two local development runs. Engineering still needs to isolate CBM startup cost.
+
+### Session: 2026-12-31 02:52:18Z
+
+#### Current Phase: Refactor
+
+#### Tests Written:
+- Single binaries: passing - Linux and macOS ARM64 passed on fc826975c in run 52819746221.
+- REQ-REVIEW-001.0: passing - Froze both ordinary verdicts before the compiler replay. Flag A at registry.rs:486. Approve B for synchronization at 487 after drop at 485.
+- Rayon broadcast: passing - All 23 tests passed separately on v1.11.0, A and B.
+
+#### Implementation Progress:
+- Tagged 5202224e6 as v2.1.8 after 13 CLI and guide tests passed. Defined REQ-REVIEW-001.0 through 005.0 before running the comparison.
+
+#### Current Focus:
+VERIFY release v2.1.8 and the single-session review defined in AGENTS.md.
+
+#### Next Steps:
+- Check the release assets, save default context before any targeted question, and verify with an isolated mutex probe.
+
+#### Context Notes:
+- Same reviewer with prior knowledge of both cases. The external JSONL log captures every experiment command including Git, source reads, tests and CLI invocations.
+
+#### Performance/Metrics:
+- Git diff, reading 26 lines and rg took 35 ms for A and 26 ms for B in total subprocess time per case.
+
+### Session: 2026-12-31 03:10:48Z
+
+#### Current Phase: Refactor
+
+#### Tests Written:
+- Release: passing - All 222 workspace tests passed. [Release](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/actions/runs/52889131807) and [verification](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/actions/runs/52889131885) passed at 5202224e6. All three downloads matched GitHub SHA-256 and architecture. Linux and Apple Silicon ran CI smoke tests. Intel macOS was cross-built.
+- Navigation: passing - Downloaded Linux binary recovered from broadcast_idle, found two inject_broadcast methods and matched injected_jobs.len() at 466 and 481 to Registry and three rustc_thir callers.
+- REQ-REVIEW-001.0: passing - Diff hashes matched between review paths. Git, source and rg led to flag A and approve B before using Parseltongue.
+- REQ-REVIEW-002.0: passing - Saved default cards before targeted questions. No automatic change warning. Original and control showed released at 487. A showed the call and the guard drop at 488. Its default card included 3 of 15 held rows and omitted the held state at the call.
+- REQ-REVIEW-003.0: passing - Four successful targets on all three builds. The suggested guard query showed released, held, released. A single broadcast in an isolated one-worker pool gave try_lock success, WouldBlock, success immediately before notification. Restored the original and reverified release.
+- REQ-REVIEW-004.0: passing - 132 external entries. Matched 20 primary and 7 follow-up CLI events by arguments, exits and order with raw logs and session history. An untimed failed absence check was reconstructed immediately. The outgoing calls did name the notification.
+- REQ-REVIEW-005.0: passing - Both review paths flagged 1/1 risky edits, with 0/1 false alarms and 0/2 unknown verdicts. Automatic detection 0/1. Same reviewer, prior knowledge, ordinary path first. Adoption and reviewer time saved remain open.
+
+#### Implementation Progress:
+- Pasted self.sleep.notify_worker_latch_is_set(i); from each patch into search_workspace_source_text with --callers --strict. Both returned three callers and suggested “Which calls hold a lock?” Following the suggestion first exposed the held mutex at 486 in A.
+
+#### Current Focus:
+VERIFY complete for v2.1.8 on Rayon v1.11.0 (7af20d769). Would you approve this change? Explain why.
+
+#### Next Steps:
+- Proposed v2.1.9 acceptance test. Compare the same notification across fresh builds and surface released to held before trimming the response. Flag A only. Report unknown if the call cannot be matched. Reduce search and snippet latency next.
+
+#### Context Notes:
+- On A even --full trimmed the card. With --limit 0 --max-bytes 131072, lock_guards_held included the notification in row 15 of 15. The hazard summary still omitted it.
+
+#### Performance/Metrics:
+- Cold index 38.905 s. Strict rebuilds 12.522 s each. Four queries took 8.427 s in A and 8.559 s in B. Inspect 101/108 ms, search 4115/4076 ms, snippet 4131/4270 ms, guard 80/105 ms. Subprocess times exclude deliberation, audits, tests and probes.
