@@ -1,4 +1,4 @@
-# Parseltongue v2.1.8-dev — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
+# Parseltongue v2.1.8 — Rust Compiler + rust-analyzer + CBM Operating Procedure (SOP)
 
 Parseltongue is an **offline Rust LSP for coding agents**. Follow this exact workflow to locate the root cause fast, edit accurately, and verify with targeted tests. Install this SOP as an agent skill anytime with `parseltongue show_agent_operating_guide --install [--repo | --global]`.
 

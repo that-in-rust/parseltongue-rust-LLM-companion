@@ -2,7 +2,7 @@
 
 **Review what a Rust edit changes about locks, drops and calls.** Parseltongue gives coding agents a local CLI for querying compiler evidence at the source line where it matters.
 
-**[Install v2.1.7](#install)** · [Try it on Rayon](#quickstart) · [Search and review with v2.1.8-dev](#from-a-proposed-api-to-its-callers) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
+**[Install v2.1.8](#install)** · [Try it on Rayon](#quickstart) · [Search and review with v2.1.8](#from-a-proposed-api-to-its-callers) · [Agent setup](#agent-setup) · [CLI reference](#cli-reference) · [Evidence limits](#evidence-limits)
 
 ## Did this refactor move a wake-up inside the lock?
 
@@ -20,11 +20,11 @@ parseltongue check_function_mir_hazards Registry::inject_broadcast --kind guard
 
 Rust drops the guard when its scope ends. Parseltongue reads the compiler's mid-level intermediate representation (MIR) to show which calls run under that guard. In this review, the question becomes **should workers be notified while the mutex is held?** Measuring contention would take a runtime test.
 
-> **Version matters.** In a second experiment we reacquired the mutex and put the guard in `Some(...)`. v2.1.7 reported “lock proved released” even though `try_lock()` returned `WouldBlock` immediately before notification. **v2.1.8-dev** tracks that move and reported the lock held in the same experiment.
+> **Version matters.** In a second experiment we reacquired the mutex and put the guard in `Some(...)`. v2.1.7 reported “lock proved released” even though `try_lock()` returned `WouldBlock` immediately before notification. **v2.1.8** tracks that move and reported the lock held in the same experiment.
 
 ## Install
 
-The [release binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.7) bundle [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) and rust-analyzer. Indexing requires `cargo`, `rustc`, and your project's build dependencies. Once indexed, you can query the snapshot offline.
+The [release binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/tag/v2.1.8) bundle [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) and rust-analyzer. Indexing requires `cargo`, `rustc`, and your project's build dependencies. Once indexed, you can query the snapshot offline.
 
 ```sh
 (
@@ -33,10 +33,10 @@ The [release binaries](https://github.com/that-in-rust/parseltongue-rust-LLM-com
     Darwin-arm64)  asset=parseltongue-macos-arm64 ;;
     Darwin-x86_64) asset=parseltongue-macos-x86_64 ;;
     Linux-x86_64)  asset=parseltongue-linux-x86_64 ;;
-    *) echo "No v2.1.7 binary for this platform. See Build from source." >&2; exit 1 ;;
+    *) echo "No v2.1.8 binary for this platform. See Build from source." >&2; exit 1 ;;
   esac
   mkdir -p "$HOME/.local/bin"
-  release=https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/download/v2.1.7
+  release=https://github.com/that-in-rust/parseltongue-rust-LLM-companion/releases/download/v2.1.8
   curl -fsSL "$release/$asset" -o "$HOME/.local/bin/parseltongue"
   chmod +x "$HOME/.local/bin/parseltongue"
 )
@@ -46,7 +46,7 @@ parseltongue --version
 
 ## Quickstart
 
-Run the example in a fresh directory with Git, Cargo and `jq`. Both versions support these steps. Here `jq` selects just the notification from 15 guard entries.
+Run the example in a fresh directory with Git, Cargo and `jq`. Here `jq` selects just the notification from 15 guard entries.
 
 ```sh
 git clone --depth 1 --branch v1.11.0 https://github.com/rayon-rs/rayon.git
@@ -99,7 +99,7 @@ When the check prints `true`, repeat the guard query. The entry for line 487 now
 
 ## From a proposed API to its callers
 
-**v2.1.8-dev** · [Build from source](#build-from-source), then run the quickstart on unmodified Rayon v1.11.0.
+Use the [v2.1.8 binary](#install) in the original Rayon checkout from the quickstart.
 
 Can Rayon send a broadcast to idle workers only? Start with the proposed API name from [Rayon issue #1163](https://github.com/rayon-rs/rayon/issues/1163). The first search returns `no_text_matches` and suggests searching the graph for `broadcast`.
 
@@ -161,7 +161,7 @@ Try this review prompt on your next change.
 
 > Before editing, index the workspace and identify the callers of the method I'm changing. Record which calls run under a lock. After editing, rebuild with the same features and compare the guard results. Cite the changed call sites and flag any gaps in coverage.
 
-**After an edit, use `rebuild_workspace_code_graph .`.** Ordinary indexing can reuse stale answers during the default five-minute cooldown. Even a failed build can exit `0` when analyzer data is available. Check `rustc_status`, `targets_failed` and `freshness` as in the quickstart.
+**After an edit, use `rebuild_workspace_code_graph . --strict`.** Ordinary indexing can reuse stale answers during the default five-minute cooldown. Strict mode exits nonzero for stale or failed builds. Check `rustc_status`, `targets_failed` and `freshness` as in the quickstart.
 
 | Review question | Query in the Rayon checkout |
 |---|---|
@@ -186,7 +186,7 @@ flowchart TD
     RC --> G2[(".parseltongue/graph.duckdb")]
     RA --> G2
     G1 --> Q1["show_workspace_architecture_map<br/>search_workspace_code_graph<br/>trace_workspace_call_path"]
-    G1 --> S["search_workspace_source_text --callers<br/>(v2.1.8-dev)"]
+    G1 --> S["search_workspace_source_text --callers"]
     G2 -->|Unique current Rust definition| S
     G2 --> Q2["inspect_symbol_full_context<br/>check_function_mir_hazards<br/>run_readonly_sql_query"]
 ```
@@ -212,9 +212,9 @@ Run `parseltongue --help` for argument order and options. Workspace queries defa
 | Command | What it does |
 |---|---|
 | `show_workspace_architecture_map [ARGS...]` | High-level workspace architecture summary via CBM. |
-| `search_workspace_code_graph PATTERN [ARGS...]` | Search symbols, files, and graph nodes via CBM. Use `--format json` for machine-readable results in v2.1.8-dev. |
-| `search_workspace_source_text TEXT [--regex] [--file-pattern P] [--callers]` | Find expressions and comments with source locations. Optionally resolve Rust callers in a current build (v2.1.8-dev). |
-| `show_symbol_source_snippet QUALIFIED_NAME [--start-line N] [--max-lines N]` | Read a matched symbol or choose between matching short names (v2.1.8-dev). |
+| `search_workspace_code_graph PATTERN [ARGS...]` | Search symbols, files, and graph nodes via CBM. Use `--format json` for machine-readable results. |
+| `search_workspace_source_text TEXT [--regex] [--file-pattern P] [--callers]` | Find expressions and comments with source locations. Optionally resolve Rust callers in a current build. |
+| `show_symbol_source_snippet QUALIFIED_NAME [--start-line N] [--max-lines N]` | Read a matched symbol or choose between matching short names. |
 | `trace_workspace_call_path FUNCTION_NAME [ARGS...]` | Trace inbound/outbound call paths via CBM. |
 | `run_codebase_memory_tool <TOOL> [ARGS...]` | Pass-through to any CBM CLI tool with automatic `--project` injection. |
 
@@ -240,21 +240,21 @@ Run `parseltongue --help` for argument order and options. Workspace queries defa
 | `show_duckdb_graph_schema [--json]` | Print the 6 DuckDB tables, 3 views, columns, and enum values. |
 | `run_readonly_sql_query "SELECT ..."` | Read-only SQL in JSON or `--format tsv` (default limit: 50 rows). |
 | `show_agent_operating_guide [--install --repo .]` | Print the embedded agent SOP or install the repository skill. |
-| `show_session_query_history [--session ID] [--limit N]` | Read recent local queries and outcomes (v2.1.8-dev). |
+| `show_session_query_history [--session ID] [--limit N]` | Read recent local queries and outcomes. |
 
 Focused queries default to 20 rows (`--limit 0` for all). `inspect_symbol_full_context` defaults to 5 rows per section and 8,192 bytes. Exit codes are `0` for a completed query or index (including analyzer fallback), `1` for unrecovered build or tool failure, `2` for invalid input, `3` for a missing resource, and `4` for database or I/O errors.
 
 ## Evidence limits
 
 - **Build and freshness.** `rustc_thir` and `rustc_mir` describe the indexed build. A call edge tells you what the compiler resolved. Actual execution depends on runtime inputs. Check `freshness` before relying on a result. Failed builds can retain `prior-build` rows from the last successful build.
-- **Symbol matching in v2.1.7.** A misspelled function and a function with no matching guards can both return zero rows. A misspelled qualifier can also return references to other methods with the same short name. Confirm the definition, check each reference's `symbol_id` and inspect `hazard_scope`.
+- **Empty results.** Read `empty_reason` to distinguish an unknown symbol from a known definition with no indexed references, callers or hazards. Verify `hazard_scope` before drawing conclusions about the rest of the build.
 - **Feature coverage.** Under `ra_lsif_status: default_features_only`, definitions and references can miss symbols enabled by optional features. Check `check_feature_cfg_gates --feature NAME` and the relevant build's compiler edges.
 - **Macros and wrappers.** Macro-generated implementations can retain templates such as `impl Integer for $t`. Hazard analysis follows wrappers one call deep. Check `delegation_ambiguous` for generic or dynamic receivers.
-- **Paths.** At a branch join, a guard can appear as held if it is live on any incoming path. v2.1.7 reports specific guard-release facts. General questions such as whether a call succeeded on every path to a second call remain open.
+- **Paths.** At a branch join, a guard can appear as held if it is live on any incoming path. General questions such as whether a call succeeded on every path to a second call remain open.
 
 ## Build from source
 
-For **v2.1.8-dev**, use a Rust toolchain with edition 2024 support and a C++ toolchain for DuckDB. Source builds use [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) (`codebase-memory-mcp`) and `rust-analyzer` from your `PATH`. Run these commands from the Parseltongue checkout on `main`, then use the same shell for the Rayon quickstart.
+For **v2.1.8**, use a Rust toolchain with edition 2024 support and a C++ toolchain for DuckDB. Source builds use [Codebase Memory](https://github.com/DeusData/codebase-memory-mcp) (`codebase-memory-mcp`) and `rust-analyzer` from your `PATH`. Run these commands from the Parseltongue checkout at tag `v2.1.8`, then use the same shell for the Rayon quickstart.
 
 ```sh
 cargo build --locked -p parseltongue-cli-dispatcher-binary

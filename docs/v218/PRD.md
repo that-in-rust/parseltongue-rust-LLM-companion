@@ -1,7 +1,7 @@
 # Parseltongue v2.1.8 PRD · From a failing assertion to its callers
 
-**Draft for Amul · 31 December 2026 · Rust work mode — Spec, Delivery, Reliability**
-Evidence comes from the 2.1.8-dev working tree. The published baseline is v2.1.7.
+**Release spec · 31 December 2026 · Rust work mode — Spec, Delivery, Reliability**
+Development checks used 2.1.8-dev against the v2.1.7 baseline. Repeat the acceptance check with the v2.1.8 release binary.
 
 ## What the developer needs
 
@@ -111,7 +111,7 @@ Example from the actual miss, with arguments passed directly to the executable.
 
 ### Replay the core acceptance check
 
-Use the development executable on PATH, Python 3 and an indexed, clean Rayon v1.11.0 checkout with a current build. Run from its root.
+Use the v2.1.8 executable on PATH, Python 3 and an indexed, clean Rayon v1.11.0 checkout with a current build. Run from its root.
 
 ```sh
 export PARSELTONGUE_SESSION=rayon-review
@@ -179,4 +179,4 @@ git diff --check
 - **Agent adoption.** Give a fresh agent the issue alone. Record whether it finds the assertion, names the three callers and checks the lock without prompting. Compare with ordinary search using the same task. The scripted replay measures correctness only.
 - **Later scope.** Keep Apache Iggy transport, automatic before/after comparisons, additional CBM wrappers and MIR execution-order analysis in the backlog.
 
-**Next action** — Amul can decide when to tag v2.1.8 after reviewing the [single-binary checks on main](https://github.com/that-in-rust/parseltongue-rust-LLM-companion/actions/workflows/verify-single-binary.yml) and search latency.
+**Next action** — Run the [review experiment](../../AGENTS.md#testing-the-review-experience) on the downloaded release and log the evidence for both edits.
